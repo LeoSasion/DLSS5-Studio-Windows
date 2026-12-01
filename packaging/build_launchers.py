@@ -6,8 +6,8 @@ import zipfile
 
 VERSION = "1.0.4191.47"
 
-def build_launchers(package, root):
-    cache = root / "packaging/cache"
+def build_launchers(package, root, *, cache=None):
+    cache = cache if cache is not None else root / "packaging/cache"
     cache.mkdir(parents=True, exist_ok=True)
     sdk_zip = cache / f"microsoft.web.webview2.{VERSION}.nupkg"
     setup = cache / "MicrosoftEdgeWebview2Setup.exe"

@@ -68,7 +68,7 @@ class NvidiaVideoTests(unittest.TestCase):
             segment = root / 'segment.nut'
             segment.write_bytes(b'original segment')
             checkpoint = {'dimensions':[720, 480], 'pixel_format':'rgba', 'total_frames':2,
-                          'segments':[{'path':segment.name, 'sha256':vp.digest(segment), 'start':0, 'end':.1}]}
+                          'segments':[{'path':segment.name, 'sha256':vp.digest(segment), 'frames':2, 'start':0, 'end':.1}]}
             src = {'fps':24,'w':720,'h':480,'matrix':'bt709','primaries':'bt709','trc':'bt709'}
             def request_pause(commands, *args, **kwargs):
                 self.assertIn(f'scale=360:240:flags={vp.nv.SWS}', commands[0])
@@ -85,9 +85,40 @@ class NvidiaVideoTests(unittest.TestCase):
             self.assertFalse((root / 'doubled.partial.nut').exists())
             self.assertEqual(segment.read_bytes(), b'original segment')
 
+    def test_resume_reuses_verified_vfg_chunk_and_replaces_corrupt_payload(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            marker = root / 'pause'
+            factory = SimpleNamespace(pause_file=marker, _gpu_luid='')
+            pairs = [{'path':f'{i}.nut', 'frames':2, 'sha256':str(i), 'start':i/12, 'end':(i+1)/12} for i in range(2)]
+            checkpoint = {'dimensions':[8, 8], 'pixel_format':'rgba', 'total_frames':4, 'segments':pairs}
+            src = {'fps':24, 'w':8, 'h':8, 'matrix':'bt709', 'primaries':'bt709', 'trc':'bt709'}
+            calls = []
+            def render(commands, count, offset, *_args, **_kwargs):
+                self.assertEqual(commands[0][commands[0].index('-frames:v') + 1], '3' if offset == 0 else '2')
+                self.assertIn('trim=end_frame=4', ' '.join(commands[2]))
+                calls.append(offset)
+                (root / 'doubled.partial.nut').write_bytes(b'verified bytes')
+                if len(calls)==1:
+                    marker.touch()
+            with patch.object(nv,'effect_files',return_value=[]), patch.object(vp,'emit'), \
+                    patch.object(vp,'monitor_pipeline',side_effect=render), \
+                    patch.object(vp,'probe_checkpoint',return_value={'nb_read_frames':'4','width':8,'height':8}), \
+                    patch.object(vp.shutil,'disk_usage',return_value=SimpleNamespace(free=3*1024**3)):
+                def interpolate():
+                    return vp.interpolate_master(factory, src, checkpoint, root, 'ffmpeg', 'ffprobe', 'vfg', '48', (8,8))
+                with self.assertRaises(vp.InterpolationPaused):
+                    interpolate()
+                marker.unlink()
+                self.assertEqual(interpolate()[1], 2)
+                self.assertEqual(calls,[0,2])
+                (root / 'doubled-00000.nut').write_bytes(b'corrupt')
+                self.assertEqual(interpolate()[1], 2)
+                self.assertEqual(calls,[0,2,0])
+
     def test_low_disk_reserve_rejects_interpolation(self):
         with patch.object(vp.shutil, 'disk_usage', return_value=SimpleNamespace(free=1024**3-1)):
-            with self.assertRaises(OSError):
+            with self.assertRaises(vp.DiskSpacePaused):
                 vp.check_interpolation(Path('.'), None)
 
     def test_toggle_invalidates_delivery_but_preserves_neural_cache(self):

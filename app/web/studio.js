@@ -145,6 +145,7 @@ function showProgress(job){
   if(Number.isFinite(job.progress))progress.value=job.progress;else progress.removeAttribute('value');
   let text=job.message||'准备处理…';
   if(job.phase==='render'&&job.status!=='cancelling')text=`正在增强 · ${job.progress}% · ${job.frame}/${job.total_frames} 帧${job.eta&&job.eta!=='--:--'?` · 预计剩余 ${job.eta}`:''}`;
+  if(job.phase==='render'&&job.disk_warning)text+=` · ${job.disk_warning}`;
   $('#progress-text').textContent=text;
   $('#cancel-job').textContent=job.status==='cancelling'?'取消中…':'取消任务';
   $('#cancel-job').disabled=!state.job||job.status==='cancelling';
@@ -179,7 +180,7 @@ async function poll(id,attempt=0){
         showNotice(job.cache_hit?'已复用相同设置的结果，可以直接查看或下载。':job.stage_cache_hit?'已复用增强阶段，完成合成与导出。':job.preview?'处理完成，可以切换预览或下载结果。':'处理完成，此格式无法直接预览，请下载结果。');
       }
       if(job.storage_warning)showNotice(job.storage_warning,true);
-    }else if(job.status==='paused'){status('已暂停');showNotice('已保存处理进度，可以继续；关闭程序后也会保留。')}
+    }else if(job.status==='paused'){status('已暂停');showNotice(job.message||'已保存处理进度。',job.phase==='disk_space')}
     else{status(job.status==='cancelled'?'已取消':'处理失败',job.status==='cancelled'?'':'error');showNotice(job.message,job.status!=='cancelled')}
     refreshControls();saveSession();window.StudioEnhancements?.lookup();
   }catch(error){

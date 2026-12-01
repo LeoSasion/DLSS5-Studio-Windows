@@ -34,6 +34,19 @@ class VideoExportTests(unittest.TestCase):
         for width,height,value in [(1080,1920,6000),(2560,1440,9000),(2160,3840,12000)]:
             self.assertEqual(engine.recommended_bitrate('原始尺寸（不放大）',width,height),value)
 
+    def test_public_export_options_retain_the_same_order_and_cli_support(self):
+        self.assertEqual(list(engine.CONTAINERS.items()), [
+            ('hevc_nvenc', ['mp4', 'mkv', 'mov']), ('h264_nvenc', ['mp4', 'mkv', 'mov']),
+            ('h264_cpu', ['mp4', 'mkv', 'mov']), ('av1_nvenc', ['mp4', 'mkv', 'webm']),
+            ('av1_svt', ['mp4', 'mkv', 'webm']), ('prores', ['mov', 'mkv']), ('ffv1', ['mkv']),
+        ])
+        self.assertEqual(set(engine.CODECS.values()), set(nr_video.CODECS))
+        self.assertEqual({(codec, '.' + container) for codec, containers in engine.CONTAINERS.items()
+                          for container in containers},
+                         {(codec, extension) for extension, codecs in nr_video.CONTAINERS.items() for codec in codecs})
+        self.assertEqual(engine.AUDIO, ['auto', 'copy', 'aac', 'opus', 'flac', 'none'])
+        self.assertIn('pcm', nr_video.AUDIO)
+
     def test_auto_and_manual_command_and_legacy_settings(self):
         source={'kind':'video','path':'fixture.mp4','width':960,'height':552}
         selection=SimpleNamespace(args=lambda:[])
@@ -62,9 +75,9 @@ class VideoExportTests(unittest.TestCase):
     def test_nvenc_export_does_not_retry_a_mux_failure(self):
         args=SimpleNamespace(codec='av1_nvenc',out='result.mp4')
         with patch.object(video_pipeline,'export_video_attempt',side_effect=video_pipeline.EncodeFailed(
-                '[vost#0:0/av1_nvenc @ fff] Error submitting a packet to the muxer: No space left on device\n'
-                '[out#0/mp4 @ fff] Error writing trailer: No space left on device')) as encode:
-            with self.assertRaisesRegex(video_pipeline.EncodeFailed,'No space left'):
+                '[vost#0:0/av1_nvenc @ fff] Error submitting a packet to the muxer: Input/output error\n'
+                '[out#0/mp4 @ fff] Error writing trailer: Input/output error')) as encode:
+            with self.assertRaisesRegex(video_pipeline.EncodeFailed,'Input/output error'):
                 video_pipeline.export_video(args,{},{},Path('.'),'ffmpeg',(1920,1080))
             self.assertEqual(encode.call_count,1)
 

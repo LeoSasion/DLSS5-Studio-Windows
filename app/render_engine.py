@@ -3,7 +3,8 @@ import os
 import sys
 import subprocess
 import time
-from nr_video import find_tool
+from nr_video import AUDIO as CLI_AUDIO, OUTPUT_CONTAINERS as CONTAINERS, PRORES_PROFILES, find_tool, fit_box
+from process_runner import FFMPEG_PROGRESS_ARGS, FFmpegProgress
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 EXE = os.path.join(ROOT, "out", "video2dlssnr.exe")
@@ -34,6 +35,8 @@ SIZES = {
     "自定义": ("custom", None),
 }
 
+AUDIO = [name for name in CLI_AUDIO if name != "pcm"]
+
 # Video codecs: label -> nr_video.py --codec. NVENC = GPU, the rest run on the CPU.
 CODECS = {
     "HEVC / H.265 · 显卡编码": "hevc_nvenc",
@@ -44,15 +47,6 @@ CODECS = {
     "ProRes · CPU 编码": "prores",
     "FFV1 无损 · CPU 编码": "ffv1",
 }
-CONTAINERS = {  # which containers each codec can go into (first = default)
-    "hevc_nvenc": ["mp4", "mkv", "mov"],
-    "h264_nvenc": ["mp4", "mkv", "mov"],
-    "h264_cpu": ["mp4", "mkv", "mov"],
-    "av1_nvenc": ["mp4", "mkv", "webm"],
-    "av1_svt": ["mp4", "mkv", "webm"],
-    "prores": ["mov", "mkv"],
-    "ffv1": ["mkv"],
-}
 QUALITIES = {  # constant-quality targets (lower = better); "自定义" opens the CQ / bitrate fields
     "极高画质（CQ 15）": 15,
     "高画质（CQ 19）": 19,
@@ -60,8 +54,6 @@ QUALITIES = {  # constant-quality targets (lower = better); "自定义" opens th
     "节省空间（CQ 28）": 28,
     "自定义": None,
 }
-AUDIO = ["auto", "copy", "aac", "opus", "flac", "none"]
-PRORES_PROFILES = ["proxy", "lt", "standard", "hq", "4444", "4444xq"]
 
 
 def windows_build():
@@ -93,16 +85,6 @@ def nr_model_args(style, preset, intensity, local_structure, local_tone, skin, g
     if hdr:
         a += ["--nr-hdr"]
     return a
-
-
-def fit_box(w, h, box):
-    """Largest even size with the same aspect as w x h that fits in the box (turned for portrait)."""
-    bw, bh = (int(x) for x in box.split("x"))
-    if (h > w) != (bh > bw):
-        bw, bh = bh, bw
-    f = min(bw / w, bh / h)
-    ow, oh = int(round(w * f)), int(round(h * f))
-    return max(2, ow - ow % 2), max(2, oh - oh % 2)
 
 
 def custom_size_args(width, height, scale):
@@ -166,24 +148,19 @@ def make_preview(out, runner=None, nvenc=True, progress=None, destination=None):
     for venc in encoders:
         command=common + venc + tail
         if runner and hasattr(runner,"stream_lines"):
-            command=command[:1]+["-stats_period","1","-progress","pipe:1","-nostats"]+command[1:]
-            process=runner.start(command,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,encoding="utf-8",errors="replace",bufsize=1)
-            values={};observed=[0,0,0];last_advance=time.monotonic()
-            for line in runner.stream_lines(process,idle_timeout=900):
-                if "=" in line:
-                    key,value=line.split("=",1);values[key]=value
-                    if key=="progress":
-                        def integer(name):
-                            try:return max(0,int(values.get(name,0)))
-                            except (TypeError,ValueError):return 0
-                        current=[integer("frame"),integer("out_time_us"),integer("total_size")]
-                        if any(now>before for now,before in zip(current,observed)):
-                            observed=[max(now,before) for now,before in zip(current,observed)]
-                            last_advance=time.monotonic()
-                            if progress:
-                                percent=min(99,int(100*current[1]/1000000/max(.000001,info["duration"])))
-                                progress({"phase":"preview","progress":percent,"message":f"正在生成浏览器预览… {percent}%",
-                                          "preview_seconds":current[1]/1000000,"preview_frame":current[0]})
+            command = command[:1] + FFMPEG_PROGRESS_ARGS + command[1:]
+            process = runner.start(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   text=True, encoding="utf-8", errors="replace", bufsize=1)
+            parser = FFmpegProgress()
+            last_advance = time.monotonic()
+            for line in runner.stream_lines(process, idle_timeout=900):
+                if (current := parser.feed(line)) is not None:
+                    frame, elapsed_us, _ = current
+                    last_advance = time.monotonic()
+                    if progress:
+                        percent = min(99, int(100 * elapsed_us / 1000000 / max(.000001, info["duration"])))
+                        progress({"phase":"preview","progress":percent,"message":f"正在生成浏览器预览… {percent}%",
+                                  "preview_seconds":elapsed_us / 1000000,"preview_frame":frame})
                 if time.monotonic()-last_advance>900:
                     runner.cancel()
                     raise TimeoutError("浏览器预览长时间没有编码进展；增强母版与完成片段仍保留。")

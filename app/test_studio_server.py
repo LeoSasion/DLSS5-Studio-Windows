@@ -168,6 +168,21 @@ class StudioContractTests(unittest.TestCase):
         self.assertTrue(Path(recovered_assets[item["id"]]["path"]).is_file())
         self.assertEqual(self.client.get('/api/jobs').json()['total'],1)
 
+    def test_disk_preflight_pause_explains_how_to_resume(self):
+        item = self.upload()
+        video = server.assets[item["id"]]
+        video["kind"] = "video"
+        jid = self.job(item)
+        server.jobs[jid].update(resume_supported=True, runtime={"cacheable": False})
+        message = "需要约 2.00 GiB，释放空间后可继续。"
+        process = SimpleNamespace(wait=lambda: 75)
+        group = SimpleNamespace(start=Mock(return_value=process), check=Mock(), close=Mock(),
+                                stream_lines=lambda *_a, **_k: ['NRSTATE {"reason":"disk_space","message":"'+message+'"}'])
+        with patch.object(server, "ProcessGroup", return_value=group):
+            server.render(jid, server.Settings(asset_id=item["id"]), video, self.selection)
+        job = self.client.get(f"/api/jobs/{jid}").json()
+        self.assertEqual((job["status"], job["phase"], job["message"], job["resumable"]), ("paused", "disk_space", message, True))
+
     def test_mkdir_failure_releases_queue(self):
         item=self.upload(); jid=self.job(item)
         with patch.object(Path,"mkdir",side_effect=OSError("disk full")):

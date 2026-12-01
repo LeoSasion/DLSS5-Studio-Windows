@@ -9,6 +9,7 @@ import struct
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 import time
 import unittest
 from unittest.mock import patch
@@ -19,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "app"))
 import nr_video
 import render_engine
+from studio_cache import clone_work
 import video_pipeline
 from video_pipeline import PAUSED, run_pipeline, source_timeline, resolve_seam, digest, timeline_payload, read_timeline_cache, atomic_json
 from video_quality import analyze, global_shift
@@ -94,6 +96,102 @@ class VideoPipelineTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             return run_pipeline(args)
 
+    def test_disk_preflight_stops_before_enhancing_and_can_resume(self):
+        source, result = self.root / "source.mkv", self.root / "result.mkv"
+        self.command(["-f", "lavfi", "-i", "testsrc2=s=128x72:r=8:d=1", "-c:v", "ffv1", source])
+        args = self.args(source, result)
+        with patch.object(video_pipeline.shutil, "disk_usage", return_value=SimpleNamespace(free=0,total=1024**3)), \
+                patch.object(video_pipeline, "render_segment") as render, redirect_stdout(io.StringIO()) as log:
+            self.assertEqual(run_pipeline(args), PAUSED)
+            render.assert_not_called()
+            self.assertIn('"reason":"disk_space"', log.getvalue())
+        self.assertFalse(result.exists())
+        self.assertEqual(self.run_video(args), 0)
+        self.assertTrue(result.is_file())
+
+    def test_final_encoding_pauses_and_recovers_without_repeating_enhancement(self):
+        source = self.root / "source.mkv"
+        destination = self.root / "成片"
+        destination.mkdir()
+        output, marker = destination / "result.mp4", self.root / "pause"
+        self.command(["-f", "lavfi", "-i", "testsrc2=s=128x72:r=8:d=1",
+                      "-f", "lavfi", "-i", "sine=duration=1", "-c:v", "ffv1", "-c:a", "aac", source])
+        output.write_bytes(b"prior export")
+        args = self.args(source, output, "--pause-file", str(marker), "--codec", "h264_nvenc")
+        encode, emit, disk_usage = video_pipeline.encode_with_progress, video_pipeline.emit, video_pipeline.shutil.disk_usage
+        child = ("from pathlib import Path; import sys,time; "
+                 "Path(sys.argv[1]).write_bytes(b'partial video'); ")
+        pause_script = child + r"print('frame=1\nout_time_us=125000\nprogress=continue',flush=True); time.sleep(30)"
+        full_script = child + "sys.exit('[enc:h264_nvenc @ fixture] Error writing trailer: No space left on device')"
+
+        def capture(kind, value):
+            if value.get("encoded_frame"):
+                marker.touch()
+            emit(kind, value)
+
+        popen = subprocess.Popen
+        def simulate(script):
+            def start(command, *rest):
+                def fixture(argv, **kwargs):
+                    return popen([sys.executable, "-c", script, argv[-1]], **kwargs)
+                with patch.object(video_pipeline.subprocess, "Popen", side_effect=fixture):
+                    return encode(command, *rest)
+            return start
+
+        def full_destination(path):
+            return SimpleNamespace(free=0) if path == destination else disk_usage(path)
+
+        with patch.object(video_pipeline, "encode_with_progress", side_effect=simulate(pause_script)), \
+                patch.object(video_pipeline, "emit", side_effect=capture), redirect_stdout(io.StringIO()) as log:
+            self.assertEqual(run_pipeline(args), PAUSED)
+            self.assertIn("最终编码已暂停", log.getvalue())
+        committed_calls = self.calls.read_text()
+        self.assertTrue(committed_calls)
+        self.assertFalse(list(destination.glob(".dlss-export-*")))
+        self.assertEqual(output.read_bytes(), b"prior export")
+        marker.unlink()
+
+        with patch.object(video_pipeline, "encode_with_progress", side_effect=simulate(full_script)) as run, \
+                redirect_stdout(io.StringIO()) as log:
+            self.assertEqual(run_pipeline(args), PAUSED)
+            self.assertIn('"reason":"disk_space"', log.getvalue())
+            self.assertIn("成片", log.getvalue())
+            run.assert_called_once()
+        self.assertEqual(output.read_bytes(), b"prior export")
+        self.assertFalse(list(destination.glob(".dlss-export-*")))
+
+        with patch.object(video_pipeline.shutil, "disk_usage", side_effect=full_destination), \
+                patch.object(video_pipeline, "encode_with_progress") as run, redirect_stdout(io.StringIO()) as log:
+            self.assertEqual(run_pipeline(args), PAUSED)
+            self.assertIn('"reason":"disk_space"', log.getvalue())
+            run.assert_not_called()
+
+        args.codec = "h264_cpu"
+        self.assertEqual(self.run_video(args), 0)
+        checkpoint = json.loads((self.root / "work/checkpoint.json").read_text(encoding="utf-8"))
+        self.assertEqual(checkpoint["metrics"]["nr_evaluated_frames"], 0)
+        self.assertEqual(self.calls.read_text(), committed_calls)
+        streams = self.info(output)["streams"]
+        self.assertEqual([(item["codec_type"], item["codec_name"]) for item in streams],
+                         [("video", "h264"), ("audio", "aac")])
+
+    def test_checkpoint_probe_rejects_a_damaged_ffv1_slice(self):
+        path = self.root / "checkpoint.nut"
+        self.command(["-f", "lavfi", "-i", "testsrc2=s=128x72:r=8:d=1",
+                      "-c:v", "ffv1", "-level", "3", "-slicecrc", "1", "-g", "1", path])
+        self.assertEqual(video_pipeline.probe_checkpoint(self.ffprobe, path)["nb_read_frames"], "8")
+        packets = json.loads(subprocess.check_output([self.ffprobe, "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "packet=pos,size", "-of", "json", str(path)], creationflags=video_pipeline.CREATE_FLAGS))
+        packet = packets["packets"][3]
+        damaged = int(packet["pos"]) + int(packet["size"]) // 2
+        with path.open("r+b") as stream:
+            stream.seek(damaged)
+            value = stream.read(1)[0]
+            stream.seek(damaged)
+            stream.write(bytes([value ^ 1]))
+        with self.assertRaises(RuntimeError):
+            video_pipeline.probe_checkpoint(self.ffprobe, path)
+
     def test_vfr_pts_and_clip_preroll_survive_segment_boundaries(self):
         source, output = self.root/"vfr.mkv", self.root/"result.mkv"
         self.command(["-f","lavfi","-i","testsrc2=s=128x72:r=20:d=3","-vf","select='not(eq(mod(n,3),1))'",
@@ -117,7 +215,7 @@ class VideoPipelineTests(unittest.TestCase):
              creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
         self.assertEqual(before_raw,after_raw,"pre-roll must not duplicate, skip, or change a visible frame")
 
-    def test_pause_resume_and_encoding_change_reuse_completed_nr(self):
+    def test_pause_resume_and_nvenc_fallback_reuse_completed_nr(self):
         source,output=self.root/"source.mkv",self.root/"result.mkv"
         self.command(["-f","lavfi","-i","testsrc2=s=96x64:r=8:d=2.5","-c:v","ffv1",source])
         args=self.args(source,output)
@@ -131,10 +229,18 @@ class VideoPipelineTests(unittest.TestCase):
         self.assertEqual(len(calls),3)
         initial_metrics=json.loads((self.root/"work/checkpoint.json").read_text())["metrics"]
         self.assertGreater(initial_metrics["nr_evaluated_frames"],0)
-        args.out=str(self.root/"result.mp4");args.codec="h264_cpu";args.bitrate=1500
-        self.assertEqual(self.run_video(args),0)
+        args.out=str(self.root/"result.mp4");args.codec="h264_nvenc";args.bitrate=1500
+        encode = video_pipeline.encode_with_progress
+        def fail_nvenc(command, *rest):
+            if "h264_nvenc" in command:
+                raise video_pipeline.EncodeFailed("[enc:h264_nvenc @ fixture] Cannot open encoder")
+            return encode(command, *rest)
+        with patch.object(video_pipeline, "encode_with_progress", side_effect=fail_nvenc), patch("sys.stderr"):
+            self.assertEqual(self.run_video(args),0)
         self.assertEqual(self.calls.read_text(),calls)
         checkpoint=json.loads((self.root/"work/checkpoint.json").read_text())
+        self.assertEqual(checkpoint["output"]["codec"],"h264_cpu")
+        self.assertEqual(checkpoint["output"]["requested_codec"],"h264_nvenc")
         self.assertEqual(checkpoint["metrics"]["reused_frames"],20)
         self.assertEqual(checkpoint["metrics"]["nr_evaluated_frames"],0)
         self.assertEqual(checkpoint["metrics"]["engine_stage_ms"],{})
@@ -151,16 +257,37 @@ class VideoPipelineTests(unittest.TestCase):
         self.assertEqual(self.run_video(args),PAUSED)
         checkpoint=json.loads((self.root/"work/checkpoint.json").read_text())
         self.assertEqual(len(checkpoint["segments"]),1)
-        first_hash=checkpoint["segments"][0]["sha256"]
+        first = checkpoint["segments"][0]
+        first_hash=first["sha256"]
+        work = self.root / "work"
+        self.assertEqual(first["raw_start"], 0)
+        self.assertNotEqual(first["raw_path"], first["path"])
+        self.assertEqual(video_pipeline.probe_checkpoint(self.ffprobe, work / first["path"])["nb_read_frames"], "8")
+        self.assertEqual(video_pipeline.probe_checkpoint(self.ffprobe, work / first["raw_path"])["nb_read_frames"], "2")
+        copy = self.root / "cloned"
+        self.assertTrue(clone_work(work, copy, checkpoint["render_key"]))
+        self.assertEqual(digest(copy / first["raw_path"]), first["raw_sha256"])
         self.assertFalse(output.exists())
         pause.unlink()
+        args.post_only = True
+        with patch.object(video_pipeline, "render_segment") as render:
+            self.assertEqual(self.run_video(args), PAUSED)
+            render.assert_not_called()
+        args.post_only = False
         self.assertEqual(self.run_video(args),0)
         checkpoint=json.loads((self.root/"work/checkpoint.json").read_text())
         self.assertEqual(checkpoint["segments"][0]["sha256"],first_hash)
         self.assertEqual(self.calls.read_text(),"111")
+        self.assertEqual(checkpoint["segments"][1]["seam_source_sha256"], first["raw_sha256"])
+        self.assertFalse((work / "segment-000001.nut").exists())
+        self.assertEqual(list(work.glob("*.partial.nut")), [])
         (self.root/"work"/checkpoint["segments"][1]["path"]).write_bytes(b"corrupt")
         self.assertEqual(self.run_video(args),0)
         self.assertEqual(self.calls.read_text(),"1111")
+        (work / first["raw_path"]).write_bytes(b"corrupt prediction")
+        self.assertEqual(self.run_video(args), 0)
+        self.assertEqual(digest(work / first["raw_path"]), first["raw_sha256"])
+        self.assertEqual(self.calls.read_text(), "11111")
 
     def test_cfr_is_explicit_and_media_preservation_can_be_disabled(self):
         source,output=self.root/"vfr.mkv",self.root/"result.mp4"
@@ -285,18 +412,20 @@ class VideoPipelineTests(unittest.TestCase):
 
     def test_prediction_overlap_keeps_old_first_frame_and_new_last_frame(self):
         work=self.root.resolve()
-        for name,color,count in [("old","black",8),("new","white",4)]:
+        for name,color,count in [("old","black",8),("tail","black",4),("new","white",4)]:
             self.command(["-f","lavfi","-i",f"color={color}:s=64x64:r=8","-frames:v",str(count),
                           "-pix_fmt","bgra","-c:v","ffv1","-f","nut",work/f"{name}.nut"])
         previous={"frames":4,"stored_frames":8,"raw_path":"old.nut","raw_sha256":digest(work/"old.nut"),
                   "path":"old.nut","sha256":digest(work/"old.nut")}
         current={"index":1,"first":4,"stop":8,"source_start":.5,"frames":4,"stored_frames":4,
-                 "raw_path":"new.nut","raw_sha256":digest(work/"new.nut")}
-        resolved=resolve_seam(current,previous,{"pts":[i/8 for i in range(8)]},work,self.ffmpeg,"rgba",{})
-        raw=subprocess.check_output([self.ffmpeg,"-v","error","-i",str(work/resolved["path"]),"-pix_fmt","rgb24","-f","rawvideo","-"],
-                creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
-        pixels=np.frombuffer(raw,np.uint8).reshape(-1,64,64,3)
-        self.assertEqual(pixels[:,0,0,0].tolist(),[0,85,170,255])
+                 "path":"new.nut"}
+        bounded = {**previous, "raw_path":"tail.nut", "raw_sha256":digest(work/"tail.nut"), "raw_start":0}
+        for predecessor in (previous, bounded):
+            resolved=resolve_seam(current,predecessor,{"pts":[i/8 for i in range(8)]},work,self.ffmpeg,"rgba",{})
+            raw=subprocess.check_output([self.ffmpeg,"-v","error","-i",str(work/resolved["path"]),"-pix_fmt","rgb24","-f","rawvideo","-"],
+                    creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+            pixels=np.frombuffer(raw,np.uint8).reshape(-1,64,64,3)
+            self.assertEqual(pixels[:,0,0,0].tolist(),[0,85,170,255])
 
     def test_hdr_source_display_proxy_preserves_vfr_pts_and_reports_real_progress(self):
         source=self.root/"hdr-vfr.mkv"

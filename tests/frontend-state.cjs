@@ -65,6 +65,22 @@ test('switching jobs during an old poll schedules and executes the new poll', as
   assert.ok(timers.some(timer => !timer.cancelled && timer.delay === 1200), 'The new active job continues polling');
 });
 
+test('a disk pause shows the actionable reason from the worker', async () => {
+  const message = '当前磁盘空间不足；释放空间后可继续。';
+  const notices = [];
+  const context = vm.createContext({
+    state: { job: 'export', busy: true }, polling: false, window: {},
+    apiRequest: async () => ({ id: 'export', status: 'paused', phase: 'disk_space', message }),
+    $: () => ({}), status() {}, refreshControls() {}, saveSession() {},
+    showNotice: (...args) => notices.push(args),
+  });
+  vm.runInContext('function schedulePoll(' + between(studio,
+    'function schedulePoll(', 'async function submitJob('), context);
+  await context.poll('export');
+  assert.deepEqual(notices, [[message, true]]);
+  assert.equal(context.state.busy, false);
+});
+
 function makePlayer() {
   const context = vm.createContext({ window: {} });
   vm.runInContext(playerSource, context, { filename: 'app/web/video-player.js' });

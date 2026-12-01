@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
-from runtime_identity import RuntimeIdentity
+from runtime_identity import RuntimeIdentity, OTA_CONFIGS, pending_ota_only
 
 
 class RuntimeIdentityTests(unittest.TestCase):
@@ -32,6 +32,19 @@ class RuntimeIdentityTests(unittest.TestCase):
                 restore.join()
             mapping.write_bytes(b"")
             self.assertFalse(identity.models()["stable"])
+
+    def test_post_only_selects_verified_frames_when_two_ota_files_alternate(self):
+        a, b = sorted(OTA_CONFIGS)
+        known = lambda name: {"name": name,"bytes": 4,"sha256": name}
+        pending = lambda name: {"name": name,"unavailable": True,"changing": True}
+        def runtime(first, second, model="weights.bin", driver="unchanged"):
+            return {"model":{"stores":[{"store":0,"files":[first, second, known(model)]}]}, "driver":[{"sha256":driver}]}
+        before = runtime(known(a), pending(b))
+        after = runtime(pending(a), known(b))
+        self.assertTrue(pending_ota_only(before, after))
+        self.assertFalse(pending_ota_only(before, runtime(pending(a),known(b),model="new.bin")))
+        self.assertFalse(pending_ota_only(before, runtime(pending(a),known(b),driver="changed")))
+        self.assertFalse(pending_ota_only(runtime(known(a),known(b)), runtime(pending(a),{**known(b),"sha256":"changed"})))
 
     def test_pixel_environment_changes_retire_cache_but_ui_edits_do_not(self):
         with tempfile.TemporaryDirectory(prefix="dlss-identity-") as temp:

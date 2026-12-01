@@ -1,4 +1,3 @@
-import json
 import subprocess
 import sys
 import tempfile
@@ -13,14 +12,15 @@ import nr_video
 
 class VideoGeometryTests(unittest.TestCase):
     def test_rotated_metadata_matches_real_decoded_frames(self):
-        ffmpeg, ffprobe = str(ROOT/'app/out/ffmpeg.exe'), str(ROOT/'app/out/ffprobe.exe')
-        with tempfile.TemporaryDirectory(prefix='dlss-rotation-') as directory:
+        ffmpeg, ffprobe = nr_video.find_tool('ffmpeg'), nr_video.find_tool('ffprobe')
+        self.assertTrue(ffmpeg and ffprobe, 'Provide FFmpeg and FFprobe in app/out or PATH')
+        with tempfile.TemporaryDirectory(prefix='dlss-旋转-') as directory:
             temp = Path(directory)
             for rotation in (0, 90, 180, 270):
                 with self.subTest(rotation=rotation):
                     video, frame = temp/f'{rotation}.mp4', temp/f'{rotation}.png'
                     subprocess.run([ffmpeg,'-v','error','-display_rotation',str(rotation),'-i',
-                        str(ROOT/'tests/fixtures/video-compare.mp4'),'-c','copy',str(video)],check=True,capture_output=True)
+                        str(ROOT/'tests/fixtures/video-compare.mp4'),'-c','copy','-metadata','title=测试片名 🎬',str(video)],check=True,capture_output=True)
                     src = nr_video.probe(ffprobe,str(video))
                     subprocess.run([ffmpeg,'-v','error','-i',str(video),'-vf',f'scale=flags={nr_video.SWS},format=rgba',
                                     '-frames:v','1',str(frame)],check=True,capture_output=True)

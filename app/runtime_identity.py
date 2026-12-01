@@ -18,6 +18,34 @@ def digest_json(value):
                                      ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
+# Only these driver-managed OTA files have been observed temporarily truncated.
+OTA_CONFIGS = {"config/versions/1/files/nvngx_deny_list.txt",
+               "config/versions/2/files/nvngx_server_config.txt"}
+
+
+def pending_ota_only(previous, current):
+    def signature(value):
+        model = value.get("model", {})
+        files = {(row["store"], entry["name"]): entry for row in model.get("stores", [])
+                 if not row.get("unavailable") for entry in row.get("files", [])}
+        blocked = any(row.get("unavailable") for row in model.get("stores", []))
+        outside = {k: v for k, v in value.items() if k not in ("model", "digest", "cacheable")}
+        blocked |= any(entry.get("unavailable") for entry in
+                       value.get("renderer", []) + value.get("media_tools", []) + value.get("driver", []) +
+                       [value.get("runtime", {})])
+        return files, outside, blocked
+
+    old, old_runtime, was_blocked = signature(previous)
+    new, new_runtime, blocked = signature(current)
+    unknown = [(key, file) for files in (old, new) for key, file in files.items() if file.get("unavailable")]
+    pending = {key for key, _ in unknown}
+    return bool(pending and not blocked and not was_blocked and old_runtime == new_runtime and
+                old.keys() == new.keys() and
+                all(store == 0 and name in OTA_CONFIGS and file.get("changing")
+                    for (store, name), file in unknown) and
+                all(old[key] == new[key] for key in new.keys() - pending))
+
+
 def windows_file_version(path):
     if sys.platform != "win32":
         return None
@@ -97,34 +125,25 @@ class RuntimeIdentity:
             try:
                 for file in sorted(path.rglob("*")):
                     if file.is_file() and not file.is_symlink():
-                        value = self.file(file)
                         for attempt in range(15):
-                            if value.get("bytes") != 0:
-                                break
-                            # Model weights and selector/config files are not
-                            # meaningfully identified by an in-flight truncate.
-                            if attempt == 14:
-                                value = {"name": file.name, "unavailable": True, "changing": True}
-                            else:
-                                time.sleep(.02)
-                                value = self.file(file)
-                        if file.suffix.lower() == ".json":
-                            # NGX rewrites its mapping file during feature creation.
-                            # A truncated transient file is never a model identity.
-                            for attempt in range(15):
+                            if file.suffix.lower() == ".json":
                                 try:
                                     before = file.stat()
                                     data = json.loads(file.read_text(encoding="utf-8-sig"))
                                     after = file.stat()
-                                    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
-                                        raise ValueError("Model selection is changing")
-                                    value = {"name": file.name, "sha256": digest_json(data)}
-                                    break
+                                    if (before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns):
+                                        value = {"sha256": digest_json(data)}
+                                        break
                                 except (OSError, ValueError):
-                                    if attempt == 14:
-                                        value = {"name": file.name, "unavailable": True, "changing": True}
-                                    else:
-                                        time.sleep(.02)
+                                    pass
+                            else:
+                                value = self.file(file)
+                                if value.get("bytes", 0) > 0:
+                                    break
+                            if attempt < 14:
+                                time.sleep(.04)
+                        else:
+                            value = {"unavailable": True, "changing": True}
                         value["name"] = file.relative_to(path).as_posix()
                         files.append(value)
                 stores.append({"store": index, "files": files})

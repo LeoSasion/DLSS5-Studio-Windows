@@ -31,6 +31,8 @@ import image_normalization
 import studio_previews
 from gpu_runtime import GpuRuntime
 from process_runner import ProcessGroup, RenderCancelled
+from runtime_identity import pending_ota_only
+from video_pipeline import EXPORT_PARTIAL_PREFIX
 
 ROOT = Path(__file__).parent.resolve()
 UPLOADS, OUTPUTS = ROOT / "uploads", ROOT / "ui_out"
@@ -513,6 +515,8 @@ def progress_values(line):
     if line.startswith("NRINFO "):
         try:
             value = json.loads(line[7:])
+            if value.get("phase") == "disk_estimate":
+                return {"disk_warning": str(value.get("message", ""))[:160]}
             if value.get("phase") == "source_hash":
                 done, total = max(0, int(value.get("bytes") or 0)), max(0, int(value.get("total_bytes") or 0))
                 amount = f"{done / 1048576:.1f} / {total / 1048576:.1f} MiB" if total else f"{done / 1048576:.1f} MiB"
@@ -544,14 +548,14 @@ def progress_values(line):
     return {}
 
 
-def runtime_identity(selection):
+def runtime_identity(selection, wait_for_models=False):
     identity = getattr(GPU, "identity", None)
     if callable(identity):
         value = identity(selection)
-        for _ in range(4):
-            if value.get("cacheable", True):
-                break
-            time.sleep(.15)
+        # Retry in the worker so a driver's config rewrite never blocks the HTTP request.
+        deadline = time.monotonic() + (6 if wait_for_models else 0)
+        while not value.get("model", {}).get("stable", True) and time.monotonic() < deadline:
+            time.sleep(.25)
             value = identity(selection)
         return value
     # Transitional or older runtime adapters still get a conservative identity.
@@ -584,32 +588,42 @@ def run_queued(jid):
         item = dict(item)
     try:
         selection = GPU.prepare()
-        identity = runtime_identity(selection)
-        key, nr_key = studio_cache.render_keys(settings, item, identity)
+        work = studio_cache.owned_path(OUTPUTS, jid + "/work")
+        coverage = studio_cache.checkpoint_coverage(work) if item["kind"] == "video" else {"ranges": []}
+        complete = bool(coverage["ranges"] and sum(span["frames"] for span in coverage["ranges"]) == coverage["total_frames"])
+        identity = runtime_identity(selection, wait_for_models=bool(coverage["ranges"] and not complete))
         with mutex:
             if jobs.get(jid, {}).get("status") != "queued" or shutdown_requested.is_set():
                 return
-            # Resuming under different weights/drivers must not mix old temporal
-            # segments with new ones. Keep the old checkpoint available to inspect.
+            old_runtime = jobs[jid].get("runtime", {})
             old_key = jobs[jid].get("nr_key")
-            checkpoint = OUTPUTS / jid / "work" / "checkpoint.json"
-            if checkpoint.exists() and not identity.get("cacheable", True):
+            checkpoint = work / "checkpoint.json"
+            post_only = bool(complete and old_key and coverage["render_key"] == old_key and
+                             pending_ota_only(old_runtime, identity))
+            if post_only:
+                # These stages read only verified, already enhanced pixels. Do
+                # not let a missing or damaged checkpoint start an NR render.
+                identity = old_runtime
+            elif checkpoint.exists() and not identity.get("cacheable", True):
+                changing = not identity.get("model", {}).get("stable", True)
+                cancellation.pop(jid, None)
                 update_job(jid, save=True, status="paused", phase="runtime_unstable",
-                           message="模型状态正在更新，已保留片段；状态稳定后可继续。", resumable=True)
+                           message=("NVIDIA 模型配置正在更新或暂时无法读取；状态稳定后可继续。" if changing else
+                                    "运行库或驱动暂时无法校验；恢复后可继续。"), resumable=True)
                 return
-            if old_key and old_key != nr_key and checkpoint.exists():
-                if not jobs[jid].get("runtime", {}).get("cacheable", True):
-                    # The pipeline's signed checkpoint will reject the unknown
-                    # old key and recompute it; never combine it with new frames.
-                    update_job(jid, message="模型身份已稳定，无法确认的旧片段将重新计算。")
-                else:
-                    update_job(jid, save=True, status="paused", phase="environment_changed",
-                               message="运行库、驱动或素材已变化；请创建新任务，旧片段仍保留。", resumable=False)
-                    return
+            key, nr_key = studio_cache.render_keys(settings, item, identity)
+            if old_key and old_key != nr_key and checkpoint.exists() and old_runtime.get("cacheable", True):
+                cancellation.pop(jid, None)
+                update_job(jid, save=True, status="paused", phase="environment_changed",
+                           message="运行库、驱动、模型或素材已变化；请创建新任务，旧片段仍保留。", resumable=False)
+                return
             jobs[jid].update(runtime=identity, cache_key=key, nr_key=nr_key)
             jobs[jid]["coverage_key"] = studio_cache.processing_key(settings, item, identity)
             jobs[jid]["stage_key"] = studio_cache.model_stage_key(settings, item, identity)
-        render(jid, settings, item, selection)
+        if post_only:
+            render(jid, settings, item, selection, post_only=True)
+        else:
+            render(jid, settings, item, selection)
     except Exception as exc:
         with mutex:
             if jobs.get(jid, {}).get("status") in {"queued", "running"}:
@@ -621,7 +635,7 @@ def completed_match(key, exclude=None):
     for candidate in sorted(jobs.values(), key=lambda j: (j.get("finished_at") or 0), reverse=True):
         output = candidate.get("output_profile", {})
         if candidate["id"] != exclude and candidate.get("runtime", {}).get("cacheable", True) \
-                and candidate.get("cache_key") == key and not (output.get("requested_codec") or output.get("interpolation_note")) \
+                and candidate.get("cache_safe", True) and candidate.get("cache_key") == key and not (output.get("requested_codec") or output.get("interpolation_note")) \
                 and studio_cache.valid_result(candidate):
             return candidate
     return None
@@ -693,7 +707,21 @@ def trim_video_model_cache():
             pass
 
 
-def render(jid, s, item, selection):
+def clean_export_partials(jid, container):
+    # Only remove files generated in this job's private folder.
+    try:
+        folder = studio_cache.owned_path(OUTPUTS, jid)
+        for path in folder.glob(f"{EXPORT_PARTIAL_PREFIX}*.{container}"):
+            if re.fullmatch(r"[0-9a-f]{32}", path.stem.removeprefix(EXPORT_PARTIAL_PREFIX)):
+                try:
+                    studio_cache.owned_path(OUTPUTS, f"{jid}/{path.name}").unlink(missing_ok=True)
+                except (OSError, ValueError):
+                    pass
+    except (OSError, ValueError):
+        pass
+
+
+def render(jid, s, item, selection, post_only=False):
     with mutex:
         if jobs[jid].get("status") in {"paused", "done", "cancelled"}:
             return
@@ -710,10 +738,12 @@ def render(jid, s, item, selection):
         if event.is_set():
             raise RenderCancelled()
         folder.mkdir(exist_ok=True)
+        if item["kind"] == "video":
+            clean_export_partials(jid, s.container)
         identity = jobs[jid].get("runtime") or runtime_identity(selection)
         cache_key, nr_key = studio_cache.render_keys(s, item, identity)
         stage_key = studio_cache.model_stage_key(s, item, identity)
-        cache_safe = identity.get("cacheable", True)
+        cache_safe = identity.get("cacheable", True) and not post_only
         update_job(jid, runtime=identity, cache_key=cache_key, nr_key=nr_key,
                    coverage_key=studio_cache.processing_key(s, item, identity),
                    stage_key=stage_key,
@@ -785,7 +815,7 @@ def render(jid, s, item, selection):
         with mutex:
             pausing = jobs[jid].get("status") == "pausing"
             update_job(jid, save=True, status="pausing" if pausing else "running",
-                       phase="pausing" if pausing else "initializing", progress=None,
+                       phase="pausing" if pausing else "initializing", progress=None, disk_warning=None,
                        message="正在完成当前片段并暂停…" if pausing else
                                "正在复用增强结果并合成…" if stage_source else "正在初始化渲染引擎…")
         group = ProcessGroup(event)
@@ -796,15 +826,25 @@ def render(jid, s, item, selection):
             update_job(jid, stage_cache_hit=True, cache_mode="composite", reused_from=stage_source["id"])
         else:
             command = build_command(s, item, folder, selection, nr_key, stage_key)
+            if post_only:
+                command.append("--post-only")
         render_started = time.monotonic()
         proc = group.start(command, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            text=True, encoding="utf-8", errors="replace", bufsize=1)
         lines = deque([f"DLSS 5 · {selection.name} · {selection.profile} · DXGI {selection.adapter}",
                        f"NR DLL SHA-256: {selection.sha256}", f"Runtime identity: {identity.get('digest', nr_key)}"], maxlen=60)
+        pause_reason, pause_message = None, None
         stream = group.stream_lines(proc, idle_timeout=900) if hasattr(group, "stream_lines") else engine._stream(proc)
         for line in stream:
             group.check()
             lines.append(line)
+            if line.startswith("NRSTATE "):
+                try:
+                    value = json.loads(line[8:])
+                    if value.get("reason") in {"paused", "disk_space", "runtime_unstable"}:
+                        pause_reason, pause_message = value["reason"], str(value["message"])
+                except (KeyError, TypeError, ValueError):
+                    pass
             values = progress_values(line)
             # A pause request remains visible while the current segment commits.
             if jobs[jid].get("status") == "pausing":
@@ -817,7 +857,8 @@ def render(jid, s, item, selection):
             total = int(coverage.get("total_frames") or jobs[jid].get("total_frames") or 0)
             committed = sum(int(span.get("frames") or 0) for span in coverage["ranges"])
             paused_progress = max(0, min(99, int(committed * 100 / total))) if total else 0
-            update_job(jid, save=True, status="paused", phase="paused", message="已暂停，继续后会复用已完成片段。",
+            update_job(jid, save=True, status="paused", phase=pause_reason or "paused",
+                       message=pause_message or "已暂停，继续后会复用已完成片段。",
                        resumable=True, progress=paused_progress, paused_at=time.time(), metrics=coverage.get("metrics", {}))
             return
         if code:
@@ -922,6 +963,7 @@ def render(jid, s, item, selection):
                 group.close()
         finally:
             if item["kind"] == "video":
+                clean_export_partials(jid, s.container)
                 # A forced process exit bypasses the worker's own cleanup.
                 try:
                     studio_cache.owned_path(OUTPUTS, f"{jid}/work/doubled.partial.nut").unlink(missing_ok=True)
@@ -1117,7 +1159,8 @@ def pause_job(jid: str):
             raise HTTPException(409, str(exc)) from exc
         except OSError as exc:
             raise HTTPException(507, "暂停请求无法保存，请检查磁盘空间。") from exc
-        update_job(jid, save=True, status="pausing", phase="pausing", message="正在完成当前片段并暂停…")
+        message = "正在停止最终编码并保存进度…" if job["phase"] == "encoding" else "正在完成当前片段并暂停…"
+        update_job(jid, save=True, status="pausing", phase="pausing", message=message)
         return public_job(job)
 
 

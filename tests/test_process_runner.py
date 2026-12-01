@@ -8,7 +8,24 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'app'))
-from process_runner import ProcessGroup, RenderCancelled
+from process_runner import FFmpegProgress, ProcessGroup, RenderCancelled
+
+
+class FFmpegProgressTests(unittest.TestCase):
+    def test_only_advancing_reports_refresh_the_watchdog(self):
+        progress = FFmpegProgress()
+
+        def submit(*lines):
+            for line in lines:
+                self.assertIsNone(progress.feed(line))
+            return progress.feed('progress=continue')
+
+        self.assertIsNone(submit('out_time_us=N/A', 'frame=-1', 'some warning'))
+        self.assertEqual(submit('frame=5', 'out_time_us=100000', 'total_size=2048'), (5, 100000, 2048))
+        self.assertIsNone(submit('frame=4', 'out_time_us=90000', 'total_size=2000'))
+        self.assertIsNone(submit('frame=5', 'out_time_us=100000', 'total_size=2048'))
+        self.assertEqual(submit('total_size=4096'), (5, 100000, 4096))
+        self.assertIsNone(progress.feed('progress=end'))
 
 
 @unittest.skipUnless(os.name=='nt', 'Windows process ownership regression')

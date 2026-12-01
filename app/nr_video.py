@@ -38,13 +38,21 @@ CODEC_ALIASES = {
     "prores_ks": "prores", "lossless": "ffv1",
     "libopenh264": "h264_cpu", "openh264": "h264_cpu",
 }
-# Which codecs each container can legally hold (what mainstream players will actually open).
-CONTAINERS = {
-    ".mp4": {"hevc_nvenc", "h264_nvenc", "h264_cpu", "av1_nvenc", "av1_svt"},
-    ".mov": {"hevc_nvenc", "h264_nvenc", "h264_cpu", "prores"},
-    ".mkv": set(CODECS),
-    ".webm": {"av1_nvenc", "av1_svt"},
+# Ordered by the default container shown in the workbench and legacy UI.
+OUTPUT_CONTAINERS = {
+    "hevc_nvenc": ["mp4", "mkv", "mov"],
+    "h264_nvenc": ["mp4", "mkv", "mov"],
+    "h264_cpu": ["mp4", "mkv", "mov"],
+    "av1_nvenc": ["mp4", "mkv", "webm"],
+    "av1_svt": ["mp4", "mkv", "webm"],
+    "prores": ["mov", "mkv"],
+    "ffv1": ["mkv"],
 }
+CONTAINERS = {}
+for codec, containers in OUTPUT_CONTAINERS.items():
+    for container in containers:
+        CONTAINERS.setdefault("." + container, set()).add(codec)
+AUDIO = ["auto", "copy", "aac", "opus", "flac", "pcm", "none"]
 # Audio codecs a container can carry unchanged (else the track is re-encoded).
 COPYABLE_AUDIO = {
     ".mp4": {"aac", "mp3", "ac3", "eac3", "alac", "opus", "flac"},
@@ -78,9 +86,10 @@ def find_tool(name):
 def probe(ffprobe, path):
     """Video geometry / rate / colour tags and the first audio codec, via ffprobe JSON."""
     out = subprocess.run([ffprobe, "-v", "error", "-print_format", "json", "-show_streams",
-                          "-show_format", "-show_chapters", path], capture_output=True, text=True, check=True,
+                          "-show_format", "-show_chapters", path], capture_output=True, check=True,
                          timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
-    info = json.loads(out or "{}")
+    # FFprobe writes UTF-8 JSON independently of the Windows ANSI code page.
+    info = json.loads(out or b"{}")
     video_streams = [s for s in info.get("streams", []) if s.get("codec_type") == "video"]
     v = next((s for s in video_streams if not s.get("disposition", {}).get("attached_pic")), None)
     if not v:
@@ -174,17 +183,21 @@ def even(v):
     return max(2, v - v % 2)
 
 
+def fit_box(w, h, box):
+    bw, bh = (int(x) for x in box.lower().split("x"))
+    if (h > w) != (bh > bw):
+        bw, bh = bh, bw
+    scale = min(bw / w, bh / h)
+    return even(w * scale), even(h * scale)
+
+
 def output_size(src, width, height, scale, fit=""):
     """(outW, outH): --nr-fit fits inside a WxH box (turned to match a portrait source), aspect kept;
     width and height together pin the exact size; one of them keeps the aspect; else scale."""
     w, h = src["w"], src["h"]
     if fit:
-        bw, bh = (int(x) for x in fit.lower().split("x"))
-        if (h > w) != (bh > bw):
-            bw, bh = bh, bw
-        f = min(bw / w, bh / h)
-        ow, oh = w * f, h * f
-    elif width and height:
+        return fit_box(w, h, fit)
+    if width and height:
         ow, oh = width, height
     elif width:
         ow, oh = width, h * width / w
@@ -403,13 +416,14 @@ def build_parser():
                    help="NVENC two-pass mode (default qres)")
     g.add_argument("--sw-preset", type=int, default=6, help="av1_svt speed preset 0(slow)..13(fast), default 6")
     g.add_argument("--prores-profile", choices=PRORES_PROFILES, default="hq")
-    g.add_argument("--audio", choices=["auto", "copy", "aac", "opus", "flac", "pcm", "none"], default="auto",
+    g.add_argument("--audio", choices=AUDIO, default="auto",
                    help="auto (default) copies the track when the container allows, else re-encodes")
     g.add_argument("--audio-bitrate", type=int, default=192, help="kbit/s for aac / opus (default 192)")
     g.add_argument("--preserve-media", type=int, choices=[0, 1], default=1, help="preserve compatible audio tracks, subtitles, chapters and attachments")
     g.add_argument("--timing", choices=["preserve", "cfr"], default="preserve", help="preserve source presentation times or explicitly convert to constant frame rate")
     g.add_argument("--work-dir", default="", help="persistent rendered-segment cache; omit for temporary workspace")
     g.add_argument("--render-key", default="", help="application render identity, excluding encoding choices")
+    g.add_argument("--post-only", action="store_true", help=argparse.SUPPRESS)
     g.add_argument("--resume", action="store_true", help="reuse validated completed segments from work directory")
     g.add_argument("--pause-file", default="", help="pause at a completed segment boundary when this file exists (exit 75)")
     g.add_argument("--segment-seconds", type=float, default=10, help="checkpoint segment duration (1-60 seconds)")

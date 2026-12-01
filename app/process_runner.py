@@ -7,6 +7,40 @@ import threading
 import time
 
 
+FFMPEG_PROGRESS_ARGS = ["-stats_period", "1", "-progress", "pipe:1", "-nostats"]
+
+
+class FFmpegProgress:
+    """Return advancing (frame, microseconds, bytes) at the end of a progress block."""
+
+    _fields = ("frame", "out_time_us", "total_size")
+
+    def __init__(self):
+        self.values = {}
+        self.high_water = (0, 0, 0)
+
+    def feed(self, line):
+        key, sep, value = line.partition("=")
+        if not sep:
+            return None
+        if key != "progress":
+            if key in self._fields:
+                self.values[key] = value
+            return None
+
+        def number(name):
+            try:
+                return max(0, int(self.values.get(name, 0)))
+            except (TypeError, ValueError):
+                return 0
+
+        current = tuple(number(name) for name in self._fields)
+        if any(now > before for now, before in zip(current, self.high_water)):
+            self.high_water = tuple(max(now, before) for now, before in zip(current, self.high_water))
+            return current
+        return None
+
+
 class RenderCancelled(Exception):
     pass
 

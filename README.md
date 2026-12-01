@@ -2,7 +2,7 @@
 
 面向 Windows 的本地 DLSS 图片与视频增强工作台，提供中文界面、深浅主题和无边框独立窗口。
 
-**[v1.5.0-preview.2 Windows x64 更新包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.2)** · [正式版 v1.4.0](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.4.0)
+**[v1.5.0-preview.3 Windows x64 更新包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.3)** · [正式版 v1.4.0](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.4.0)
 
 ## 快速使用
 
@@ -12,17 +12,19 @@
 
 需要 Windows 10/11 x64、兼容的 NVIDIA 显卡与驱动。独立窗口使用 Microsoft WebView2，缺少时可通过包内微软引导组件联网安装。从旧版升级请解压到新目录并保留旧包。
 
-当前预览版支持 NVENC 硬件编码与失败后的自动回退，也可选装 NVIDIA Maxine 超分与补帧。v1.5.0-preview.2 优化了缩小输出时的补帧耗时，并修复下方列出的问题。NR 运行库保持 **310.9.16.0**，v1.4.0 继续作为正式版。
+当前预览版支持 NVENC 硬件编码与失败后的自动回退，也可选装 NVIDIA Maxine 超分与补帧。v1.5.0-preview.3 支持 VFG 分段续跑、最终编码暂停和磁盘空间不足后继续。NR 运行库保持 **310.9.16.0**，v1.4.0 继续作为正式版。
 
 ### 安装 Windows 预览版
 
-1. 将 [v1.4.0 Windows x64 完整包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.4.0/DLSS-Studio-Windows-x64.zip) 解压到一个新的可写目录；已经装过 preview.1 的用户也请从新的 v1.4.0 副本开始。
-2. 在 [预览版发布页](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.2) 下载 `DLSS-Studio-v1.5.0-preview.2-Update.zip`，解压到刚准备的新目录，使 `apply-preview.py` 与 `DLSS Studio.exe` 同级。附件含 SHA-256 校验文件。
+1. 将 [v1.4.0 Windows x64 完整包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.4.0/DLSS-Studio-Windows-x64.zip) 解压到一个新的可写目录；已有预览版的用户也请从新的 v1.4.0 副本开始，不要覆盖原目录。
+2. 在 [预览版发布页](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.3) 下载 `DLSS-Studio-v1.5.0-preview.3-Update.zip`，解压到刚准备的新目录，使 `apply-preview.py` 与 `DLSS Studio.exe` 同级。附件含 SHA-256 校验文件。
 3. 先关闭工作台，在该目录打开 PowerShell，运行以下命令。更新程序会先下载并校验固定版本的 FFmpeg，再应用预览文件。安装完成后，双击 `DLSS Studio.exe`。
 
    ```powershell
    .\runtime\python.exe .\apply-preview.py
    ```
+
+**旧断点兼容性：** 本版会校验处理脚本和运行环境的身份。未完成的旧版任务不保证能接续，即使复制工作目录也可能需要重算。请在旧版完成在途任务，保留旧目录和已导出的成片；新预览在独立目录运行。
 
 如果更新提示文件被占用，关闭工作台后在同一目录重新运行更新命令即可。
 
@@ -56,6 +58,14 @@
 
 HDR 和可变帧率没有纳入本轮补帧预览。RTX 30 的 FRUC 开发配置见[本地构建说明](packaging/README-nvidia-video.md)。
 
+### v1.5.0-preview.3：暂停、续跑与磁盘空间
+
+修复了中文安装目录下部分视频无法上传的问题。
+
+- 使用原有「暂停 / 继续」。已校验的增强和 VFG 补帧片段会复用；最终编码中暂停后，继续时从头编码成片，增强和补帧无需重做。RTX 30 的 FRUC 未开放补帧途中分段续跑。
+- 成片盘空间不足时，任务会提示输出目录，清理未完成的成片并保留已完成片段；释放空间后点「继续」。磁盘写满不会触发 CPU 编码回退。
+- 在 RTX PRO 6000 Blackwell 上验证了 1080p、4.004 秒硬切样片的最终编码暂停与续跑。成片为 240 帧（60000/1001 fps），音视频均为 4.004 秒，解码画面和音频哈希与连续导出对照一致。磁盘写满用受控测试验证，未做长片压力测试，RTX 30 / 40 尚未实机验证。
+
 ### v1.5.0-preview.2：4K 转 1080p 补帧实测
 
 在 RTX PRO 6000 Blackwell Workstation Edition（驱动 591.86）上，使用同一段 **1 秒 SDR 样片**，从 3840×2160、24 fps 导出到 1920×1080、48 fps，两版均使用 VFG High 和 NVENC AV1 10-bit。以下为单次短样片对比，不代表长视频的耗时。
@@ -67,7 +77,7 @@ HDR 和可变帧率没有纳入本轮补帧预览。RTX 30 的 FRUC 开发配置
 
 输出实测为 48 帧，音视频均从 0 开始、时长均为 1 秒；两版输出的解码音频 SHA-256 相同。
 
-这版修复了以下问题：
+preview.2 修复了以下问题：
 
 - 缩小输出时先缩到目标尺寸再补帧，避免处理最终不会保留的高分辨率像素。
 - 对时间戳确实符合恒定帧率的素材使用准确帧率，修正部分旧导出重新导入后无法得到精确 48 fps 的问题；任务进度会明确显示正在补帧。
@@ -169,7 +179,7 @@ HDR 选支持的 10 bit 编码或高精度母版格式；H.264 导出明确映�
 
 本版完整包已包含这些改动，合并记录见 [PR #1](https://github.com/LeoSasion/DLSS5-Studio-Windows/pull/1)。R2 审查修订已在 RTX PRO 6000 Blackwell、驱动 591.86、原版 NR 310.9.16.0 上完成真实图片/视频 GPU 渲染及独立桌面 E2E。验证范围限于下述短样片与功能，不承诺跨显卡兼容性、普遍提速比例或与旧 CPU 路径逐字节相同。
 
-当时的 RTX VSR 条件构建路径（`--rtx-video-sdk`）未启用。v1.5.0-preview.2 的独立 Maxine VSR/VFG 路径见上方使用说明。310.9.16 Network B 更轻量且输出更温和，不将其描述为与 A 画面相同的无损提速。
+当时的 RTX VSR 条件构建路径（`--rtx-video-sdk`）未启用。当前预览的独立 Maxine VSR/VFG 路径见上方使用说明。310.9.16 Network B 更轻量且输出更温和，不将其描述为与 A 画面相同的无损提速。
 
 第二轮 R2 加入原尺寸 `detail=0` 原始帧直通、后处理批量提交、FP32 纹理轮换、FP16 缓存直接传输与六个相关着色器预编译。未启用模型缓存时跳过整帧缓存指纹；NR 日志明确区分推理、缓存和直通。新增 GPU 后处理耗时统计。原有强度和尺寸含义不变，仍不新增界面选项。
 
@@ -206,6 +216,8 @@ Copy-Item source/out/nvngx.dll_dlssnr.dll app/out/nvngx.dll_dlssnr.dll
 .\app\.venv\Scripts\python.exe -X utf8 -B packaging/build_package.py --package packaging/build/DLSS-Studio-v1.4.0
 .\app\.venv\Scripts\python.exe -X utf8 -B packaging/archive_package.py --package packaging/build/DLSS-Studio-v1.4.0 --output outputs/releases/v1.4.0/DLSS-Studio-Windows-x64.zip
 ```
+
+如果二进制、Python 环境和下载缓存已在另一处准备好，可从 Git 检出运行 `build_package.py --workspace <已准备的工作目录> --package <新的暂存目录>`。它只从该工作目录读取依赖；应用源码、启动器源码和组件清单始终取自执行脚本的 Git 检出。见[源码归属与治理记录](docs/architecture-governance.md)。
 
 构建脚本拒绝覆盖非空暂存目录；已有目录请换新路径。打包会获取固定 WebView2 SDK 并验证微软引导安装器签名。上述命令是构建说明，不代表本次运行库已通过运行测试。历史测试媒体与大型验证输出不进入发行 ZIP。
 
