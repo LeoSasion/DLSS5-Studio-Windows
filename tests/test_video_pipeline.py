@@ -175,6 +175,47 @@ class VideoPipelineTests(unittest.TestCase):
         self.assertEqual([(item["codec_type"], item["codec_name"]) for item in streams],
                          [("video", "h264"), ("audio", "aac")])
 
+    def test_sdr_vfg_downscale_preserves_native_seam_and_reuses_fragments(self):
+        source, output = self.root / "source.mkv", self.root / "result.mkv"
+        self.command(["-f", "lavfi", "-i", "testsrc2=s=128x72:r=8:d=2.5",
+                      "-c:v", "ffv1", source])
+        args = self.args(source, output, "--nr-width", "64", "--nr-height", "36", "--frame-interpolation")
+        args.nvidia_profile = "rtx50"
+        duplicator = self.root / "interpolate.py"
+        duplicator.write_text(
+            "import sys\nsize=64*36*4\n"
+            "while frame := sys.stdin.buffer.read(size):\n"
+            " assert len(frame)==size\n sys.stdout.buffer.write(frame*2)\n", encoding="utf-8")
+        with patch.object(video_pipeline.nvidia_video, "capabilities", return_value={"upscale": False, "interpolation": "vfg"}), \
+                patch.object(video_pipeline.nvidia_video, "effect_files", return_value=[duplicator]), \
+                patch.object(video_pipeline, "vfx_command", return_value=[sys.executable, str(duplicator)]):
+            self.assertEqual(self.run_video(args), 0)
+            work = Path(args.work_dir)
+            snapshot = json.loads((work / "checkpoint.json").read_text(encoding="utf-8"))
+            self.assertEqual(snapshot["dimensions"], [64, 36])
+            self.assertEqual(snapshot["interpolation_rate"], "16")
+            for segment in snapshot["segments"]:
+                visible = video_pipeline.probe_checkpoint(self.ffprobe, work / segment["path"])
+                self.assertEqual((visible["width"], visible["height"], int(visible["nb_read_frames"])), (64, 36, segment["frames"]))
+                if segment.get("raw_path"):
+                    tail = video_pipeline.probe_checkpoint(self.ffprobe, work / segment["raw_path"])
+                    self.assertEqual((tail["width"], tail["height"]), (128, 72))
+            self.assertEqual(video_pipeline.probe_checkpoint(self.ffprobe, output)["nb_read_frames"], "40")
+            calls = self.calls.read_text()
+            args.out = str(self.root / "again.mkv")
+            self.assertEqual(self.run_video(args), 0)
+            self.assertEqual(self.calls.read_text(), calls)
+            self.assertEqual(json.loads((work / "checkpoint.json").read_text())["metrics"]["reused_frames"], 20)
+
+            # A native-size checkpoint must not take compact frames after disabling VFG.
+            args.frame_interpolation = False
+            self.assertEqual(self.run_video(args), 0)
+            native = json.loads((work / "checkpoint.json").read_text(encoding="utf-8"))
+            self.assertNotEqual(native["render_key"], snapshot["render_key"])
+            self.assertEqual(native["dimensions"], [128, 72])
+            self.assertEqual(native["metrics"]["reused_frames"], 0)
+            self.assertEqual(video_pipeline.probe_checkpoint(self.ffprobe, args.out)["nb_read_frames"], "20")
+
     def test_checkpoint_probe_rejects_a_damaged_ffv1_slice(self):
         path = self.root / "checkpoint.nut"
         self.command(["-f", "lavfi", "-i", "testsrc2=s=128x72:r=8:d=1",
@@ -274,7 +315,9 @@ class VideoPipelineTests(unittest.TestCase):
             self.assertEqual(self.run_video(args), PAUSED)
             render.assert_not_called()
         args.post_only = False
-        self.assertEqual(self.run_video(args),0)
+        with patch.object(video_pipeline, "digest", wraps=video_pipeline.digest) as read:
+            self.assertEqual(self.run_video(args),0)
+        self.assertEqual(sum(Path(call.args[0]).name == first["raw_path"] for call in read.call_args_list), 1)
         checkpoint=json.loads((self.root/"work/checkpoint.json").read_text())
         self.assertEqual(checkpoint["segments"][0]["sha256"],first_hash)
         self.assertEqual(self.calls.read_text(),"111")

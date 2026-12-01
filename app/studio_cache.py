@@ -31,6 +31,31 @@ def digest_file(path, check=None):
     return digest.hexdigest()
 
 
+class CheckpointDigests:
+    """Reuse a hash for an unchanged file, including hard links, in one operation."""
+
+    def __init__(self, read=digest_file):
+        self.read = read
+        self.checked = {}
+
+    @staticmethod
+    def stamp(path):
+        stat = path.stat()
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+    def __call__(self, path):
+        path = Path(path)
+        stamp = self.stamp(path)
+        if stamp[1] and stamp in self.checked:
+            return self.checked[stamp]
+        value = self.read(path)
+        if self.stamp(path) != stamp:
+            raise OSError("校验期间文件已改变。")
+        if stamp[1]:
+            self.checked[stamp] = value
+        return value
+
+
 def source_fingerprint(item):
     """Rehash only when our private uploaded file's size or timestamp changed."""
     path = Path(item["path"])
@@ -285,6 +310,7 @@ def clone_work(source, target, render_key):
     if (checkpoint.get("application_render_key") or checkpoint.get("render_key")) != render_key:
         return False
     committed = []
+    verified = CheckpointDigests(digest_file)
     for segment in checkpoint.get("segments", []):
         if not segment.get("completed") or not segment.get("sha256"):
             continue
@@ -298,11 +324,11 @@ def clone_work(source, target, render_key):
                 destination = (target / relative).resolve()
                 if not original.is_relative_to(source) or not destination.is_relative_to(target) or not regular(original):
                     raise ValueError("分段缓存路径无效")
-                if digest_file(original) != expected:
+                if verified(original) != expected:
                     raise ValueError("分段缓存校验失败")
                 checked.append((original, destination, expected))
             for original, destination, expected in checked:
-                if not destination.exists() or digest_file(destination) != expected:
+                if not destination.exists() or verified(destination) != expected:
                     link_or_copy(original, destination)
             committed.append(segment)
         except (OSError, ValueError, KeyError):

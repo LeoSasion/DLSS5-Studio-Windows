@@ -2,7 +2,7 @@
 
 面向 Windows 的本地 DLSS 图片与视频增强工作台，提供中文界面、深浅主题和无边框独立窗口。
 
-**[v1.5.0-preview.3 Windows x64 更新包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.3)** · [正式版 v1.4.0](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.4.0)
+**[v1.5.0-preview.4 Windows x64 更新包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.4)** · [正式版 v1.4.0](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.4.0)
 
 ## 快速使用
 
@@ -12,19 +12,19 @@
 
 需要 Windows 10/11 x64、兼容的 NVIDIA 显卡与驱动。独立窗口使用 Microsoft WebView2，缺少时可通过包内微软引导组件联网安装。从旧版升级请解压到新目录并保留旧包。
 
-当前预览版支持 NVENC 硬件编码与失败后的自动回退，也可选装 NVIDIA Maxine 超分与补帧。v1.5.0-preview.3 支持 VFG 分段续跑、最终编码暂停和磁盘空间不足后继续。NR 运行库保持 **310.9.16.0**，v1.4.0 继续作为正式版。
+当前预览版支持 NVENC 硬件编码与失败后的自动回退，也可选装 NVIDIA Maxine 超分与补帧。v1.5.0-preview.4 减少了 VFG 缩小导出的临时磁盘占用，并减少续跑和重新导出时的重复校验。NR 运行库保持 **310.9.16.0**，v1.4.0 继续作为正式版。
 
 ### 安装 Windows 预览版
 
 1. 将 [v1.4.0 Windows x64 完整包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.4.0/DLSS-Studio-Windows-x64.zip) 解压到一个新的可写目录；已有预览版的用户也请从新的 v1.4.0 副本开始，不要覆盖原目录。
-2. 在 [预览版发布页](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.3) 下载 `DLSS-Studio-v1.5.0-preview.3-Update.zip`，解压到刚准备的新目录，使 `apply-preview.py` 与 `DLSS Studio.exe` 同级。附件含 SHA-256 校验文件。
+2. 在 [预览版发布页](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.4) 下载 `DLSS-Studio-v1.5.0-preview.4-Update.zip`，解压到刚准备的新目录，使 `apply-preview.py` 与 `DLSS Studio.exe` 同级。附件含 SHA-256 校验文件。
 3. 先关闭工作台，在该目录打开 PowerShell，运行以下命令。更新程序会先下载并校验固定版本的 FFmpeg，再应用预览文件。安装完成后，双击 `DLSS Studio.exe`。
 
    ```powershell
    .\runtime\python.exe .\apply-preview.py
    ```
 
-**旧断点兼容性：** 本版会校验处理脚本和运行环境的身份。未完成的旧版任务不保证能接续，即使复制工作目录也可能需要重算。请在旧版完成在途任务，保留旧目录和已导出的成片；新预览在独立目录运行。
+**旧断点兼容性：** preview.4 改变了 VFG 缩小导出的中间片段布局，并继续校验处理脚本和运行环境的身份。旧版（包括 preview.3）未完成的断点不保证能跨版本接续，复制工作目录也可能需要重算。请在旧版完成在途任务，保留旧目录和已导出的成片；新预览在独立目录运行。
 
 如果更新提示文件被占用，关闭工作台后在同一目录重新运行更新命令即可。
 
@@ -57,6 +57,19 @@
 | RTX 30 | Maxine VSR High 路径；尚未实机验证 | FRUC 开发预览，需另取官方 Optical Flow SDK 5.0.7 构建；**尚未用官方 SDK 构建或在 RTX 30 实机验证**。不支持把 VFG 当作 RTX 30 的备用方案 |
 
 HDR 和可变帧率没有纳入本轮补帧预览。RTX 30 的 FRUC 开发配置见[本地构建说明](packaging/README-nvidia-video.md)。
+
+### v1.5.0-preview.4：4K 转 1080p 补帧实测
+
+在 RTX PRO 6000 Blackwell（驱动 591.86）上，用同一条 **12 秒 SDR 样片**从 3840×2160、24 fps 导出到 1920×1080、48 fps。两版均使用 VFG High 和 NVENC AV1 10-bit，从全新任务开始。下表是同机单次对照，磁盘按工作目录文件大小采样，与成片大小无关。
+
+| 指标 | preview.3 | preview.4 | 减少 |
+| --- | ---: | ---: | ---: |
+| 工作目录占用峰值 | 11.60 GiB | 5.99 GiB | 48.3% |
+| 导出总耗时 | 288.4 秒 | 208.1 秒 | 27.8% |
+
+全部 **576 帧解码画面哈希、逐帧 PTS 和帧时长**均一致；解码音频哈希及 AAC 包的 PTS、DTS、时长和数据哈希也一致。两个版本的音频和视频时长均为 **12.000 秒**。 实际发布更新包另行安装复跑，峰值仍为 **5.99 GiB**、总耗时 **228.5 秒**，逐帧与音轨对照同样通过。
+
+当 SDR 素材符合恒定帧率、启用 VFG 且输出宽高都缩小时，程序以目标分辨率保存可见帧，并保留原分辨率的接缝预测帧。续跑或重新导出时，同一次操作只对身份未变的文件做一次完整 SHA-256；文件变化或重启后仍重新校验。VFG 本身未改动，没有新增开关。**未做长片压力测试，RTX 30 / 40 尚未实机验证。**
 
 ### v1.5.0-preview.3：暂停、续跑与磁盘空间
 

@@ -231,6 +231,24 @@ class JobCacheTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/jobs").status_code, 200)
         self.assertEqual(self.client.get("/api/diagnostics").status_code, 200)
 
+    def test_checkpoint_digest_reuses_an_unchanged_hard_link_and_rechecks_damage(self):
+        source, alias = self.root / "original.nut", self.root / "alias.nut"
+        source.write_bytes(b"valid payload")
+        os.link(source, alias)
+        read = Mock(wraps=studio_cache.digest_file)
+        check = studio_cache.CheckpointDigests(read)
+        expected = check(source)
+        self.assertEqual(check(alias), expected)
+        self.assertEqual(read.call_count, 1)
+
+        stamp = source.stat()
+        alias.write_bytes(b"broken packet")
+        os.utime(alias, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 2_000_000_000))
+        self.assertNotEqual(check(source), expected)
+        self.assertEqual(read.call_count, 2)
+        self.assertNotEqual(studio_cache.CheckpointDigests(read)(source), expected)
+        self.assertEqual(read.call_count, 3)
+
     def test_checkpoint_clone_validates_hashes_and_owns_new_files(self):
         source, target = self.root / "one", self.root / "two"
         source.mkdir(); payload = source / "segments/part.mkv"; payload.parent.mkdir(); payload.write_bytes(b"valid")

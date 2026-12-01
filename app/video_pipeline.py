@@ -28,6 +28,7 @@ import uuid
 import nr_video as nv
 import nvidia_video
 from process_runner import FFMPEG_PROGRESS_ARGS, FFmpegProgress
+from studio_cache import CheckpointDigests
 
 PIPELINE_VERSION = "studio-video-pts16-v4b-overlap"
 PAUSED = 75
@@ -391,7 +392,24 @@ def prediction_frames(segment):
     return max(0, segment.get("stored_frames", segment["frames"]) - segment["frames"])
 
 
-def resolve_seam(segment, previous, timeline, work, ffmpeg, raw_pixel, src):
+# FFV1 encodes high-precision RGBA in planar form. Match that layout before
+# swscale so downsizing makes the same samples as the former post-decode resize.
+def compact_filters(raw_pixel, dimensions):
+    width, height = dimensions
+    layout = "gbrap16le" if raw_pixel == "rgba64le" else "bgra"
+    return f"format={layout},scale={width}:{height}:flags={nv.SWS},format={raw_pixel}"
+
+
+def validate_segment(ffprobe, path, frames, dimensions, raw_pixel):
+    record = probe_checkpoint(ffprobe, path)
+    if int(record.get("nb_read_frames", 0)) != frames or (record["width"], record["height"]) != dimensions:
+        raise RuntimeError("片段帧数或尺寸校验未通过，未提交完成点。")
+    if raw_pixel == "rgba64le" and not high_precision(record):
+        raise RuntimeError("高精度片段意外降为 8-bit，未提交完成点。")
+    return record["pix_fmt"]
+
+
+def resolve_seam(segment, previous, timeline, work, ffmpeg, raw_pixel, src, verified=digest, *, compact=None, ffprobe=None):
     """Blend two predictions of the SAME source frames, never adjacent times.
 
     A previous segment keeps a short forward prediction. At a join its first
@@ -409,7 +427,7 @@ def resolve_seam(segment, previous, timeline, work, ffmpeg, raw_pixel, src):
     # Older checkpoints store the prediction after the visible frames in one file.
     raw_start = previous.get("raw_start", previous["frames"])
     previous_raw=(work/previous.get("raw_path",previous["path"])).resolve()
-    if previous_raw.parent!=work or not previous_raw.is_file() or digest(previous_raw)!=previous.get("raw_sha256",previous["sha256"]):
+    if previous_raw.parent!=work or not previous_raw.is_file() or verified(previous_raw)!=previous.get("raw_sha256",previous["sha256"]):
         raise RuntimeError("上一片段的接缝上下文已损坏，请重新处理该片段。")
     command += ["-i",str(previous_raw)]
     has_rest=segment["frames"]>fade
@@ -431,7 +449,10 @@ def resolve_seam(segment, previous, timeline, work, ffmpeg, raw_pixel, src):
     else:
         label="head"
     local_times=[t-segment["source_start"] for t in timeline["pts"][segment["first"]:segment["stop"]]]
-    graph += f"[{label}]settb=1/1000000,setpts='{pts_expression(local_times)}',format={raw_pixel if raw_pixel=='rgba64le' else 'bgra'}[resolved]"
+    graph += f"[{label}]settb=1/1000000,setpts='{pts_expression(local_times)}',format={raw_pixel if raw_pixel=='rgba64le' else 'bgra'}"
+    if compact:
+        graph += "," + compact_filters(raw_pixel, compact)
+    graph += "[resolved]"
     script=work/f"resolved-{segment['index']:06d}.filter"
     script.write_text(graph,encoding="utf-8")
     command += ["-/filter_complex",str(script),"-map","[resolved]","-fps_mode","passthrough","-enc_time_base","1/1000000",
@@ -439,6 +460,8 @@ def resolve_seam(segment, previous, timeline, work, ffmpeg, raw_pixel, src):
     try:
         partial.unlink(missing_ok=True)
         checked(command)
+        if compact:
+            segment = {**segment, "pixel_format": validate_segment(ffprobe, partial, segment["frames"], compact, raw_pixel)}
         partial.replace(target)
     finally:
         discard_video_partial(partial)
@@ -461,10 +484,14 @@ def vfx_command(args, effect, raw_pixel, dimensions, target=(), source_fps=None)
             args._gpu_luid, *map(str, target)]
 
 
-def require_render_space(work, segment, previous, raw_pixel, dimensions):
+def require_render_space(work, segment, previous, raw_pixel, dimensions, compact=None):
     stored = segment["render_stop"] - segment["first"]
     blends = previous is not None and prediction_frames(previous) > 0
-    raw_bytes = dimensions[0] * dimensions[1] * (8 if raw_pixel == "rgba64le" else 4) * (stored + segment["frames"] * blends)
+    visible = segment["frames"]
+    # Compact visible frames and native seam buffers can coexist while writing.
+    native_pixels = dimensions[0] * dimensions[1] * (stored - visible + visible * blends)
+    width, height = compact or dimensions
+    raw_bytes = (native_pixels + width * height * visible) * (8 if raw_pixel == "rgba64le" else 4)
     reserve = max(512 * 1024**2, min(shutil.disk_usage(work).total // 10, 2 * 1024**3))
     require_space(work, raw_bytes + reserve, "写入下一段增强视频")
 
@@ -483,7 +510,7 @@ def warn_remaining_space(work, sample, remaining):
              f"按首段粗估，剩余增强中间文件约需 {estimate/1024**3:.1f} GiB，当前可用 {free/1024**3:.1f} GiB。"})
 
 
-def render_segment(args, src, timeline, segment, work, ffmpeg, ffprobe, raw_pixel, transfer, dimensions, overall, previous=None):
+def render_segment(args, src, timeline, segment, work, ffmpeg, ffprobe, raw_pixel, transfer, dimensions, overall, previous=None, *, verified=digest, compact=None):
     warm = segment["first"] - segment["warm_first"]
     source_start = timeline["pts"][segment["warm_first"]]
     count = segment["render_stop"] - segment["warm_first"]
@@ -515,12 +542,26 @@ def render_segment(args, src, timeline, segment, work, ffmpeg, ffprobe, raw_pixe
                f"format={raw_pixel if raw_pixel=='rgba64le' else 'bgra'}",
                f"setparams=colorspace=gbr:color_primaries={work_primary if transfer!='sdr' else tags[1]}:color_trc={tags[2]}:range=pc"]
     script = work / f"segment-{segment['index']:06d}.filter"
-    script.write_text(",".join(filters), encoding="utf-8")
+    # At the first segment there is no incoming seam. Write its visible frames
+    # at delivery size and keep only the short outgoing prediction at native size.
     encode = [ffmpeg, "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", raw_pixel,
-              "-s", f"{dimensions[0]}x{dimensions[1]}", "-framerate", src["rate"], "-i", "-",
-              "-/filter:v", str(script), "-fps_mode", "passthrough", "-enc_time_base", "1/1000000",
-              "-c:v", "ffv1", "-level", "3", "-coder", "1", "-context", "1", "-g", "1",
-              "-slicecrc", "1", *mux]
+              "-s", f"{dimensions[0]}x{dimensions[1]}", "-framerate", src["rate"], "-i", "-"]
+    ffv1 = ["-fps_mode", "passthrough", "-enc_time_base", "1/1000000", "-c:v", "ffv1",
+            "-level", "3", "-coder", "1", "-context", "1", "-g", "1", "-slicecrc", "1"]
+    visible_size = compact if compact and not blends else dimensions
+    if visible_size != dimensions and tail_partial is not None:
+        graph = ("[0:v]" + ",".join(filters) + "[prepared];[prepared]split[visible][tail];"
+                 f"[visible]trim=end_frame={segment['frames']},{compact_filters(raw_pixel, visible_size)}[small];"
+                 f"[tail]trim=start_frame={segment['frames']},setpts=PTS-STARTPTS[native]")
+        script.write_text(graph, encoding="utf-8")
+        encode += ["-/filter_complex", str(script),
+                   "-map", "[small]", *ffv1, "-f", "nut", str(partial),
+                   "-map", "[native]", *ffv1, "-f", "nut", str(tail_partial)]
+    else:
+        if visible_size != dimensions:
+            filters.append(compact_filters(raw_pixel, visible_size))
+        script.write_text(",".join(filters), encoding="utf-8")
+        encode += ["-/filter:v", str(script), *ffv1, *mux]
     nr_directory=work/"nr"/f"segment-{segment['index']:06d}"
     model_cache_key=hashlib.sha256(json.dumps({"model":args._nr_model_key,
                     "source_range":[segment["warm_first"],segment["render_stop"]]},sort_keys=True).encode()).hexdigest()
@@ -556,24 +597,20 @@ def render_segment(args, src, timeline, segment, work, ffmpeg, ffprobe, raw_pixe
                 if nr_directory.exists():
                     shutil.rmtree(resolved)
                 emit("NRINFO",{"message":"本段 NR 缓存校验不匹配，已丢弃并重新计算。"})
-        formats = []
-        for path, frames in parts:
-            record = probe_checkpoint(ffprobe, path)
-            if int(record.get("nb_read_frames", 0)) != frames or (record["width"], record["height"]) != dimensions:
-                raise RuntimeError("片段帧数或尺寸校验未通过，未提交完成点。")
-            if raw_pixel == "rgba64le" and not high_precision(record):
-                raise RuntimeError("高精度片段意外降为 8-bit，未提交完成点。")
-            formats.append(record["pix_fmt"])
+        fmt = validate_segment(ffprobe, partial, segment["frames"], visible_size, raw_pixel)
+        if tail_partial is not None:
+            validate_segment(ffprobe, tail_partial, lookahead, dimensions, raw_pixel)
         rendered = {**segment, "path": partial.name, "stored_frames": stored_frames, "completed": True,
-                    "metrics": metrics, "pixel_format": formats[0]}
-        resolved=resolve_seam(rendered,previous,timeline,work,ffmpeg,raw_pixel,src)
+                    "metrics": metrics, "pixel_format": fmt}
+        resolved = resolve_seam(rendered, previous, timeline, work, ffmpeg, raw_pixel, src, verified,
+                                compact=compact, ffprobe=ffprobe)
         if not resolved["seam_frames"]:
             partial.replace(target)
             resolved.update(path=target.name, sha256=digest(target), bytes=target.stat().st_size)
         if tail_partial is not None:
             tail = target.with_name(f"tail-{segment['index']:06d}.nut")
             tail_partial.replace(tail)
-            resolved.update(raw_path=tail.name, raw_sha256=digest(tail), raw_start=0)
+            resolved.update(raw_path=tail.name, raw_sha256=verified(tail), raw_start=0)
         resolved["metrics"]["seam_wall_ms"]=resolved["seam_wall_ms"]
         return resolved
     finally:
@@ -992,16 +1029,7 @@ def run_pipeline(args):
                     "runtime":digest(runtime_dll) if runtime_dll.is_file() else "unavailable","drivers":drivers,
                     "model":model_controls,"pixel_format":raw_pixel,"transfer":transfer,"dimensions":dimensions,
                     "working_primaries":working_primaries(src),"media_tools":media_tools},sort_keys=True).encode()).hexdigest()
-        render_key = hashlib.sha256(json.dumps(signature, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         checkpoint_path, timeline_path = work / "checkpoint.json", work / "timeline.json"
-        checkpoint = None
-        if args.resume and checkpoint_path.exists():
-            try:
-                candidate = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-                if candidate.get("render_key") == render_key:
-                    checkpoint = candidate
-            except (OSError, ValueError):
-                pass
         timeline_started = time.monotonic()
         timeline = None
         source_cache=owned_timeline_path(args.inp)
@@ -1021,19 +1049,31 @@ def run_pipeline(args):
         overlap=min(30,max(2,round(src["fps"]*args.seam_seconds))) if args.seam_seconds else 0
         for segment in plan:
             segment["render_stop"]=min(plan[-1]["stop"],segment["stop"]+overlap)
-        if checkpoint is None:
-            checkpoint = {"version": 1, "render_key": render_key, "application_render_key": args.render_key,
-                          "pipeline": PIPELINE_VERSION, "source": {"sha256": source_hash,"color":nv.colour_tags(src),"hdr_side_data":src.get("side_data",[])},
-                          "source_start": plan[0]["source_start"], "duration": plan[-1]["end"],
-                          "total_frames": sum(segment["frames"] for segment in plan),
-                          "pixel_format": raw_pixel, "transfer": transfer, "dimensions": list(dimensions),
-                          "working_primaries":working_primaries(src),
-                          "segments": [], "metrics": {}}
         selected_times = timeline["pts"][plan[0]["first"]:plan[-1]["stop"]]
         requested = getattr(args, "frame_interpolation", False) and not args.nr_motion_vis
         backend = capabilities["interpolation"]
         rate = double_rate(src, selected_times) if requested and transfer == "sdr" else None
         can_interpolate = rate and backend and (backend != "fruc" or raw_pixel == "rgba")
+        compact = desired if can_interpolate and backend == "vfg" and all(d < n for d, n in zip(desired, dimensions)) else None
+        if compact:
+            signature["visible_dimensions"] = compact
+        render_key = hashlib.sha256(json.dumps(signature, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        checkpoint = None
+        if args.resume and checkpoint_path.exists():
+            try:
+                candidate = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+                if candidate.get("render_key") == render_key:
+                    checkpoint = candidate
+            except (OSError, ValueError):
+                pass
+        if checkpoint is None:
+            checkpoint = {"version": 1, "render_key": render_key, "application_render_key": args.render_key,
+                          "pipeline": PIPELINE_VERSION, "source": {"sha256": source_hash,"color":nv.colour_tags(src),"hdr_side_data":src.get("side_data",[])},
+                          "source_start": plan[0]["source_start"], "duration": plan[-1]["end"],
+                          "total_frames": sum(segment["frames"] for segment in plan),
+                          "pixel_format": raw_pixel, "transfer": transfer, "dimensions": list(compact or dimensions),
+                          "working_primaries":working_primaries(src),
+                          "segments": [], "metrics": {}}
         relative_times = [round(stamp-checkpoint["source_start"], 6) for stamp in selected_times]
         frame_map = {"version":1, "actual_start":checkpoint["source_start"],
                     "source_pts_origin":timeline["origin"], "source_times":selected_times,
@@ -1042,6 +1082,7 @@ def run_pipeline(args):
         checkpoint.update(actual_start=checkpoint["source_start"], source_pts_origin=timeline["origin"], timeline_file="frame-map.json")
         existing = {segment["index"]: segment for segment in checkpoint["segments"]}
         completed, reused, render_ms, reused_indexes = [], 0, 0.0, set()
+        verified = CheckpointDigests(digest)
         for segment in plan:
             previous = existing.get(segment["index"])
             valid = (previous and previous.get("completed") and previous.get("frames") == segment["frames"]
@@ -1049,13 +1090,13 @@ def run_pipeline(args):
                      and previous.get("source_end") == segment["source_end"])
             if valid:
                 path = work / previous["path"]
-                valid = path.is_file() and path.resolve().parent == work and digest(path) == previous.get("sha256")
+                valid = path.is_file() and path.resolve().parent == work and verified(path) == previous.get("sha256")
                 if valid and (raw_name := previous.get("raw_path")):
                     if raw_name == previous["path"]:
                         valid = previous.get("raw_sha256") == previous["sha256"]
                     else:
                         raw_path = work / raw_name
-                        valid = raw_path.is_file() and raw_path.resolve().parent == work and digest(raw_path) == previous.get("raw_sha256")
+                        valid = raw_path.is_file() and raw_path.resolve().parent == work and verified(raw_path) == previous.get("raw_sha256")
                 if valid and previous.get("seam_frames"):
                     predecessor=completed[-1] if completed else None
                     valid=bool(predecessor and previous.get("seam_source_sha256")==predecessor.get("raw_sha256",predecessor.get("sha256")))
@@ -1075,12 +1116,12 @@ def run_pipeline(args):
                 emit("NRSTATE", {"status": "paused", "completed_frames": sum(s["frames"] for s in completed)})
                 return PAUSED
             if not args.dry_run:
-                require_render_space(work, segment, completed[-1] if completed else None, raw_pixel, dimensions)
+                require_render_space(work, segment, completed[-1] if completed else None, raw_pixel, dimensions, compact)
                 if not completed and can_interpolate:
                     require_space(work, MIN_INTERPOLATION_FREE_BYTES, "补帧")
                 if len(completed) == 1 and not existing:
                     warn_remaining_space(work, completed[0], checkpoint["total_frames"] - completed[0]["frames"])
-            value = render_segment(args, src, timeline, segment, work, ffmpeg, ffprobe, raw_pixel, transfer, dimensions, plan,completed[-1] if completed else None)
+            value = render_segment(args, src, timeline, segment, work, ffmpeg, ffprobe, raw_pixel, transfer, dimensions, plan,completed[-1] if completed else None, verified=verified, compact=compact)
             if args.dry_run:
                 return 0
             completed.append(value)

@@ -785,7 +785,17 @@ def render(jid, s, item, selection, post_only=False):
         if item["kind"] == "video" and not s.diagnostic and cache_safe and not (folder / "work" / "checkpoint.json").exists():
             with mutex:
                 candidates = [j for j in jobs.values() if j["id"] != jid and j.get("nr_key") == nr_key and j.get("cache_safe", True)]
+            kind, fit = engine.SIZES[s.size]
+            source_dimensions = item.get("width", 0), item.get("height", 0)
+            # A VFG downscale can store visible frames at the delivery size.
+            # Keep those checkpoints separate when switching interpolation, but
+            # still allow the pre-composite model cache below to be reused.
+            compact_possible = (kind == "fit" and all(source_dimensions)
+                                and nvidia_video.capabilities(selection.profile)["interpolation"] == "vfg"
+                                and all(out < src for out, src in zip(nr_video.fit_box(*source_dimensions, fit), source_dimensions)))
             for previous in sorted(candidates, key=lambda j: (j.get("created_at") or 0), reverse=True):
+                if compact_possible and bool(previous.get("settings", {}).get("frame_interpolation")) != s.frame_interpolation:
+                    continue
                 with mutex:
                     if previous["id"] not in jobs:
                         continue
