@@ -158,7 +158,6 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
             if(ioFailed.load()){failed=true;break;}
             auto t=Clock::now();
             ImageF anchor=vsr->Available()?vsr->Upscale(frame.image):((tW!=inW||tH!=inH)?UpscaleTo(gpu,ngx,srCache,frame.image,tW,tH,signalHdr||hdr,srPreset):std::move(frame.image));
-            const uint64_t sourceHash=(cache&&cache->Enabled())?NrVideoCache::Hash(anchor.px.data(),anchor.px.size()*sizeof(float)):0;
             gpuPost.Prepare(anchor.px,(!replay&&!motionVis)?&color:nullptr);
             uploadMs+=elapsed(t);
             t=Clock::now();
@@ -169,7 +168,7 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
             flowMs+=elapsed(t);
             std::vector<uint16_t> nrPixels;
             if(!motionVis&&replay){
-                t=Clock::now();nrPixels=cache->ReadHalf(sourceHash);readbackMs+=elapsed(t);++cachedFrames;
+                t=Clock::now();nrPixels=cache->ReadHalf(anchor.px);readbackMs+=elapsed(t);++cachedFrames;
             }else if(!motionVis){
                 t=Clock::now();
                 auto* cmd=gpu.Begin();
@@ -184,7 +183,7 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
                 nrMs+=elapsed(t);
                 if(evalFailed){failed=true;LogErr("evaluate failed on frame %llu: 0x%08X",frames,static_cast<unsigned>(result));break;}
                 ++evaluatedFrames;
-                if(cache&&cache->Enabled()){t=Clock::now();nrPixels=gpu.ReadbackRgbaHalf(output);readbackMs+=elapsed(t);cache->WriteHalf(sourceHash,nrPixels);}
+                if(cache&&cache->Enabled()){t=Clock::now();nrPixels=gpu.ReadbackRgbaHalf(output);readbackMs+=elapsed(t);cache->WriteHalf(anchor.px,nrPixels);}
             }
             t=Clock::now();
             std::vector<uint8_t> bytes;

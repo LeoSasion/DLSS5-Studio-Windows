@@ -132,6 +132,39 @@ class JobCacheTests(unittest.TestCase):
         self.assertFalse(Path(first["result_path"]).exists())
         self.assertEqual(Path(second["result_path"]).read_bytes(), expected)
 
+    def test_video_stage_can_shorten_a_selection_without_shifting_its_history(self):
+        item = self.upload()
+        item.update(kind="video", duration=4)
+        full = server.Settings(asset_id=item["id"])
+        short = full.model_copy(update={"job_kind": "clip", "clip_start": 0.0, "clip_duration": 2.0})
+        def stage(settings):
+            return studio_cache.model_stage_key(settings, item, self.identity)
+        self.assertEqual(stage(full), stage(short))
+        capped = full.model_copy(update={"frames": 30})
+        self.assertEqual(stage(full), stage(capped))
+        self.assertNotEqual(studio_cache.render_keys(full, item, self.identity),
+                            studio_cache.render_keys(short, item, self.identity))
+        for change in ({"clip_start": .5}, {"local_tone": .5}, {"warmup_frames": 0}):
+            self.assertNotEqual(stage(short), stage(short.model_copy(update=change)))
+        job = {"id": "short", "settings": short.model_dump(), "stage_key": stage(short)}
+        server.jobs[job["id"]] = job
+        work = server.OUTPUTS / job["id"] / "work"
+        segment = work / "nr/segment-000000"
+        segment.mkdir(parents=True)
+        (segment / "model.nrvc.tmp").write_bytes(b"partial")
+        self.assertFalse(list(server.video_stage_candidates(stage(short), short, item)))
+        (segment / "model.nrvc").write_bytes(b"final")
+        self.assertEqual(list(server.video_stage_candidates(stage(short), short, item)), [job])
+        self.assertFalse(list(server.video_stage_candidates(stage(full), full, item)))
+        job["settings"] = capped.model_dump()
+        self.assertFalse(list(server.video_stage_candidates(stage(full), full, item)))
+        self.assertFalse(list(server.video_stage_candidates(stage(full), full.model_copy(update={"frames": 40}), item)))
+        self.assertEqual(list(server.video_stage_candidates(stage(full), full.model_copy(update={"frames": 20}), item)), [job])
+        (work / "frame-map.json").write_text("previous selection")
+        target = server.OUTPUTS / "next/work"
+        self.assertTrue(studio_cache.clone_neural_cache(work, target))
+        self.assertEqual([p.name for p in target.rglob("*") if p.is_file()], ["model.nrvc"])
+
     def test_corrupt_cached_result_is_not_reused(self):
         item = self.upload(); first = self.submit(item); self.render_image(first)
         Path(first["result_path"]).write_bytes(b"changed")

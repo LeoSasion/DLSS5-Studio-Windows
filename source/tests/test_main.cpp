@@ -15,6 +15,7 @@
 #include "dlss.h"
 #include "gpu.h"
 #include "image.h"
+#include "nr_video_cache.h"
 #include "pipeline.h"
 
 #include <algorithm>
@@ -435,6 +436,42 @@ static void Test_NrProtocol() {
     EXPECT_THROWS(ParseCli({"--nr-video","--nr-fps","0"}));
     EXPECT_THROWS(ParseCli({"--nr-video","--nr-primaries","unknown"}));
     EXPECT_THROWS(ParseCli({"--nr-video","--nr-in","16384x16384"}));
+}
+
+static void Test_VideoCachePrefix() {
+    const auto directory = TempDir() / ("nrvc-" + std::to_string(GetCurrentProcessId()) +
+                                        "-" + std::to_string(GetTickCount64()));
+    const auto file = directory / "model.nrvc";
+    const std::vector<float> source(4, .5f);
+    const std::vector<uint16_t> pixels(4, 17);
+    {
+        NrVideoCache::Store writer(directory.wstring(), 1, 1, 2, 42);
+        writer.WriteHalf(source, pixels);
+        writer.WriteHalf(source, pixels);
+        writer.Finish(true);
+    }
+    {
+        NrVideoCache::Store shorter(directory.wstring(), 1, 1, 1, 42);
+        EXPECT_TRUE(shorter.Replay());
+        EXPECT_TRUE(shorter.ReadHalf(source) == pixels);
+        EXPECT_THROWS(shorter.ReadHalf(source));
+    }
+    {
+        NrVideoCache::Store longer(directory.wstring(), 1, 1, 3, 42);
+        EXPECT_TRUE(!longer.Replay());
+    }
+    {
+        std::fstream damaged(file, std::ios::in | std::ios::out | std::ios::binary);
+        damaged.seekp(-1, std::ios::end);
+        damaged.put('\x7f');
+    }
+    {
+        NrVideoCache::Store reader(directory.wstring(), 1, 1, 2, 42);
+        EXPECT_TRUE(reader.ReadHalf(source) == pixels);
+        EXPECT_THROWS(reader.ReadHalf(source));
+    }
+    EXPECT_TRUE(!fs::exists(file));
+    fs::remove(directory);
 }
 
 static void Test_MetricsIdentity() {
@@ -964,6 +1001,7 @@ int main(int argc, char** argv) {
         {"ParseArgsValues", Test_ParseArgsValues, false},
         {"ParseArgsErrors", Test_ParseArgsErrors, false},
         {"NrProtocol",Test_NrProtocol,false},
+        {"VideoCachePrefix", Test_VideoCachePrefix, false},
         {"MetricsIdentity", Test_MetricsIdentity, false},
         {"MetricsKnownError", Test_MetricsKnownError, false},
         {"MetricsSizeMismatch", Test_MetricsSizeMismatch, false},

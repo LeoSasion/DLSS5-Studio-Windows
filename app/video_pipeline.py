@@ -564,7 +564,7 @@ def render_segment(args, src, timeline, segment, work, ffmpeg, ffprobe, raw_pixe
         encode += ["-/filter:v", str(script), *ffv1, *mux]
     nr_directory=work/"nr"/f"segment-{segment['index']:06d}"
     model_cache_key=hashlib.sha256(json.dumps({"model":args._nr_model_key,
-                    "source_range":[segment["warm_first"],segment["render_stop"]]},sort_keys=True).encode()).hexdigest()
+                    "source_start":segment["warm_first"]},sort_keys=True).encode()).hexdigest()
     native = (src["w"], src["h"])
     vsr = getattr(args, "_vsr", False)
     tool=engine_command(args, src, native if vsr else dimensions, raw_pixel, transfer)

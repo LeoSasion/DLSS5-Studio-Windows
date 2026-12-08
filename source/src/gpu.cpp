@@ -311,9 +311,6 @@ void GpuContext::Initialize(bool enableDebugLayer, int adapterIndex) {
                                                IID_PPV_ARGS(&m_queryReadback)));
     CHECK_HR(m_queue->GetTimestampFrequency(&m_timestampFreq));
 
-    CreateDownsamplePipeline();
-    CreatePostPipeline();
-
     LogDebug("D3D12 device ready on %s (%zu MB VRAM)", m_adapterName.c_str(), m_vramMB);
 }
 
@@ -502,6 +499,7 @@ void GpuContext::RecordPostPass(ID3D12PipelineState* pso, const GpuTexture& srv0
 }
 
 void GpuContext::RecordEncodeSrgb(GpuTexture& srcLinear, GpuTexture& dstSrgb) {
+    if (!m_psoEncode) CreatePostPipeline();
     PostConstants c{};
     c.size[0] = static_cast<uint32_t>(dstSrgb.w);
     c.size[1] = static_cast<uint32_t>(dstSrgb.h);
@@ -510,6 +508,7 @@ void GpuContext::RecordEncodeSrgb(GpuTexture& srcLinear, GpuTexture& dstSrgb) {
 
 void GpuContext::RecordComposite(GpuTexture& origLinear, GpuTexture& nrSrgb, GpuTexture& dstU8,
                                  float detail, float colour) {
+    if (!m_psoComposite) CreatePostPipeline();
     PostConstants c{};
     c.size[0] = static_cast<uint32_t>(dstU8.w);
     c.size[1] = static_cast<uint32_t>(dstU8.h);
@@ -519,6 +518,7 @@ void GpuContext::RecordComposite(GpuTexture& origLinear, GpuTexture& nrSrgb, Gpu
 }
 
 void GpuContext::RecordFlowVis(GpuTexture& motion, GpuTexture& dstU8, float maxMag) {
+    if (!m_psoFlowVis) CreatePostPipeline();
     PostConstants c{};
     c.size[0] = static_cast<uint32_t>(dstU8.w);
     c.size[1] = static_cast<uint32_t>(dstU8.h);
@@ -912,6 +912,7 @@ std::vector<uint8_t> GpuContext::ReadbackPackedRgba(GpuTexture& tex) {
 void GpuContext::RecordDownsample(const DownsampleArgs& a) {
     CHECK(m_listOpen);
     CHECK(a.src && a.dstColor && a.dstDepth && a.dstMotion);
+    if (!m_pso) CreateDownsamplePipeline();
 
     // The root descriptor table expects SRV then three UAVs, contiguous.
     const int base = AllocDescriptor();

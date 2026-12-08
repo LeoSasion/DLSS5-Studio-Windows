@@ -131,6 +131,12 @@ def processing_key(settings, item, runtime):
 
 def model_stage_key(settings, item, runtime):
     values = canonical_settings(settings, item, neural=True)
+    if item["kind"] == "video":
+        # The first decoded frame fixes the temporal history. The native cache
+        # checks that a completed segment contains every requested frame.
+        values.pop("clip_duration", None)
+        values.pop("frames", None)
+        values["clip_start"] = float(values["clip_start"])
     for key in ("detail", "color", "stability", "protect_region", "protect_skin", "protect_highlights"):
         values.pop(key, None)
     value = {"schema": CACHE_SCHEMA, "source": source_fingerprint(item), "kind": item["kind"],
@@ -355,21 +361,17 @@ def clone_neural_cache(source, target):
     if not original_root.is_dir() or not regular(original_root):
         return False
     copied = False
-    for base, directories, files in os.walk(original_root, followlinks=False):
-        directories[:] = [name for name in directories if regular(Path(base) / name)]
-        for name in files:
-            original = Path(base) / name
-            if not original.is_file() or not regular(original):
+    for segment in original_root.glob("segment-*"):
+        try:
+            if not segment.is_dir() or not regular(segment):
                 continue
-            destination = target / original.relative_to(source)
-            try:
-                link_or_copy(original, destination)
-                copied = True
-            except OSError:
-                continue
-    if copied:
-        for name in ("timeline.json", "frame-map.json"):
-            original = source / name
+            original = segment / "model.nrvc"
             if original.is_file() and regular(original):
-                link_or_copy(original, target / name)
+                link_or_copy(original, target / original.relative_to(source))
+                copied = True
+        except OSError:
+            continue
+    original = source / "timeline.json"
+    if copied and original.is_file() and regular(original):
+        link_or_copy(original, target / original.name)
     return copied

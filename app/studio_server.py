@@ -721,6 +721,21 @@ def clean_export_partials(jid, container):
         pass
 
 
+def video_stage_candidates(stage_key, settings, item, exclude=None):
+    full_duration = item.get("duration") or float("inf")
+    duration = settings.clip_duration if settings.job_kind == "clip" else full_duration
+    for job in jobs.values():
+        if job["id"] == exclude or job.get("stage_key") != stage_key or not job.get("cache_safe", True):
+            continue
+        previous = job.get("settings", {})
+        limit = previous.get("frames", 0)
+        if limit and (not settings.frames or limit < settings.frames):
+            continue
+        coverage = previous.get("clip_duration", 0) if previous.get("job_kind") == "clip" else full_duration
+        if coverage >= duration and any((OUTPUTS / job["id"] / "work" / "nr").glob("segment-*/model.nrvc")):
+            yield job
+
+
 def render(jid, s, item, selection, post_only=False):
     with mutex:
         if jobs[jid].get("status") in {"paused", "done", "cancelled"}:
@@ -809,7 +824,7 @@ def render(jid, s, item, selection, post_only=False):
                         cache_leases.discard(previous["id"])
             if not (folder / "work" / "nr").exists():
                 with mutex:
-                    neural_candidates = [j for j in jobs.values() if j["id"] != jid and j.get("stage_key") == stage_key and j.get("cache_safe", True)]
+                    neural_candidates = list(video_stage_candidates(stage_key, s, item, exclude=jid))
                 for previous in sorted(neural_candidates, key=lambda j: (j.get("created_at") or 0), reverse=True):
                     with mutex:
                         if previous["id"] not in jobs:
@@ -1254,8 +1269,7 @@ def cache_lookup(settings: Settings):
         safe = identity.get("cacheable", True)
         cached = completed_match(key) if safe else None
         stage = image_stage_match(nr_key) if item["kind"] == "image" and safe else None
-        video_stage = safe and item["kind"] == "video" and any(j.get("stage_key") == stage_key and j.get("cache_safe", True) and
-            (OUTPUTS / j["id"] / "work" / "nr").is_dir() for j in jobs.values())
+        video_stage = safe and item["kind"] == "video" and any(video_stage_candidates(stage_key, settings, item))
         return {"cache_key": key, "nr_key": nr_key, "stage_key": stage_key, "coverage_key": coverage_key, "cacheable": safe, "exact": bool(cached),
                 "job_id": cached["id"] if cached else None, "stage_reusable": bool(stage or video_stage),
                 "ranges": coverage_for(item, coverage_key=coverage_key)}
