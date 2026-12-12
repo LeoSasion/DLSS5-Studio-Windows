@@ -37,7 +37,7 @@
     form.elements.codec.value='prores';form.elements.codec.dispatchEvent(new Event('change',{bubbles:true}));
     form.elements.frames.value=16;
     let failedPoll=false;
-    window.fetch=async(url,...args)=>{if(!failedPoll&&/^\/api\/jobs\/[a-f0-9]{32}$/.test(String(url))){failedPoll=true;throw new TypeError('simulated polling disconnect')}return originalFetch(url,...args)};
+    window.fetch=async(url,...args)=>{if(!failedPoll&&/^\/api\/jobs\/[a-f0-9]{32}(?:\?poll=1)?$/.test(String(url))){failedPoll=true;throw new TypeError('simulated polling disconnect')}return originalFetch(url,...args)};
     click('#start-button');await wait(()=>failedPoll&&document.querySelector('#status-text').textContent==='正在重连…','Polling retry');
     assert(state.busy&&!document.querySelector('#job-progress').hidden,'Polling disconnect unlocked a running job');
     const retryId=state.job;

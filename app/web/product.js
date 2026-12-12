@@ -9,9 +9,10 @@ function settingSummary(values={}){
   if(values.render_scale&&values.render_scale!==1)changes.push(`推理 ${Math.round(values.render_scale*100)}%`);
   return `${values.style||'默认'} · 强度 ${Math.round((values.intensity??1)*100)}%${changes.length?' · '+changes.join(' · '):''}`;
 }
-function resultDirty(){
+function resultDirty(desired){
   const output=currentOutput();if(!output?.settings||!state.asset)return false;
-  const desired=settings(),keys=[...renderKeys];
+  desired??=settings();
+  const keys=[...renderKeys];
   if(state.mode==='video'&&output.job_kind!=='frame'){
     const range=videoPlayer.getSelection(),clip=output.job_kind==='clip';
     if(clip===range.full||clip&&(Math.abs(range.start-output.settings.clip_start)>.000001||Math.abs(range.duration-output.settings.clip_duration)>.000001))return true;
@@ -23,32 +24,46 @@ function resultDirty(){
     else if(codec!=='ffv1'){keys.push('cq','bitrate');if(!codec.startsWith('h264_'))keys.push('bit_depth');if(codec.endsWith('_nvenc'))keys.push('enc_preset')}
   }
   const defaults={protect_region:[],protect_skin:0,protect_highlights:0,stability:0,render_scale:1,timing_mode:'preserve',preserve_media:true,frame_interpolation:false};
-  return keys.some(key=>desired[key]!==undefined&&JSON.stringify(desired[key])!==JSON.stringify(output.settings[key]??defaults[key]));
+  return keys.some(key=>{
+    const actual=output.settings[key]??defaults[key];
+    if(desired[key]===undefined||desired[key]===actual)return false;
+    return key!=='protect_region'||JSON.stringify(desired[key])!==JSON.stringify(actual);
+  });
+}
+function paintDraft(values){
+  const output=currentOutput(),dirty=resultDirty(values),video=state.mode==='video',locked=state.busy||state.uploading;
+  const range=videoPlayer.getSelection();
+  if(dirty&&!locked&&$('#status-text').textContent.includes('完成'))status('设置待应用');
+  if(!dirty&&!locked&&$('#status-text').textContent==='设置待应用')status('处理完成','done');
+  if(!locked){
+    const button=$('#start-button span'),label=video?dirty?'应用设置并处理':range.full?'处理整段视频':'处理选中片段':dirty?'应用设置并重新处理':'开始处理';
+    if(button.textContent!==label)button.textContent=label;
+  }
+  const download=$('#download-label'),label=output?.job_kind==='frame'?'下载此帧':output?.job_kind==='clip'?'下载此片段':dirty?'下载已有结果':'下载结果';
+  if(download.textContent!==label)download.textContent=label;
+  return dirty;
 }
 function refreshProduct(){
-  const output=currentOutput(),dirty=resultDirty(),video=state.mode==='video',locked=state.busy||state.uploading;
-  const range=videoPlayer.getSelection();
+  const output=currentOutput(),locked=state.busy||state.uploading;
   $('#apply-preset').disabled=locked||!$('#user-presets').value;$('#delete-preset').disabled=locked||!$('#user-presets').value;
   $('.view-switch').hidden=!state.asset;$('.zoom-controls').hidden=!state.asset;
   $('#upload-button span').textContent=state.asset?'更换素材':'选择素材';
   const kind=output?.job_kind==='frame'?`单帧 ${StudioVideoPlayer.formatTime(output.frame_time)}`:output?.job_kind==='clip'?`片段 ${StudioVideoPlayer.formatTime(output.clip_start)} 起`:'已生成结果';
-  $('#download').title=output?`${kind} · ${output.width} × ${output.height} · ${settingSummary(output.settings)}`:'';
-  if(dirty&&!locked&&$('#status-text').textContent.includes('完成'))status('设置待应用');
-  if(!dirty&&!locked&&$('#status-text').textContent==='设置待应用')status('处理完成','done');
-  if(!locked)$('#start-button span').textContent=video?dirty?'应用设置并处理':range.full?'处理整段视频':'处理选中片段':dirty?'应用设置并重新处理':'开始处理';
-  $('#download-label').textContent=output?.job_kind==='frame'?'下载此帧':output?.job_kind==='clip'?'下载此片段':dirty?'下载已有结果':'下载结果';
+  $('#download').title=output?[output.asset?.name,kind,`${output.width} × ${output.height}`,StudioCore.outputSummary(output),settingSummary(output.settings)].filter(Boolean).join(' · '):'';
   const values=settings();
+  paintDraft(values);
   const codec=$('#codec');codec.title=($('#codec-note').textContent||'')+' '+(values.codec==='prores'?'适合后期剪辑，文件较大。':values.codec==='ffv1'?'适合无损归档，文件很大。':values.codec==='av1_svt'?'适合较小文件，CPU 编码耗时较长。':'适合较小文件与日常播放。')+(!options.nvenc_available?' 当前显卡编码不可用，使用 CPU 编码；影像增强仍由 GPU 完成。':'');
 }
-function settingsChanged(){
+function settingsChanged(event){
   if(state.busy)return;
-  paintBitrate();refreshProduct();
-  if(resultDirty()&&!$('#notice').classList.contains('error'))$('#notice').hidden=true;
-  saveSession();
-  window.StudioEnhancements?.settingsChanged();
+  if(!event?.target||event.target.id==='size-preset')paintBitrate();
+  const dirty=paintDraft(settings());
+  if(dirty&&!$('#notice').hidden&&!$('#notice').classList.contains('error'))$('#notice').hidden=true;
+  if(event?.type==='change')saveSession();else scheduleSave();
+  window.StudioEnhancements?.settingsChanged(dirty);
 }
-document.addEventListener('input',event=>{if(event.target.form===form)settingsChanged()});
-document.addEventListener('change',event=>{if(event.target.form===form)settingsChanged()});
+document.addEventListener('input',event=>{if(event.target.form===form)settingsChanged(event)});
+document.addEventListener('change',event=>{if(event.target.form===form)settingsChanged(event)});
 $$('[data-style]').forEach(button=>button.addEventListener('click',settingsChanged));
 const presetsKey='dlss-user-presets-v1';
 let userPresets=[];

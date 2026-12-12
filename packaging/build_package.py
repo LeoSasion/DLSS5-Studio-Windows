@@ -7,6 +7,7 @@ import subprocess
 import urllib.request
 import zipfile
 import argparse
+from engine_build import MANIFEST, payload, verify_build
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "packaging" / "build"
@@ -21,10 +22,13 @@ args = parser.parse_args()
 PACKAGE = args.package.resolve()
 WORKSPACE = args.workspace.resolve()
 INPUT = WORKSPACE / "app"
-ENGINE = args.engine_out.resolve() if args.engine_out else INPUT / "out"
-for name in ("video2dlssnr.exe", "nvngx.dll_dlssnr.dll"):
-    if not (ENGINE / name).is_file():
-        raise SystemExit(f"Engine build is incomplete: {ENGINE / name}")
+ENGINE = args.engine_out.resolve() if args.engine_out else ROOT / "source/out"
+if not args.engine_out and not (ENGINE / MANIFEST).is_file():
+    ENGINE = INPUT / "out"
+try:
+    engine_build = verify_build(ROOT, ENGINE)
+except ValueError as exc:
+    raise SystemExit(str(exc)) from exc
 CACHE = WORKSPACE / "packaging" / "cache"
 # This LGPL build uses NVENC API 13.0, which still works with R590 drivers.
 FFMPEG_BUILD = "ffmpeg-N-124278-gcc3ca17127-win64-lgpl"
@@ -77,15 +81,17 @@ shutil.copytree(ROOT / "app/web", app / "web", ignore=ignore)
 # superseded DLLs stay available for rollback without inflating every release.
 shutil.copytree(INPUT / "out", app / "out",
                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", "dlss5", "nvngx_dlssnr.dll",
-                                             "video2dlssnr.exe", "nvngx.dll_dlssnr.dll", "nvngx_vsr.dll",
+                                             "video2dlssnr.exe", "nvngx.dll_dlssnr.dll", "nvngx_vsr.dll", MANIFEST,
                                              "ffmpeg.exe", "ffprobe.exe", "nvidia-vfx", "nvidia-fruc"))
 with zipfile.ZipFile(ffmpeg_archive) as archive:
     for name in ("ffmpeg.exe", "ffprobe.exe"):
         with archive.open(f"{FFMPEG_BUILD}/bin/{name}") as source, (app / "out" / name).open("wb") as target:
             shutil.copyfileobj(source, target)
-for name in ("video2dlssnr.exe", "nvngx.dll_dlssnr.dll", "nvngx_vsr.dll"):
-    if (ENGINE / name).is_file():
-        shutil.copy2(ENGINE / name, app / "out" / name)
+for name in engine_build["files"]:
+    shutil.copy2(ENGINE / name, app / "out" / name)
+if payload(app / "out") != engine_build["files"]:
+    raise SystemExit("Engine payload changed during staging")
+(app / "out" / MANIFEST).write_text(json.dumps(engine_build, indent=2) + "\n", encoding="utf-8")
 for relative in sorted({entry["path"] for entry in components["profiles"].values()}):
     source = (INPUT / relative).resolve()
     if not source.is_relative_to((INPUT / "out/dlss5").resolve()) or source.name != "nvngx_dlssnr.dll":

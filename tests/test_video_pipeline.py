@@ -20,11 +20,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "app"))
 import nr_video
 import render_engine
+import studio_cache
 from studio_cache import clone_work
 import video_pipeline
 from video_pipeline import PAUSED, run_pipeline, source_timeline, resolve_seam, digest, timeline_payload, read_timeline_cache, atomic_json
 from video_quality import analyze, global_shift
-from process_runner import ProcessGroup
+from process_runner import ProcessGroup, RenderCancelled
 
 
 def hdr_metadata_fixture(data):
@@ -90,11 +91,223 @@ class VideoPipelineTests(unittest.TestCase):
 
     def args(self, source, output, *extra):
         return nr_video.build_parser().parse_args(["--in",str(source),"--out",str(output),"--exe",str(self.engine),
-            "--codec","ffv1","--work-dir",str(self.root/"work"),"--segment-seconds","1","--warmup-frames","3","--resume",*extra])
+            "--codec","ffv1","--work-dir",str(self.root/"work"),"--segment-seconds","1","--warmup-frames","3",
+            "--render-key","fixture-render","--nr-cache-key","fixture-model","--resume",*extra])
 
     def run_video(self, args):
         with redirect_stdout(io.StringIO()):
             return run_pipeline(args)
+
+    def test_probe_shares_one_snapshot_but_not_mutable_metadata(self):
+        source, replacement = self.root / "source.mkv", self.root / "replacement.mkv"
+        self.command(["-f","lavfi","-i","testsrc2=s=128x72:r=8:d=1",
+                      "-f","lavfi","-i","sine=duration=1","-c:v","ffv1","-c:a","pcm_s16le",source])
+        self.command(["-f","lavfi","-i","testsrc2=s=96x64:r=8:d=1","-c:v","ffv1",replacement])
+        with patch.object(nr_video, "_probe_bytes", wraps=nr_video._probe_bytes) as probe:
+            first = nr_video.probe(self.ffprobe, str(source))
+            first["audio_streams"].clear()
+            second = nr_video.probe(self.ffprobe, str(source))
+            self.assertEqual((second["w"], len(second["audio_streams"])), (128, 1))
+            self.assertEqual(probe.call_count, 1)
+            replacement.replace(source)
+            third = nr_video.probe(self.ffprobe, str(source))
+            self.assertEqual((third["w"], len(third["audio_streams"])), (96, 0))
+            self.assertEqual(probe.call_count, 2)
+
+    def test_resume_reuses_validated_timeline_and_repairs_a_damaged_map(self):
+        source = self.root / "source.mkv"
+        self.command(["-f","lavfi","-i","testsrc2=s=96x64:r=8:d=1","-c:v","ffv1",source])
+        args = self.args(source, self.root / "out.mkv")
+        self.assertEqual(self.run_video(args), 0)
+        timeline = self.root / "work" / "timeline.json"
+        original = timeline.read_bytes()
+        with patch.object(video_pipeline, "atomic_json", wraps=atomic_json) as writes, \
+             patch.object(video_pipeline, "source_timeline", wraps=source_timeline) as scan:
+            self.assertEqual(self.run_video(args), 0)
+            scan.assert_not_called()
+            self.assertNotIn(timeline.name, [call.args[0].name for call in writes.call_args_list])
+            edited = json.loads(original)
+            edited["timeline"]["pts"][1] += .001
+            timeline.write_text(json.dumps(edited))
+            self.assertEqual(self.run_video(args), 0)
+            self.assertEqual(scan.call_count, 1)
+            self.assertEqual(timeline.read_bytes(), original)
+            self.assertEqual(self.calls.read_text(), "1")
+
+    def test_audio_validation_precedes_render_and_checks_only_mapped_streams(self):
+        source, result = self.root / "tracks.mkv", self.root / "result.webm"
+        self.command(["-f","lavfi","-i","testsrc2=s=128x72:r=8:d=1",
+                      "-f","lavfi","-i","sine=duration=1","-f","lavfi","-i","sine=duration=1",
+                      "-map","0:v","-map","1:a","-map","2:a","-c:v","ffv1",
+                      "-c:a:0","libopus","-c:a:1","aac",source])
+        self.assertEqual(nr_video.AUDIO_BY_CONTAINER["webm"], ["auto","copy","opus","none"])
+        self.assertTrue(all("pcm" not in modes for modes in nr_video.AUDIO_BY_CONTAINER.values()))
+        nr_video.validate_audio("webm","aac",[])
+        nr_video.validate_audio("webm","copy",["opus","aac"],False)
+        args = self.args(source,result,"--codec","av1_svt","--sw-preset","10")
+        for mode in ("aac","flac","copy"):
+            args.audio = mode
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError,"WEBM"):
+                self.run_video(args)
+        self.assertFalse(self.calls.exists())
+        args.audio = "auto"
+        self.assertEqual(self.run_video(args),0)
+        audio = [s["codec_name"] for s in self.info(result)["streams"] if s["codec_type"]=="audio"]
+        self.assertEqual(audio, ["opus","opus"])
+
+    def test_anamorphic_display_aspect_survives_rotation_resize_and_preview(self):
+        source, result = self.root / "source.mp4", self.root / "result.mkv"
+        self.command(["-f","lavfi","-i","testsrc2=s=128x72:r=8:d=1",
+                      "-vf","setsar=4/3","-c:v","libopenh264",source])
+        for rotation, sar, dar in [(0,"4:3","64:27"),(90,"3:4","27:64")]:
+            rotated = self.root / f"{rotation}.mp4"
+            self.command(["-display_rotation",str(rotation),"-i",source,"-c","copy",rotated])
+            src = nr_video.probe(self.ffprobe,str(rotated))
+            self.assertEqual((src["sample_aspect_ratio"],src["display_aspect_ratio"]), (sar, dar))
+            for scale in (1,.5):
+                with self.subTest(rotation=rotation, scale=scale):
+                    self.assertEqual(self.run_video(self.args(rotated,result,"--nr-scale",str(scale))),0)
+                    info = self.info(result)["streams"][0]
+                    self.assertEqual(info["display_aspect_ratio"], dar)
+                    self.assertEqual((info["width"],info["height"]), (src["w"]*scale,src["h"]*scale))
+                    self.assertEqual(video_pipeline.probe_checkpoint(self.ffprobe,result)["nb_read_frames"],"8")
+            preview = render_engine.make_preview(str(result), nvenc=False)
+            self.assertEqual(self.info(preview)["streams"][0]["display_aspect_ratio"],dar)
+
+    def test_disable_preservation_keeps_only_requested_primary_audio(self):
+        source, result = self.root / "source.mkv", self.root / "result.mkv"
+        chapter = self.root / "chapters.txt"
+        chapter.write_text(";FFMETADATA1\ntitle=Private\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=800\ntitle=DemoTitle\n")
+        caption = self.root / "caption.srt"
+        caption.write_text("1\n00:00:00,200 --> 00:00:00,700\nCaption\n")
+        self.command(["-f","lavfi","-i","testsrc2=s=128x72:r=8:d=1",
+                      "-f","lavfi","-i","sine=duration=1","-f","lavfi","-i","sine=duration=1",
+                      "-i",caption,"-i",chapter,"-map","0:v","-map","1:a","-map","2:a","-map","3:s",
+                      "-map_metadata","4","-map_chapters","4","-c:v","ffv1","-c:a","pcm_s16le","-c:s","srt",
+                      "-attach",caption,"-metadata:s:t:0","mimetype=text/plain",source])
+        original = nr_video.probe(self.ffprobe,str(source))
+        self.assertEqual([len(original[k]) for k in ("audio_streams","chapters","subtitle_streams","attachments")],
+                         [2,1,1,1])
+        for mode, tracks in [("auto",1),("none",0)]:
+            self.assertEqual(self.run_video(self.args(source,result,"--preserve-media","0","--audio",mode)),0)
+            after = nr_video.probe(self.ffprobe,str(result))
+            self.assertEqual([len(after[k]) for k in ("audio_streams","chapters","subtitle_streams","attachments")],
+                             [tracks,0,0,0])
+            self.assertNotIn("Private",json.dumps(self.info(result)))
+
+    def test_source_pts_windows_precede_export_and_reuse_validated_sidecar(self):
+        folder = self.root / "uploads" / ("b"*32)
+        folder.mkdir(parents=True)
+        source = folder / "source.mkv"
+        self.command(["-f","lavfi","-i","testsrc2=s=128x72:r=40:d=0.2",
+                      "-vf","select='eq(n,0)+eq(n,4)+eq(n,5)+eq(n,7)'","-fps_mode","passthrough","-c:v","ffv1",source])
+        item = {"path":str(source)}
+        self.assertTrue(nr_video.probe(self.ffprobe,str(source))["vfr"])
+        with patch.object(video_pipeline,"__file__",str(self.root/"video_pipeline.py")), \
+                patch.object(video_pipeline,"source_timeline",wraps=source_timeline) as scan:
+            first = video_pipeline.source_timeline_window(item, .1)
+            self.assertEqual([f["source_time"] for f in first["frames"]],[0,.1,.125,.175])
+            self.assertTrue(first["exact"])
+            self.assertEqual((first["index"],first["total_frames"],first["duration"]),(1,4,.2))
+            self.assertEqual(video_pipeline.source_timeline_window(item,.126,1)["frames"],
+                             [{"index":2,"source_time":.125}])
+            scan.assert_called_once()
+            studio_cache.source_fingerprint(item)
+            self.assertEqual(video_pipeline.source_timeline_window(item,.1),first)
+            scan.assert_called_once()
+            sidecar = folder/"source.timeline.json"
+            sidecar.write_text("[]")
+            video_pipeline._source_points.cache_clear()
+            self.assertEqual(video_pipeline.source_timeline_window(item,.1,write_cache=False),first)
+            self.assertEqual(sidecar.read_text(),"[]")
+            self.assertEqual(video_pipeline.source_timeline_window(item,.1),first)
+            self.assertEqual(scan.call_count,3)
+            with self.assertRaises(ValueError):
+                video_pipeline.source_timeline_window(item,float("nan"))
+
+    def test_parallel_timestamp_scan_matches_full_decode_in_presentation_order(self):
+        for encoder, options in (("libopenh264", []), ("libkvazaar", ["-kvazaar-params","preset=ultrafast:threads=2"])):
+            with self.subTest(encoder=encoder):
+                source = self.root / f"{encoder}.mp4"
+                self.command(["-f","lavfi","-i","testsrc2=s=128x72:r=24:d=2",
+                              "-vf","select='not(eq(mod(n,5),1))'","-fps_mode","passthrough",
+                              "-c:v",encoder,*options,source])
+                info = nr_video.probe(self.ffprobe, str(source))
+                actual = source_timeline(self.ffprobe, source, info)
+                raw = subprocess.check_output(
+                    [self.ffprobe, "-v","error","-select_streams","v:0","-show_frames",
+                     "-show_entries","frame=best_effort_timestamp_time","-of","json",str(source)],
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                expected = [round(float(f["best_effort_timestamp_time"]) - info["format_start_time"], 6)
+                            for f in json.loads(raw)["frames"]]
+                self.assertEqual(actual["pts"], expected)
+                self.assertEqual(len(expected), 38)
+
+    def test_cli_resume_binds_runtime_driver_adapter_and_handles_missing_identity(self):
+        source, result = self.root/"source.mkv", self.root/"result.mkv"
+        self.command(["-f","lavfi","-i","testsrc2=s=128x72:r=8:d=1","-c:v","ffv1",source])
+        args = self.args(source,result)
+        args.render_key = args.nr_cache_key = ""
+        driver, model = self.root/"driver.dll", self.root/"nvngx_dlssnr.dll"
+        for path in (driver, model, self.root/"nvngx.dll_dlssnr.dll"):
+            path.write_bytes(b"unloaded fixture")
+        adapter = {"luid":"fixture0","index":0,"software":False}
+        runtime = video_pipeline.RuntimeIdentity
+        def fake_runtime(root):
+            return runtime(root,driver_paths=[driver], model_paths=[])
+        with patch.object(video_pipeline,"RuntimeIdentity",side_effect=fake_runtime), \
+                patch("gpu_runtime.enumerate_adapters",return_value=[adapter]):
+            self.assertEqual(self.run_video(args),0)
+            args.bitrate = 999
+            self.assertEqual(self.run_video(args),0)
+            self.assertEqual(self.calls.read_text(),"1")
+            for change, calls in [(lambda:model.write_bytes(b"new model"),2),
+                                  (lambda:driver.write_bytes(b"new driver"),3),
+                                  (lambda:adapter.update(luid="fixture1"),4),
+                                  (model.unlink,5), (lambda:None,6)]:
+                change()
+                self.assertEqual(self.run_video(args),0)
+                self.assertEqual(len(self.calls.read_text()),calls)
+
+    def test_clone_defers_single_payload_read_to_consumer_and_repairs_damage(self):
+        source, result = self.root/"source.mkv", self.root/"result.mkv"
+        self.command(["-f","lavfi","-i","testsrc2=s=128x72:r=8:d=2.5","-c:v","ffv1",source])
+        args = self.args(source,result)
+        self.assertEqual(self.run_video(args),0)
+        work = Path(args.work_dir)
+        segments = json.loads((work/"checkpoint.json").read_text())["segments"]
+        names = {s[k] for s in segments for k in ("path","raw_path") if k in s}
+        cloned = self.root/"cloned"
+        with patch.object(studio_cache,"digest_file",side_effect=AssertionError("clone reread payload")):
+            self.assertTrue(clone_work(work,cloned,args.render_key))
+        args.work_dir = str(cloned)
+        with patch.object(video_pipeline,"digest",wraps=digest) as read, redirect_stdout(io.StringIO()) as log:
+            self.assertEqual(run_pipeline(args),0)
+        self.assertIn('"phase":"checkpoint_hash"',log.getvalue())
+        checked = [Path(call.args[0]).name for call in read.call_args_list if Path(call.args[0]).name in names]
+        self.assertCountEqual(checked,names)
+        self.assertEqual(self.calls.read_text(),"111")
+        damaged = cloned / segments[-1]["path"]
+        damaged.unlink()
+        damaged.write_bytes(b"corrupted after cloning")
+        self.assertEqual(self.run_video(args),0)
+        self.assertEqual(self.calls.read_text(),"1111")
+        self.assertEqual(digest(damaged),segments[-1]["sha256"])
+
+    def test_clone_copy_fallback_cancels_before_committing_partial(self):
+        work, cloned = self.root/"work", self.root/"clone"
+        work.mkdir()
+        original = work/"segment.nut"
+        original.write_bytes(b"x"*(5*1024**2))
+        atomic_json(work/"checkpoint.json",{"render_key":"source","segments":[
+            {"path":original.name,"completed":True,"sha256":digest(original)}]})
+        def cancel():
+            if any(p.stat().st_size for p in cloned.glob("*.tmp")):
+                raise RenderCancelled()
+        with patch.object(studio_cache.os,"link",side_effect=OSError("no links")), self.assertRaises(RenderCancelled):
+            clone_work(work,cloned,"source",check=cancel)
+        self.assertFalse(list(cloned.iterdir()))
+        self.assertEqual(original.stat().st_size,5*1024**2)
 
     def test_disk_preflight_stops_before_enhancing_and_can_resume(self):
         source, result = self.root / "source.mkv", self.root / "result.mkv"
@@ -306,7 +519,7 @@ class VideoPipelineTests(unittest.TestCase):
         self.assertEqual(video_pipeline.probe_checkpoint(self.ffprobe, work / first["path"])["nb_read_frames"], "8")
         self.assertEqual(video_pipeline.probe_checkpoint(self.ffprobe, work / first["raw_path"])["nb_read_frames"], "2")
         copy = self.root / "cloned"
-        self.assertTrue(clone_work(work, copy, checkpoint["render_key"]))
+        self.assertTrue(clone_work(work, copy, checkpoint["application_render_key"]))
         self.assertEqual(digest(copy / first["raw_path"]), first["raw_sha256"])
         self.assertFalse(output.exists())
         pause.unlink()
@@ -452,6 +665,35 @@ class VideoPipelineTests(unittest.TestCase):
         rng=np.random.default_rng(5);original=rng.random((64,96))
         shifted=np.roll(original,(2,-3),axis=(0,1))
         self.assertEqual(global_shift(original,shifted),(2,-3))
+
+    def test_segment_encodes_the_blend_once_in_both_precisions(self):
+        # Make the two passes of the same source frames disagree maximally.
+        script = self.engine.read_text(encoding="utf-8").replace(
+            "sys.stdout.buffer.write(b)",
+            "value=0 if Path(sys.argv[sys.argv.index('--nr-cache-dir')+1]).name=='segment-000000' else 255\n"
+            " sys.stdout.buffer.write(bytes([value])*len(b))")
+        self.engine.write_text(script, encoding="utf-8")
+        for fmt, raw, dtype, maximum in (("yuv420p", "rgba", np.uint8, 255),
+                                          ("gbrp16le", "rgba64le", "<u2", 65535)):
+            with self.subTest(pixel_format=fmt):
+                source = self.root / f"source-{fmt}.mkv"
+                self.command(["-f","lavfi","-i","testsrc2=s=96x64:r=16:d=2.0625",
+                              "-pix_fmt",fmt,"-c:v","ffv1",source])
+                work = self.root / fmt
+                args = self.args(source, self.root / f"out-{fmt}.mkv", "--work-dir", str(work))
+                with patch.object(video_pipeline, "resolve_seam", side_effect=AssertionError("second encode")):
+                    self.assertEqual(self.run_video(args), 0)
+                segments = json.loads((work / "checkpoint.json").read_text())["segments"]
+                self.assertEqual([s["seam_frames"] for s in segments], [0, 4, 1])
+                self.assertTrue(segments[1]["metrics"]["seam_in_checkpoint_encode"])
+                data = subprocess.check_output(
+                    [self.ffmpeg, "-v","error","-i",str(work/segments[1]["path"]),
+                     "-pix_fmt",raw,"-fps_mode","passthrough","-f","rawvideo","-"],
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                pixels = np.frombuffer(data, dtype=dtype).reshape(-1, 64, 96, 4)
+                np.testing.assert_allclose(pixels[:,0,0,0],
+                    [0, maximum//3, 2*maximum//3] + [maximum]*13, atol=1)
+                self.assertFalse(list(work.glob("*.partial.nut")))
 
     def test_prediction_overlap_keeps_old_first_frame_and_new_last_frame(self):
         work=self.root.resolve()

@@ -2,8 +2,11 @@
 (() => {
   const regionControl=form.elements.namedItem('protect_region');
   const layers=new Map();
+  let keyboardRegion=null,drawingAsset=null;
+  const guidance='拖动绘制，方向键移动，Shift 加方向键调大小，Enter 确认，Escape 取消。';
   let drawing=false,drag=null,difference=false,lookupTimer,lookupRevision=0,batchBusy=false;
   let alignRevision=0,stepRevision=0,lookupAsset=null,lookupRanges=[];
+  const readResultTimeline=StudioCore.timelineWindow();
   let previewWatchId=null,previewWatchTimer=0,previewWatchRevision=0;
   const pendingKey='dlss-batch-pending-v1';
   let pendingBatch=[];
@@ -29,12 +32,16 @@
   const region=()=>{try{const value=JSON.parse(regionControl.value);return Array.isArray(value)&&value.length===4?value:[]}catch{return []}};
   const selectedStage=()=>state.mode==='video'?$('#video-viewport'):$('#image-stage');
   function setRegion(value){
-    regionControl.value=JSON.stringify(value.map(n=>Math.round(n*100000)/100000));
+    const rounded=value.map(n=>Math.round(n*100000)/100000);
+    if(rounded.length){
+      rounded[2]=Math.min(rounded[2],1-rounded[0]);rounded[3]=Math.min(rounded[3],1-rounded[1]);
+    }
+    regionControl.value=JSON.stringify(rounded);
     regionControl.dispatchEvent(new Event('change',{bubbles:true}));
     settingsChanged();refresh();
   }
   function finishDrawing(){
-    drawing=false;drag=null;
+    drawing=false;drag=null;keyboardRegion=null;drawingAsset=null;
     for(const layer of layers.values())layer.classList.remove('selecting');
     $('#protect-select').setAttribute('aria-pressed','false');
   }
@@ -42,6 +49,26 @@
     const layer=document.createElement('div');layer.className='protection-layer';layer.hidden=true;
     const box=document.createElement('div');box.className='protection-box';box.innerHTML='<span>保留原画</span>';
     layer.append(box);stage.append(layer);layers.set(stage,layer);
+    layer.tabIndex=-1;layer.setAttribute('role','group');layer.setAttribute('aria-label','原画保护区域。'+guidance);
+    layer.addEventListener('keydown',event=>{
+      if(!drawing||drag||event.altKey||event.metaKey||event.ctrlKey)return;
+      if(event.key==='Enter'||event.key==='Escape'){
+        event.preventDefault();event.stopPropagation();
+        const value=keyboardRegion;
+        finishDrawing();
+        if(event.key==='Enter'){setRegion(value);showNotice('已设置原画保护区域。')}
+        else{refresh();$('#notice').hidden=true}
+        (state.mode==='video'?$('#video-picture'):$('#canvas')).focus({preventScroll:true});
+        return;
+      }
+      const delta={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[event.key];
+      if(!delta)return;
+      event.preventDefault();event.stopPropagation();
+      keyboardRegion=StudioCore.adjustRegion(keyboardRegion,delta,event.shiftKey);
+      paintBox(box,keyboardRegion);
+      const [x,y,w,h]=keyboardRegion.map(v=>Math.round(v*100)+'%');
+      showNotice(`左 ${x}，上 ${y}，宽 ${w}，高 ${h}。Enter 确认，Escape 取消。`);
+    });
     const point=event=>{const rect=stage.getBoundingClientRect();return [clamp((event.clientX-rect.left)/rect.width),clamp((event.clientY-rect.top)/rect.height)]};
     layer.addEventListener('pointerdown',event=>{
       if(!drawing||event.button!==0)return;
@@ -71,9 +98,11 @@
     videoPlayer.pause();
     for(const dialog of document.querySelectorAll('dialog[open]'))dialog.close();
     if($('.inspector').classList.contains('mobile-open'))$('.inspector-close').click();
-    drawing=!drawing;drag=null;
-    if(drawing){previewZoom.reset();view('original');showNotice('在画面上拖出需要保留原画的区域；按 Escape 取消。')}
-    refresh();
+    if(drawing){finishDrawing();refresh();$('#notice').hidden=true;return}
+    drawing=true;drawingAsset=state.asset.id;drag=null;
+    keyboardRegion=region().length?region():[.25,.25,.5,.5];
+    previewZoom.reset();view('original');showNotice(guidance);refresh();
+    requestAnimationFrame(()=>{if(drawing)layers.get(selectedStage()).focus({preventScroll:true})});
   };
   $('#protect-clear').onclick=()=>{finishDrawing();setRegion([])};
   document.addEventListener('keydown',event=>{if(event.key==='Escape'&&drawing){finishDrawing();refresh()}});
@@ -88,13 +117,27 @@
     if(state.mode==='video')alignPaused();
   };
   for(const button of $$('[data-view]'))button.addEventListener('click',()=>setDifference(false));
+  // Buffering may temporarily pause the source. Only a deliberate pause should
+  // request a frame mapping or allow a late step to move the playback clock.
+  function inspecting(){
+    return !document.hidden&&state.mode==='video'&&videoPlayer.source.paused&&
+      !videoPlayer.wantPlaying&&!videoPlayer.buffering;
+  }
+  function viewChanged(){
+    stepRevision++;alignRevision++;
+    if(state.view!=='original')alignPaused();
+  }
   async function alignPaused(){
     const job=state.output;
-    if(state.mode!=='video'||state.framePreview||!job?.preview||!videoPlayer.source.paused||videoPlayer.source.seeking)return;
+    if(!inspecting()||state.framePreview||!job?.preview||!videoPlayer.usingResult()||videoPlayer.source.seeking)return;
     const sourceTime=videoPlayer.source.currentTime,revision=++alignRevision;
+    const epoch=state.epoch,assetId=state.asset.id,resultUrl=videoPlayer.resultUrl;
+    const current=()=>revision===alignRevision&&epoch===state.epoch&&state.output?.id===job.id&&inspecting()&&
+      videoPlayer.usingResult()&&!videoPlayer.source.seeking&&state.asset?.id===assetId&&resultUrl===videoPlayer.resultUrl&&
+      !state.framePreview&&Math.abs(sourceTime-videoPlayer.source.currentTime)<=.002;
     try{
-      const mapping=await apiRequest(`/api/jobs/${job.id}/timeline?time=${encodeURIComponent(sourceTime)}&count=5`);
-      if(revision!==alignRevision||state.output?.id!==job.id||!videoPlayer.source.paused||Math.abs(sourceTime-videoPlayer.source.currentTime)>.002)return;
+      const mapping=await readResultTimeline(job.id,sourceTime,()=>apiRequest(`/api/jobs/${job.id}/timeline?time=${encodeURIComponent(sourceTime)}&count=21`));
+      if(!current())return;
       // A paused browser presents the preceding source PTS, not a rounded nominal frame.
       const frames=mapping.frames||[];
       const chosen=[...frames].reverse().find(f=>f.source_time<=sourceTime+.0005)||frames[0];
@@ -102,51 +145,68 @@
       videoPlayer.exactMapping={assetId:state.asset.id,resultUrl:videoPlayer.resultUrl,sourceClock:sourceTime,resultTime:chosen.result_time};
       videoPlayer.sync(true);
       $('#video-time').title=`原片 ${StudioVideoPlayer.formatTime(chosen.source_time)} · 结果 ${StudioVideoPlayer.formatTime(chosen.result_time)} · 第 ${chosen.index+1} 帧`;
-    }catch(error){if(error.status!==404)$('#video-time').title='使用媒体时间对齐；当前帧映射暂不可用'}
+    }catch(error){if(error.status!==404&&current())$('#video-time').title='使用媒体时间对齐；当前帧映射暂不可用'}
   }
+  videoPlayer.source.addEventListener('play',()=>{alignRevision++;stepRevision++});
   videoPlayer.source.addEventListener('seeking',()=>{videoPlayer.exactMapping=null;alignRevision++});
   for(const name of ['pause','seeked'])videoPlayer.source.addEventListener(name,alignPaused);
   videoPlayer.result.addEventListener('loadedmetadata',alignPaused);
   document.addEventListener('keydown',async event=>{
-    if(!event.altKey||!['ArrowLeft','ArrowRight'].includes(event.key)||state.mode!=='video'||!state.asset||event.target.closest('input,select,textarea,dialog'))return;
+    if(!event.altKey||event.ctrlKey||event.metaKey||!['ArrowLeft','ArrowRight'].includes(event.key)||
+      state.mode!=='video'||!state.asset||videoPlayer.locked||drawing||event.target.closest('input,select,textarea,dialog'))return;
     event.preventDefault();videoPlayer.pause();const time=videoPlayer.source.currentTime,forward=event.key==='ArrowRight';
-    const assetId=state.asset.id,jobId=state.output?.id,revision=++stepRevision;
-    const current=()=>revision===stepRevision&&state.mode==='video'&&state.asset?.id===assetId&&state.output?.id===jobId&&Math.abs(videoPlayer.source.currentTime-time)<.002;
+    const assetId=state.asset.id,jobId=state.output?.id,revision=++stepRevision,epoch=state.epoch;
+    const current=()=>revision===stepRevision&&epoch===state.epoch&&inspecting()&&!videoPlayer.locked&&!drawing&&
+      state.asset?.id===assetId&&state.output?.id===jobId&&Math.abs(videoPlayer.source.currentTime-time)<.002;
     try{
-      if(!state.output)throw Error('source-only');
-      const map=await apiRequest(`/api/jobs/${state.output.id}/timeline?time=${time}&count=21`);
+      const map=await videoPlayer.sourceTimeline(time);
       if(!current())return;
-      const frames=map.frames||[],frame=forward?frames.find(f=>f.source_time>time+.0005):[...frames].reverse().find(f=>f.source_time<time-.0005);
+      const frames=map.frames||[],frame=forward?frames.find(f=>f.source_time>time+.00002):[...frames].reverse().find(f=>f.source_time<time-.00002);
       if(frame){videoPlayer.seek(frame.source_time+.00001);return}
+      if(map.exact&&frames.length)return;
     }catch{}
     if(current())videoPlayer.seek(time+(forward?1:-1)/(videoPlayer.fps||30));
   });
   const coverage=document.createElement('div');coverage.className='cached-ranges';coverage.setAttribute('aria-hidden','true');$('.video-track').prepend(coverage);
+  let paintedRanges,paintedDuration;
   function paintCoverage(ranges){
-    coverage.replaceChildren();const duration=videoPlayer.sourceDuration();if(!duration)return;
-    if(!Array.isArray(ranges))return;
-    for(const value of ranges||[]){
+    const duration=videoPlayer.sourceDuration();
+    if(!duration||!Array.isArray(ranges)||!ranges.length)ranges=null;
+    if(paintedRanges===ranges&&paintedDuration===duration)return;
+    paintedRanges=ranges;paintedDuration=duration;
+    if(!ranges){coverage.replaceChildren();return}
+    const fragment=document.createDocumentFragment();
+    for(const value of ranges){
       const start=Number(value.source_start??value.start??0),end=Number(value.source_end??value.end??0);
       if(end<=start)continue;
-      const span=document.createElement('span');span.style.left=`${clamp(start/duration)*100}%`;span.style.width=`${Math.max(0,clamp(end/duration)-clamp(start/duration))*100}%`;coverage.append(span);
+      const span=document.createElement('span');span.style.left=`${clamp(start/duration)*100}%`;span.style.width=`${Math.max(0,clamp(end/duration)-clamp(start/duration))*100}%`;fragment.append(span);
     }
+    coverage.replaceChildren(fragment);
   }
   async function lookup(){
-    if(!state.asset||state.busy||state.uploading)return;
-    const revision=++lookupRevision,payload=settings();
+    clearTimeout(lookupTimer);
+    if(document.hidden||!state.asset||state.busy||state.uploading)return;
+    const revision=++lookupRevision,payload=settings(),epoch=state.epoch;
     if(state.mode==='video'){
       const range=videoPlayer.getSelection();
       if(!range.full)Object.assign(payload,{job_kind:'clip',clip_start:range.start,clip_duration:range.duration});
     }
     try{
-      const result=await apiRequest('/api/cache/lookup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
-      if(revision!==lookupRevision)return;
+      const result=await apiRequest('/api/cache/lookup?compact=1',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+      if(revision!==lookupRevision||epoch!==state.epoch||payload.asset_id!==state.asset?.id||state.busy)return;
       lookupAsset=state.asset.id;lookupRanges=result.ranges||result.coverage?.ranges||result.coverage||[];
       paintCoverage(lookupRanges);
       $('#start-button').title=result.exact||result.cache_hit?'相同设置已有结果，将直接复用':result.stage_reusable?'可复用增强阶段，仅更新合成或编码':'按当前设置处理；已完成片段会保留';
-    }catch{if(revision===lookupRevision)paintCoverage([])}
+    }catch{if(revision===lookupRevision&&epoch===state.epoch)paintCoverage([])}
   }
-  function settingsChangedHook(){lookupRevision++;lookupAsset=null;lookupRanges=[];clearTimeout(lookupTimer);lookupTimer=setTimeout(lookup,400);refresh()}
+  function settingsChangedHook(dirty){
+    lookupRevision++;lookupAsset=null;lookupRanges=[];clearTimeout(lookupTimer);
+    if(document.hidden)return;
+    if(state.asset&&!state.busy)lookupTimer=setTimeout(lookup,400);
+    if(typeof dirty!=='boolean'){refresh();return}
+    if(difference&&state.view==='original')setDifference(false);
+    if(state.mode==='video')paintCoverage(dirty?null:state.output?.coverage?.ranges||state.output?.coverage);
+  }
   $('#batch-add').onclick=()=>{const input=$('#batch-files');input.accept=$('#file-input').accept;input.click()};
   $('#batch-files').addEventListener('change',async event=>{
     const files=[...event.target.files];event.target.value='';if(!files.length||batchBusy)return;
@@ -168,12 +228,13 @@
     finally{batchBusy=false;refresh();if(!state.busy)status(added?'任务已加入队列':'就绪');window.dispatchEvent(new Event('studio-jobs-changed'))}
   });
   $('#pause-job').onclick=async()=>{
-    const job=state.jobRecord;if(!job||job.id!==state.job)return;
+    const job=state.jobRecord,epoch=state.epoch;if(!isForeground(job,epoch))return;
     const paused=job.status==='paused';$('#pause-job').disabled=true;
     try{
       const saved=await apiRequest(`/api/jobs/${job.id}/${paused?'resume':'pause'}`,{method:'POST'});
+      if(!isForeground(saved,epoch))return;
       state.jobRecord=saved;state.busy=saved.status!=='paused';refreshControls();showProgress(saved);schedulePoll(job.id,100);
-    }catch(error){showNotice(error.message,true)}finally{refresh()}
+    }catch(error){if(epoch===state.epoch)showNotice(error.message,true)}finally{refresh()}
   };
   $('#retry-source-preview').onclick=async()=>{
     if(state.mode!=='video'||!state.asset)return;
@@ -198,10 +259,11 @@
     }catch(error){$('#diagnostic-status').textContent=error.message}finally{button.disabled=false}
   };
   for(const rangeInput of $$('input[name=stability],input[name=protect_skin],input[name=protect_highlights]')){
-    rangeInput.addEventListener('input',()=>{rangeInput.closest('.advanced-range').querySelector('output').textContent=`${Math.round(Number(rangeInput.value)*100)}%`});
+    rangeInput.addEventListener('input',()=>{paintRanges(rangeInput);rangeInput.closest('.advanced-range').querySelector('output').textContent=`${Math.round(Number(rangeInput.value)*100)}%`});
   }
   function refresh(){
-    const stage=selectedStage(),value=region();
+    if(drawing&&(drawingAsset!==state.asset?.id||state.busy||state.uploading||state.restoring))finishDrawing();
+    const stage=selectedStage(),value=drawing?keyboardRegion:region();
     for(const [host,layer] of layers){layer.hidden=!state.asset||host!==stage||(!drawing&&!value.length);layer.classList.toggle('selecting',drawing&&host===stage);if(!drag)paintBox(layer.firstElementChild,value)}
     $('#protect-select').disabled=!state.asset||state.busy||state.uploading;
     $('#protect-select').textContent=drawing?'取消选择':value.length?'重新选择':'选择区域';
@@ -209,19 +271,19 @@
     $('#protect-clear').disabled=!value.length||state.busy||state.uploading;
     $('#difference-view').disabled=!currentOutput()?.preview;
     if(!currentOutput()?.preview||state.view==='original')setDifference(false);
-    $('#batch-add').disabled=batchBusy||!state.hardware?.ready;
+    $('#batch-add').disabled=batchBusy||!state.hardware?.ready||!!options.storage_warning||state.restoring;
     $('#batch-add').textContent=batchBusy?'正在加入…':'批量添加';
     $('#retry-source-preview').hidden=state.mode!=='video'||state.asset?.preview_status!=='failed';
-    $('#retry-source-preview').disabled=state.uploading;
-    const job=state.jobRecord,current=job?.id===state.job&&(job.asset_id===state.asset?.id||job.source_asset_id===state.asset?.id);
+    $('#retry-source-preview').disabled=state.uploading||!!options.storage_warning;
+    const job=state.jobRecord,current=job&&isForeground(job,state.epoch);
     const canPause=current&&job.asset?.kind==='video'&&['queued','running','pausing','paused'].includes(job.status);
-    $('#pause-job').hidden=!canPause;$('#pause-job').disabled=job?.status==='pausing'||job?.status==='paused'&&job.resumable===false;$('#pause-job').textContent=job?.status==='paused'?'继续':'暂停';
+    $('#pause-job').hidden=!canPause;$('#pause-job').disabled=state.uploading||state.restoring||job?.status==='pausing'||job?.status==='paused'&&job.resumable===false;$('#pause-job').textContent=job?.status==='paused'?'继续':'暂停';
     if(job?.metrics)$('#status-button').title=`查看处理日志与性能记录${job.metrics.total_seconds?` · 总耗时 ${job.metrics.total_seconds.toFixed(2)} 秒`:''}`;
     if(!state.busy&&state.mode==='video')paintCoverage(lookupAsset===state.asset?.id?lookupRanges:!resultDirty()?(state.output?.coverage?.ranges||state.output?.coverage||[]):[]);
     watchSourcePreview();
   }
   function watchSourcePreview(){
-    const asset=state.mode==='video'?state.asset:null;
+    const asset=state.mode==='video'&&!document.hidden?state.asset:null;
     if(!asset||asset.preview_status!=='preparing'){
       clearTimeout(previewWatchTimer);previewWatchTimer=0;previewWatchId=null;previewWatchRevision++;return;
     }
@@ -232,19 +294,29 @@
       try{
         const next=await apiRequest(`/api/assets/${id}/info`);
         if(revision!==previewWatchRevision||state.mode!=='video'||state.asset?.id!==id)return;
-        Object.assign(state.asset,next);videoPlayer.setSource(state.asset);refreshControls();saveSession();
+        Object.assign(state.asset,next);
+        if(next.preview_status==='preparing')return;
+        videoPlayer.setSource(state.asset);refreshControls();saveSession();
         if(next.preview_status==='failed')showNotice('原片显示预览未能生成，仍可处理并下载增强结果。',true);
         if(next.preview_status!=='preparing')return;
-      }catch{}
-      if(revision===previewWatchRevision)previewWatchTimer=setTimeout(pollPreview,1000);
+      }catch{}finally{
+        if(revision===previewWatchRevision&&state.asset?.preview_status==='preparing')previewWatchTimer=setTimeout(pollPreview,1000);
+      }
     };
     previewWatchTimer=setTimeout(pollPreview,250);
   }
-  window.StudioEnhancements={refresh,settingsChanged:settingsChangedHook,alignPaused,lookup};
+  window.StudioEnhancements={refresh,settingsChanged:settingsChangedHook,alignPaused,viewChanged,lookup};
+  document.addEventListener('visibilitychange',()=>{
+    alignRevision++;stepRevision++;watchSourcePreview();
+    settingsChangedHook();
+    if(!document.hidden)alignPaused();
+  });
   window.addEventListener('studio-jobs-changed',()=>lookup());
   $('#reset-settings').addEventListener('click',()=>{finishDrawing();setTimeout(settingsChangedHook,0)});
   videoPlayer.source.addEventListener('loadedmetadata',settingsChangedHook);
   if(pendingBatch.length)setTimeout(async()=>{
+    if(!sessionReady)await new Promise(resolve=>window.addEventListener('studio-ready',resolve,{once:true}));
+    if(options.storage_warning)return;
     batchBusy=true;refresh();let confirmed=0;
     try{for(const payload of [...pendingBatch]){await enqueueConfirmed(payload);confirmed++}showNotice(`已恢复确认 ${confirmed} 个队列任务。`)}
     catch(error){showNotice(error.message,true)}finally{batchBusy=false;refresh();window.dispatchEvent(new Event('studio-jobs-changed'))}

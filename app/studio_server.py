@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Literal, get_args
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ConfigDict, model_validator
@@ -25,6 +25,8 @@ import render_engine as engine
 import nvidia_video
 import nr_video
 import studio_storage
+import studio_cleanup
+from studio_cleanup import folder_bytes
 import studio_cache
 import studio_diagnostics
 import image_normalization
@@ -32,16 +34,22 @@ import studio_previews
 from gpu_runtime import GpuRuntime
 from process_runner import ProcessGroup, RenderCancelled
 from runtime_identity import pending_ota_only
-from video_pipeline import EXPORT_PARTIAL_PREFIX
+from video_pipeline import EXPORT_PARTIAL_PREFIX, source_timeline_window
 
 ROOT = Path(__file__).parent.resolve()
 UPLOADS, OUTPUTS = ROOT / "uploads", ROOT / "ui_out"
 STATE_FILE = ROOT / "studio-state.json"
 UPLOADS.mkdir(exist_ok=True)
 OUTPUTS.mkdir(exist_ok=True)
+
+
 @asynccontextmanager
 async def lifespan(_api):
     shutdown_requested.clear()
+    if storage_warning:
+        yield
+        shutdown_requested.set()
+        return
     # Queued work is durable. A previously running video is deliberately paused
     # until the user resumes it, so a restart never silently starts a long export.
     with mutex:
@@ -61,11 +69,28 @@ async def lifespan(_api):
         owned = list(runners.values()) + list(source_preview_runners.values())
     for group in owned:
         group.cancel()
-    worker.shutdown(wait=False)
-    preview_worker.shutdown(wait=False)
+    # The shell waits for the service to exit before closing the Windows job.
+    # Queued callbacks can be dropped here: their records remain queued on disk.
+    worker.shutdown(wait=True, cancel_futures=True)
+    preview_worker.shutdown(wait=True, cancel_futures=True)
+    with mutex:
+        if any(job.get("storage_warning") for job in jobs.values()):
+            try:
+                persist()
+            except OSError:
+                logging.exception("Could not flush task records before exit")
 
 
-api = FastAPI(title="DLSS Studio", docs_url=None, redoc_url=None, lifespan=lifespan)
+async def check_writable(request: Request):
+    if request.method not in {"GET", "HEAD"} and request.url.path != "/api/cache/lookup":
+        if storage_warning:
+            raise HTTPException(503, storage_warning)
+        if shutdown_requested.is_set():
+            raise HTTPException(503, "任务服务正在退出，请重新打开程序。")
+
+
+api = FastAPI(title="DLSS Studio", docs_url=None, redoc_url=None, lifespan=lifespan,
+              dependencies=[Depends(check_writable)])
 mutex = threading.RLock()
 worker = ThreadPoolExecutor(max_workers=1)
 preview_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="source-preview")
@@ -73,29 +98,50 @@ runners, cancellation = {}, {}
 shutdown_requested = threading.Event()
 uploading_ids = set()
 cache_leases = set()
+transition_pending = threading.Event()
 source_preview_queued, source_preview_runners, source_preview_cancellation = set(), {}, {}
 ACTIVE = studio_storage.ACTIVE
 RETAINED = studio_storage.RETAINED
-try:
-    assets, jobs = studio_storage.load(STATE_FILE, ROOT)
-except (OSError, ValueError, KeyError, TypeError):
-    logging.exception("Could not read Studio history; existing media files are retained")
-    assets, jobs = {}, {}
+assets, jobs, storage_warning = studio_storage.open_history(STATE_FILE, ROOT)
 
 
 def persist():
     # Callers hold mutex. Only lifecycle transitions hit disk, never each frame.
+    if storage_warning:
+        raise OSError(storage_warning)
     studio_storage.save(STATE_FILE, ROOT, assets, jobs)
+
+
+def commit_transition(job, **values):
+    """A reversible user action is acknowledged only once durable."""
+    before = job.copy()
+    transition_pending.set()
+    job.update(values)
+    job.pop("storage_warning", None)
+    try:
+        persist()
+    except OSError as exc:
+        job.clear()
+        job.update(before)
+        raise HTTPException(507, "任务状态未能保存，本次更改未生效。请检查磁盘空间后重试。") from exc
+    finally:
+        transition_pending.clear()
 
 
 def update_job(jid, save=False, **values):
     with mutex:
-        jobs[jid].update(values)
+        job = jobs[jid]
+        job.update(values)
         if save:
+            job.pop("storage_warning", None)
             try:
                 persist()
             except OSError:
-                jobs[jid]["storage_warning"] = "任务记录暂时无法保存，请及时下载结果。"
+                # A running process may already have stopped. Rolling this back
+                # would claim the process was still running.
+                job["storage_warning"] = (
+                    "任务已暂停，但暂停记录未保存。请释放磁盘空间后再关闭工作台。"
+                    if job.get("status") == "paused" else "任务记录暂时无法保存，请及时下载结果。")
                 logging.exception("Could not persist job state")
 
 
@@ -115,6 +161,16 @@ def update_asset(aid, save=False, **values):
                 assets[aid]["storage_warning"] = "显示预览记录暂时无法保存，原片仍保留。"
 
 
+def video_metadata(info):
+    return dict(duration=info.get("duration", 0), fps=info["fps"],
+                transfer=info.get("trc", "unknown"), color_primaries=info.get("primaries", "unknown"),
+                variable_frame_rate=info.get("vfr", False), video_codec=info.get("video_codec"),
+                frame_count=info.get("frames", 0), pixel_format=info.get("pix_fmt"),
+                audio_codecs=[stream.get("codec_name", "") for stream in info.get("audio_streams", [])],
+                sample_aspect_ratio=info.get("sample_aspect_ratio"),
+                display_aspect_ratio=info.get("display_aspect_ratio"))
+
+
 def source_preview_needed(info, suffix):
     if info.get("trc") in {"smpte2084", "arib-std-b67"}:
         return True
@@ -123,7 +179,15 @@ def source_preview_needed(info, suffix):
         return False
     playable = (suffix in {".mp4", ".m4v"} and codec in {"h264", "av1"}) or \
                (suffix == ".webm" and codec in {"vp8", "vp9", "av1"})
-    return not playable or codec == "h264" and info.get("bits", 8) > 8
+    if not playable or codec == "h264" and (info.get("bits") or 0) > 8:
+        return True
+    # bits_per_raw_sample is often absent, even on high-bit-depth files.
+    # Keep full-size 4:2:0 playback. Nonstandard chroma and depth profiles
+    # are not reliably decoded by the Windows browser video path.
+    pixel = info.get("pix_fmt")
+    if not pixel or pixel in {"unknown", "yuv420p", "yuvj420p", "nv12"}:
+        return False
+    return not (codec in {"av1", "vp9"} and pixel in {"yuv420p10le", "yuv420p10be", "p010le"})
 
 
 def enqueue_source_preview(aid):
@@ -180,23 +244,39 @@ def prepare_source_preview(aid):
             source_preview_cancellation.pop(aid, None)
 
 
-def public_job(job):
-    result = {key: value for key, value in job.items() if not key.endswith("_path")}
+def queue_positions():
+    queued = sorted((j for j in jobs.values() if j.get("status") == "queued"),
+                    key=lambda j: (j.get("queued_at") or j.get("created_at") or 0))
+    return {job["id"]: index for index, job in enumerate(queued, 1)}
+
+
+def public_job(job, positions=None, *, progress_only=False, coverage=True):
+    # A list must never expand every checkpoint or ship every render log.
+    summary = positions is not None
+    omitted = {"log", "runtime", "coverage", "metrics"} if summary or progress_only else set()
+    if progress_only:
+        omitted.add("settings")
+    result = {key: value for key, value in job.items() if not key.endswith("_path") and key not in omitted}
     for key, aid in (("asset", job.get("asset_id")), ("source_asset", job.get("source_asset_id"))):
         if aid in assets:
             result[key] = public_asset(assets[aid])
-    queued = sorted((j for j in jobs.values() if j.get("status") == "queued"),
-                    key=lambda j: (j.get("queued_at") or j.get("created_at") or 0))
-    result["queue_position"] = next((i + 1 for i, queued_job in enumerate(queued) if queued_job["id"] == job["id"]), 0)
-    result["resumable"] = bool(job.get("phase") != "environment_changed" and
+    result["queue_position"] = 0
+    if job.get("status") == "queued":
+        result["queue_position"] = (positions if summary else queue_positions()).get(job["id"], 0)
+    result["resumable"] = bool(not storage_warning and job.get("phase") != "environment_changed" and
                                (job.get("status") == "paused" or job.get("resume_supported") and
                                 job.get("status") in {"error", "cancelled"}))
-    if job.get("resume_supported"):
+    if coverage and not summary and not progress_only:
+        attach_coverage(result)
+    return result
+
+
+def attach_coverage(result):
+    if result.get("resume_supported"):
         try:
-            result["coverage"] = studio_cache.checkpoint_coverage(studio_cache.owned_path(OUTPUTS, job["id"] + "/work"))["ranges"]
+            result["coverage"] = studio_cache.checkpoint_coverage(studio_cache.owned_path(OUTPUTS, result["id"] + "/work"))["ranges"]
         except ValueError:
             result.update(coverage=[], resumable=False)
-    return result
 
 
 def check_nvenc(codec):
@@ -213,27 +293,50 @@ def check_nvenc(codec):
         return False
 
 
-ENCODER_AVAILABLE = {codec: check_nvenc(codec) for codec in engine.CONTAINERS if codec.endswith("_nvenc")}
+def probe_encoders():
+    codecs = [key for key in engine.CONTAINERS if key.endswith("_nvenc")]
+    # Independent one-frame probes. A busy driver can reject concurrent
+    # sessions, so retry failures alone when another codec succeeded.
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="nvenc-probe") as probes:
+        available = dict(zip(codecs, probes.map(check_nvenc, codecs)))
+    if any(available.values()):
+        for codec, ready in available.items():
+            if not ready:
+                available[codec] = check_nvenc(codec)
+    return available
+
+
+# The encoder checks start isolated FFmpeg processes. Their startup can
+# overlap the one-time verification of the local renderer and model files.
+with ThreadPoolExecutor(max_workers=1, thread_name_prefix="studio-startup") as startup:
+    encoder_probe = startup.submit(probe_encoders)
+    GPU = GpuRuntime(ROOT)
+    ENCODER_AVAILABLE = encoder_probe.result()
 NVENC_AVAILABLE = ENCODER_AVAILABLE["h264_nvenc"]
 WINDOWS_BUILD = engine.windows_build()
 DEFAULT_CODEC = engine.default_video_codec(WINDOWS_BUILD, ENCODER_AVAILABLE)
-GPU = GpuRuntime(ROOT)
 
 
 @api.get("/api/health")
+async def health_endpoint():
+    return health()
+
+
 def health():
-    with mutex:
-        return {"app": "dlss-studio", "instance": hashlib.sha256(str(ROOT).lower().encode()).hexdigest(),
-                "busy": any(j.get("status") in ACTIVE for j in jobs.values()),
-                "queued": sum(j.get("status") == "queued" for j in jobs.values()),
-                "paused": sum(j.get("status") == "paused" for j in jobs.values())}
+    # Copy just the registry before inspecting states. Disk I/O, component
+    # checks and slow history readers must not delay the desktop close guard.
+    states = [j.get("status") for j in jobs.copy().values()]
+    return {"app": "dlss-studio", "instance": hashlib.sha256(str(ROOT).lower().encode()).hexdigest(),
+            "busy": transition_pending.is_set() or any(status in ACTIVE for status in states) or bool(uploading_ids) or bool(source_preview_queued),
+            "queued": states.count("queued"), "paused": states.count("paused"),
+            "storage_warning": storage_warning}
 
 
 OutputSize = Literal["原始尺寸（不放大）", "720p (1280×720)", "1080p (1920×1080)", "1440p (2560×1440)", "4K (3840×2160)"]
 
 
 class Settings(BaseModel):
-    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, validate_default=True)
     asset_id: str
     request_id: str | None = Field(None, max_length=64)
     job_kind: Literal["full", "frame", "clip"] = "full"
@@ -357,6 +460,9 @@ def build_command(s, item, folder, selection, render_key=None, stage_key=None):
 def options():
     hardware = GPU.public()
     return {"sizes": list(get_args(OutputSize)), "hardware": hardware,
+            "storage_warning": storage_warning, "audio_by_container": nr_video.AUDIO_BY_CONTAINER,
+            "copyable_audio": {key[1:]: sorted(value) if value is not None else None
+                               for key, value in nr_video.COPYABLE_AUDIO.items()},
             "nvidia_video": nvidia_video.capabilities(hardware.get("profile")),
             "codecs": engine.CODECS, "containers": engine.CONTAINERS,
             "nvenc_available": NVENC_AVAILABLE, "encoder_available": ENCODER_AVAILABLE,
@@ -391,8 +497,18 @@ def upload(file: UploadFile = File(...)):
             uploading_ids.add(aid)
             folder.mkdir()
         path = folder / ("source" + suffix)
+        # Videos are stored verbatim. Compute their identity in the copy
+        # pass instead of reading the completed file back from disk.
+        video_hash = hashlib.sha256() if suffix in video_ext else None
         with path.open("wb") as target:
-            shutil.copyfileobj(file.file, target, 1024 * 1024)
+            if video_hash is None:
+                shutil.copyfileobj(file.file, target, 1024 * 1024)
+            else:
+                for block in iter(lambda: file.file.read(1024 * 1024), b""):
+                    target.write(block)
+                    video_hash.update(block)
+        if video_hash is not None:
+            written = path.stat()
         image_metadata = {}
         if suffix in image_ext:
             normalized = folder / "normalized.png"
@@ -411,10 +527,8 @@ def upload(file: UploadFile = File(...)):
                 "created_at": time.time()}
         item.update(image_metadata)
         if kind == "video":
-            item.update(duration=info.get("duration", 0), fps=info["fps"],
-                        transfer=info.get("trc", "unknown"), color_primaries=info.get("primaries", "unknown"),
-                        variable_frame_rate=info.get("vfr", False), video_codec=info.get("video_codec"),
-                        frame_count=info.get("frames", 0),
+            item.update(video_metadata(info), source_sha256=video_hash.hexdigest(),
+                        fingerprint_stat=[written.st_size, written.st_mtime_ns],
                         preview_status="preparing" if source_preview_needed(info, suffix) else "not_needed",
                         preview_url=None)
         studio_cache.source_fingerprint(item)
@@ -455,19 +569,34 @@ def asset_info(aid: str):
         if aid not in assets:
             raise HTTPException(404, "素材已失效，请重新上传。")
         item = assets[aid]
-        legacy_video = item["kind"] == "video" and "preview_status" not in item
+        # A proxy can disappear while Studio stays open. A ready URL that
+        # now returns 404 leaves the player without a retry button.
+        proxy = item.get("source_preview_path")
+        if (not storage_warning and item.get("preview_status") == "ready"
+                and proxy and not Path(proxy).is_file()):
+            item.pop("source_preview_path", None)
+            update_asset(aid, save=True, preview_status="preparing", preview_url=None, preview_progress=0)
+            enqueue_source_preview(aid)
+        legacy_video = item["kind"] == "video" and (not {
+            "preview_status", "audio_codecs", "variable_frame_rate", "sample_aspect_ratio", "display_aspect_ratio"
+        }.issubset(item) or item.get("preview_status") == "not_needed" and "pixel_format" not in item)
         path = item["path"]
-    if legacy_video:
+    if legacy_video and not storage_warning:
         try:
             info = nr_video.probe(engine.find_tool("ffprobe"), path)
-            needed = source_preview_needed(info, Path(path).suffix.lower())
-            update_asset(aid, save=True, transfer=info.get("trc", "unknown"), video_codec=info.get("video_codec"),
-                         preview_status="preparing" if needed else "not_needed", preview_url=None)
-            if needed:
-                enqueue_source_preview(aid)
-        except Exception:
-            update_asset(aid, save=True, preview_status="failed", preview_url=None,
-                         preview_message="无法检查原片显示格式，可重试准备显示预览。")
+            values = video_metadata(info)
+            with mutex:
+                if item.get("preview_status") in {None, "not_needed"}:
+                    needed = source_preview_needed(info, Path(path).suffix.lower())
+                    values.update(preview_status="preparing" if needed else "not_needed", preview_url=None)
+                update_asset(aid, save=True, **values)
+                if values.get("preview_status") == "preparing":
+                    enqueue_source_preview(aid)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError, IndexError):
+            with mutex:
+                if "preview_status" not in item:
+                    update_asset(aid, save=True, preview_status="failed", preview_url=None,
+                                 preview_message="无法检查原片显示格式，可重试准备显示预览。")
     with mutex:
         if aid not in assets:
             raise HTTPException(404, "素材已失效，请重新上传。")
@@ -517,9 +646,12 @@ def progress_values(line):
             value = json.loads(line[7:])
             if value.get("phase") == "disk_estimate":
                 return {"disk_warning": str(value.get("message", ""))[:160]}
-            if value.get("phase") == "source_hash":
+            if value.get("phase") in {"source_hash", "checkpoint_hash"}:
                 done, total = max(0, int(value.get("bytes") or 0)), max(0, int(value.get("total_bytes") or 0))
                 amount = f"{done / 1048576:.1f} / {total / 1048576:.1f} MiB" if total else f"{done / 1048576:.1f} MiB"
+                if value["phase"] == "checkpoint_hash":
+                    return {"phase": "analyzing", "progress": None, "message": "正在校验增强片段 · " + amount,
+                            "checkpoint_bytes_checked": done, "checkpoint_total_bytes": total, "eta": None}
                 return {"phase": "analyzing", "progress": None, "message": "正在校验源视频 · " + amount,
                         "source_bytes_checked": done, "source_total_bytes": total, "eta": None}
             if value.get("phase") == "timeline_scan":
@@ -568,15 +700,21 @@ def submit_queued(jid):
     """Caller owns mutex; the executor is serial and each durable job is checked again."""
     cancellation[jid] = threading.Event()
     try:
-        worker.submit(run_queued, jid)
+        worker.submit(run_queued, jid, cancellation[jid])
     except RuntimeError as exc:
         cancellation.pop(jid, None)
         update_job(jid, save=True, status="error", phase="error", message="任务服务已停止，请重新打开程序。")
         raise HTTPException(503, "任务服务已停止，请重新打开程序。") from exc
 
 
-def run_queued(jid):
+def run_queued(jid, ticket=None):
+    # A resumed job gets a fresh ticket and moves to the back. Never let an
+    # abandoned executor slot consume a newer submission with the same job ID.
     with mutex:
+        if ticket is None:
+            ticket = cancellation.get(jid)
+        if ticket is not cancellation.get(jid):
+            return
         job = jobs.get(jid)
         if not job or job.get("status") != "queued" or shutdown_requested.is_set():
             return
@@ -584,16 +722,17 @@ def run_queued(jid):
         if not item or not Path(item["path"]).is_file():
             update_job(jid, save=True, status="error", phase="missing", message="源素材已失效，无法继续任务。")
             return
-        settings = Settings(**job["settings"])
         item = dict(item)
     try:
+        settings = Settings(**job["settings"])
         selection = GPU.prepare()
         work = studio_cache.owned_path(OUTPUTS, jid + "/work")
         coverage = studio_cache.checkpoint_coverage(work) if item["kind"] == "video" else {"ranges": []}
         complete = bool(coverage["ranges"] and sum(span["frames"] for span in coverage["ranges"]) == coverage["total_frames"])
         identity = runtime_identity(selection, wait_for_models=bool(coverage["ranges"] and not complete))
         with mutex:
-            if jobs.get(jid, {}).get("status") != "queued" or shutdown_requested.is_set():
+            if (ticket is not cancellation.get(jid) or jobs.get(jid, {}).get("status") != "queued"
+                    or shutdown_requested.is_set()):
                 return
             old_runtime = jobs[jid].get("runtime", {})
             old_key = jobs[jid].get("nr_key")
@@ -620,35 +759,39 @@ def run_queued(jid):
             jobs[jid].update(runtime=identity, cache_key=key, nr_key=nr_key)
             jobs[jid]["coverage_key"] = studio_cache.processing_key(settings, item, identity)
             jobs[jid]["stage_key"] = studio_cache.model_stage_key(settings, item, identity)
+            commit_transition(jobs[jid], status="running", phase="initializing", message="正在准备处理…")
         if post_only:
             render(jid, settings, item, selection, post_only=True)
         else:
             render(jid, settings, item, selection)
     except Exception as exc:
         with mutex:
-            if jobs.get(jid, {}).get("status") in {"queued", "running"}:
+            if ticket is cancellation.get(jid) and jobs.get(jid, {}).get("status") in {"queued", "running"}:
                 cancellation.pop(jid, None)
                 update_job(jid, save=True, status="error", phase="error", message=str(exc), finished_at=time.time())
 
 
-def completed_match(key, exclude=None):
-    for candidate in sorted(jobs.values(), key=lambda j: (j.get("finished_at") or 0), reverse=True):
+def completed_match(key, exclude=None, check=None):
+    matches = (j for j in jobs.copy().values() if j["id"] != exclude and j.get("status") == "done"
+               and j.get("cache_key") == key and j.get("runtime", {}).get("cacheable", True)
+               and j.get("cache_safe", True))
+    for candidate in sorted(matches, key=lambda j: j.get("finished_at") or 0, reverse=True):
         output = candidate.get("output_profile", {})
-        if candidate["id"] != exclude and candidate.get("runtime", {}).get("cacheable", True) \
-                and candidate.get("cache_safe", True) and candidate.get("cache_key") == key and not (output.get("requested_codec") or output.get("interpolation_note")) \
-                and studio_cache.valid_result(candidate):
+        if not (output.get("requested_codec") or output.get("interpolation_note")) and \
+                studio_cache.valid_result(candidate, check=check):
             return candidate
     return None
 
 
-def image_stage_match(nr_key, exclude=None):
-    for candidate in sorted(jobs.values(), key=lambda j: (j.get("finished_at") or 0), reverse=True):
+def image_stage_match(nr_key, exclude=None, check=None):
+    matches = (j for j in jobs.copy().values() if j["id"] != exclude and j.get("status") == "done"
+               and j.get("nr_key") == nr_key and j.get("stage_path")
+               and j.get("runtime", {}).get("cacheable", True))
+    for candidate in sorted(matches, key=lambda j: j.get("finished_at") or 0, reverse=True):
         stage = Path(candidate.get("stage_path") or "")
         try:
-            if candidate["id"] != exclude and candidate.get("runtime", {}).get("cacheable", True) \
-                    and candidate.get("status") == "done" and candidate.get("nr_key") == nr_key \
-                    and stage.is_file() and studio_cache.regular(stage) and stage.stat().st_size <= 256 * 1024 * 1024 \
-                    and studio_cache.digest_file(stage) == candidate.get("stage_sha256"):
+            if stage.is_file() and studio_cache.regular(stage) and stage.stat().st_size <= 256 * 1024 * 1024 \
+                    and studio_cache.digest_file(stage, check=check) == candidate.get("stage_sha256"):
                 return candidate
         except OSError:
             continue
@@ -656,55 +799,74 @@ def image_stage_match(nr_key, exclude=None):
 
 
 def trim_stage_cache():
-    """Intermediate cache is expendable; finished result files never are."""
+    """Intermediate cache is expendable. Finished result files never are."""
+    with mutex:
+        candidates = [(j, j["stage_path"]) for j in jobs.values() if j.get("stage_path")]
     stages = []
-    for job in jobs.values():
-        path = Path(job.get("stage_path") or "")
-        if path.is_file() and path.resolve().is_relative_to(OUTPUTS.resolve()):
+    for job, name in candidates:
+        try:
+            path = Path(name)
             stages.append((job, path, path.stat().st_size))
+        except OSError:
+            continue
     total = sum(entry[2] for entry in stages)
     for job, path, size in sorted(stages, key=lambda entry: (bool(entry[0].get("favorite")), (entry[0].get("finished_at") or 0))):
         if total <= 1024 * 1024 * 1024:
             break
-        if job.get("status") in RETAINED:
-            continue
-        try:
-            path.unlink()
-            job.pop("stage_path", None)
-            job.pop("stage_sha256", None)
-            total -= size
-        except OSError:
-            pass
+        with mutex:
+            if jobs.get(job["id"]) is not job or job.get("status") in RETAINED or job["id"] in cache_leases:
+                continue
+            try:
+                owned = studio_cache.owned_path(OUTPUTS, job["id"] + "/nr-cache/" + path.name)
+                if path != owned or path.suffix != ".nrstage" or job.get("stage_path") != str(path):
+                    continue
+                path.unlink()
+                job.pop("stage_path", None)
+                job.pop("stage_sha256", None)
+                total -= size
+            except (OSError, ValueError):
+                pass
 
 
 def trim_video_model_cache():
     # Raw predictions are optional acceleration, separate from the committed
     # lossless segments required to resume a long export.
     entries = []
-    for job in jobs.values():
-        if job.get("status") in ACTIVE or job["id"] in cache_leases:
-            continue
+    with mutex:
+        candidates = [j for j in jobs.values() if j.get("status") not in ACTIVE
+                      and j["id"] not in cache_leases and (j.get("work_path") or j.get("resume_supported"))]
+    for job in candidates:
         try:
+            # Most history entries have no model cache. Only descend through
+            # individually checked, non-reparse ancestors, including "work".
+            root = OUTPUTS / job["id"] / "work" / "nr"
+            if not root.is_dir():
+                continue
             root = studio_cache.owned_path(OUTPUTS, job["id"] + "/work/nr")
-        except ValueError:
+            for folder in root.iterdir():
+                if folder.is_dir() and studio_cache.regular(folder):
+                    entries.append((job, folder, folder_bytes(folder)))
+        except (OSError, ValueError):
             continue
-        if not root.is_dir() or not studio_cache.regular(root):
-            continue
-        for folder in root.iterdir():
-            if folder.is_dir() and studio_cache.regular(folder) and folder.resolve().parent == root.resolve():
-                entries.append((job, folder, folder_bytes(folder)))
     total = sum(value[2] for value in entries)
     for job, folder, size in sorted(entries, key=lambda value: (bool(value[0].get("favorite")), (value[0].get("created_at") or 0))):
         if total <= 2 * 1024 * 1024 * 1024:
             break
-        try:
-            expected = (OUTPUTS / job["id"] / "work" / "nr").resolve()
-            if folder.resolve().parent != expected:
+        jid = job["id"]
+        with mutex:
+            if jobs.get(jid) is not job or job.get("status") in ACTIVE or jid in cache_leases:
                 continue
-            shutil.rmtree(folder)
-            total -= size
-        except OSError:
+            cache_leases.add(jid)
+        try:
+            expected = studio_cache.owned_path(OUTPUTS, jid + "/work/nr")
+            if folder.parent == expected and studio_cache.regular(folder) and folder.resolve().parent == expected:
+                shutil.rmtree(folder)
+                total -= size
+        except (OSError, ValueError):
             pass
+        finally:
+            with mutex:
+                cache_leases.discard(jid)
 
 
 def clean_export_partials(jid, container):
@@ -724,7 +886,7 @@ def clean_export_partials(jid, container):
 def video_stage_candidates(stage_key, settings, item, exclude=None):
     full_duration = item.get("duration") or float("inf")
     duration = settings.clip_duration if settings.job_kind == "clip" else full_duration
-    for job in jobs.values():
+    for job in jobs.copy().values():
         if job["id"] == exclude or job.get("stage_key") != stage_key or not job.get("cache_safe", True):
             continue
         previous = job.get("settings", {})
@@ -764,10 +926,21 @@ def render(jid, s, item, selection, post_only=False):
                    stage_key=stage_key,
                    cache_safe=cache_safe,
                    started_at=time.time(), work_path=str(folder / "work") if item["kind"] == "video" else None)
-        with mutex:
-            cached = None if s.diagnostic or not cache_safe else completed_match(cache_key, jid)
-            if cached:
-                paths = studio_cache.clone_result(cached, folder)
+
+        def check_cancelled():
+            if event.is_set():
+                raise RenderCancelled()
+
+        cached = None if s.diagnostic or not cache_safe else completed_match(cache_key, jid, check=check_cancelled)
+        if cached:
+            with mutex:
+                if jobs.get(cached["id"]) is cached:
+                    cache_leases.add(cached["id"])
+                else:
+                    cached = None
+        if cached:
+            try:
+                paths = studio_cache.clone_result(cached, folder, check=check_cancelled)
                 stat = Path(paths["result_path"]).stat()
                 timing = {}
                 if item["kind"] == "video":
@@ -776,27 +949,43 @@ def render(jid, s, item, selection, post_only=False):
                     preview_offset = cached.get("preview_offset")
                     timing = {"actual_start": actual_start,
                               "preview_offset": actual_start if preview_offset is None else preview_offset}
-                    studio_cache.clone_timeline(OUTPUTS, cached["id"], jid)
-                update_job(jid, save=True, status="done", phase="done", progress=100, eta=None,
-                    message="已复用相同设置的结果。", cache_hit=True, cache_mode="exact", reused_from=cached["id"],
-                    **paths, **timing, result_sha256=cached.get("result_sha256") or studio_cache.digest_file(paths["result_path"]),
-                    result_stat=[stat.st_size, stat.st_mtime_ns], width=cached.get("width"), height=cached.get("height"),
-                    output_profile=cached.get("output_profile", {}),
-                    finished_at=time.time(), download=f"/api/jobs/{jid}/download",
-                    preview=f"/api/jobs/{jid}/preview" if paths.get("preview_path") else None,
-                    thumbnail=f"/api/jobs/{jid}/thumbnail" if paths.get("thumbnail_path") else None,
-                    metrics={"cache_lookup_ms": round((time.monotonic() - started) * 1000, 3), "nr_evaluated_frames": 0}, hardware=GPU.public())
-                return
+                    studio_cache.clone_timeline(OUTPUTS, cached["id"], jid, check=check_cancelled)
+                digest = cached.get("result_sha256") or studio_cache.digest_file(paths["result_path"], check=check_cancelled)
+                hardware = GPU.public()
+                with mutex:
+                    check_cancelled()
+                    update_job(jid, save=True, status="done", phase="done", progress=100, eta=None,
+                        message="已复用相同设置的结果。", cache_hit=True, cache_mode="exact", reused_from=cached["id"],
+                        **paths, **timing, result_sha256=digest,
+                        result_stat=[stat.st_size, stat.st_mtime_ns], width=cached.get("width"), height=cached.get("height"),
+                        output_profile=cached.get("output_profile", {}),
+                        finished_at=time.time(), download=f"/api/jobs/{jid}/download",
+                        preview=f"/api/jobs/{jid}/preview" if paths.get("preview_path") else None,
+                        thumbnail=f"/api/jobs/{jid}/thumbnail" if paths.get("thumbnail_path") else None,
+                        metrics={"cache_lookup_ms": round((time.monotonic() - started) * 1000, 3), "nr_evaluated_frames": 0}, hardware=hardware)
+                    return
+            finally:
+                with mutex:
+                    cache_leases.discard(cached["id"])
         stage_source, stage_target = None, None
         if item["kind"] == "image" and not s.diagnostic and cache_safe:
-            with mutex:
-                stage_source = image_stage_match(nr_key, jid)
-                if stage_source:
-                    try:
-                        stage_target = folder / "nr-cache" / Path(stage_source["stage_path"]).name
-                        studio_cache.link_or_copy(stage_source["stage_path"], stage_target)
-                    except (OSError, ValueError):
-                        stage_source, stage_target = None, None
+            stage_source = image_stage_match(nr_key, jid, check_cancelled)
+            if stage_source:
+                with mutex:
+                    if jobs.get(stage_source["id"]) is stage_source and stage_source.get("stage_path"):
+                        cache_leases.add(stage_source["id"])
+                    else:
+                        stage_source = None
+            if stage_source:
+                owner = stage_source["id"]
+                try:
+                    stage_target = folder / "nr-cache" / Path(stage_source["stage_path"]).name
+                    studio_cache.link_or_copy(stage_source["stage_path"], stage_target, check_cancelled)
+                except (OSError, ValueError):
+                    stage_source, stage_target = None, None
+                finally:
+                    with mutex:
+                        cache_leases.discard(owner)
         if item["kind"] == "video" and not s.diagnostic and cache_safe and not (folder / "work" / "checkpoint.json").exists():
             with mutex:
                 candidates = [j for j in jobs.values() if j["id"] != jid and j.get("nr_key") == nr_key and j.get("cache_safe", True)]
@@ -808,6 +997,7 @@ def render(jid, s, item, selection, post_only=False):
             compact_possible = (kind == "fit" and all(source_dimensions)
                                 and nvidia_video.capabilities(selection.profile)["interpolation"] == "vfg"
                                 and all(out < src for out, src in zip(nr_video.fit_box(*source_dimensions, fit), source_dimensions)))
+
             for previous in sorted(candidates, key=lambda j: (j.get("created_at") or 0), reverse=True):
                 if compact_possible and bool(previous.get("settings", {}).get("frame_interpolation")) != s.frame_interpolation:
                     continue
@@ -816,22 +1006,21 @@ def render(jid, s, item, selection, post_only=False):
                         continue
                     cache_leases.add(previous["id"])
                 try:
-                    if studio_cache.clone_work(OUTPUTS / previous["id"] / "work", folder / "work", nr_key):
+                    if studio_cache.clone_work(OUTPUTS / previous["id"] / "work", folder / "work", nr_key, check=check_cancelled):
                         update_job(jid, reused_segments_from=previous["id"])
                         break
                 finally:
                     with mutex:
                         cache_leases.discard(previous["id"])
             if not (folder / "work" / "nr").exists():
-                with mutex:
-                    neural_candidates = list(video_stage_candidates(stage_key, s, item, exclude=jid))
+                neural_candidates = list(video_stage_candidates(stage_key, s, item, exclude=jid))
                 for previous in sorted(neural_candidates, key=lambda j: (j.get("created_at") or 0), reverse=True):
                     with mutex:
                         if previous["id"] not in jobs:
                             continue
                         cache_leases.add(previous["id"])
                     try:
-                        if studio_cache.clone_neural_cache(OUTPUTS / previous["id"] / "work", folder / "work"):
+                        if studio_cache.clone_neural_cache(OUTPUTS / previous["id"] / "work", folder / "work", check=check_cancelled):
                             update_job(jid, reused_model_from=previous["id"])
                             break
                     finally:
@@ -910,7 +1099,13 @@ def render(jid, s, item, selection, post_only=False):
         else:
             info = nr_video.probe(engine.find_tool("ffprobe"), str(result))
             width, height = info["w"], info["h"]
-            metrics = studio_cache.checkpoint_coverage(folder / "work").get("metrics", {})
+            # Metadata only. Enumerating all committed segments here adds
+            # no integrity guarantee and repeats the final checkpoint read.
+            try:
+                checkpoint = json.loads((folder / "work" / "checkpoint.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                checkpoint = {}
+            metrics = checkpoint.get("metrics", {})
             if s.diagnostic:
                 actual_frames = int(info.get("frames", 0) or metrics.get("frames", 0))
                 evaluated_frames = int(metrics.get("nr_evaluated_frames") or 0)
@@ -919,21 +1114,24 @@ def render(jid, s, item, selection, post_only=False):
                 stage_values["validation"] = {"continuous_render": True, "frames": actual_frames,
                                                "nr_evaluated_frames": evaluated_frames,
                                                "width": width, "height": height, "passed": True}
-            try:
-                checkpoint = json.loads((folder / "work" / "checkpoint.json").read_text(encoding="utf-8"))
-                stage_values.update(actual_start=checkpoint.get("actual_start", checkpoint.get("source_start", jobs[jid].get("clip_start", 0))),
-                                    preview_offset=checkpoint.get("actual_start", checkpoint.get("source_start", jobs[jid].get("clip_start", 0))),
+            if checkpoint:
+                actual_start = checkpoint.get("actual_start", checkpoint.get("source_start", jobs[jid].get("clip_start", 0)))
+                stage_values.update(actual_start=actual_start, preview_offset=actual_start,
                                     output_profile=checkpoint.get("output", {}))
-            except (OSError, ValueError):
-                pass
-            if (s.container, stage_values.get("output_profile", {}).get("codec", s.codec)) not in engine.BROWSER_PLAYABLE or info.get("trc") in {"smpte2084", "arib-std-b67"}:
+            profile = stage_values.setdefault("output_profile", {})
+            if info.get("rate"):
+                profile["frame_rate"] = info["rate"]
+            if info.get("display_aspect_ratio"):
+                profile["display_aspect_ratio"] = info["display_aspect_ratio"]
+            if ((s.container, profile.get("codec", s.codec)) not in engine.BROWSER_PLAYABLE
+                    or source_preview_needed(info, result.suffix.lower())):
                 update_job(jid, phase="preview", progress=None, message="增强已完成，正在生成预览…", eta=None)
                 preview = engine.make_preview(str(result), runner=group, nvenc=NVENC_AVAILABLE,
                                               progress=lambda values: update_job(jid, **values))
         thumbnail = result if item["kind"] == "image" else None
         if item["kind"] == "video":
             thumbnail = folder / "thumbnail.jpg"
-            thumb_proc = group.start([engine.find_tool("ffmpeg"), "-v", "error", "-i", str(preview or result),
+            thumb_proc = group.start([engine.find_tool("ffmpeg"), "-nostdin", "-y", "-v", "error", "-i", str(preview or result),
                 "-frames:v", "1", "-vf", "scale=160:-2", str(thumbnail)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             thumb_proc.wait()
             group.check()
@@ -948,15 +1146,19 @@ def render(jid, s, item, selection, post_only=False):
         result_hash = studio_cache.digest_file(result, check=group.check)
         metrics["integrity_ms"] = round((time.monotonic() - integrity_started) * 1000, 3)
         metrics["task_wall_ms"] = round((time.monotonic() - started) * 1000, 3)
+        group.check()
+        # Mark the identity this job actually rendered with. Re-reading an OTA
+        # update here could certify different weights and block the queue lock.
+        evaluated = int(metrics.get("nr_evaluated_frames") or 0)
+        if item["kind"] == "image" and not stage_source or item["kind"] == "video" and evaluated > 0 and not s.motion_vis:
+            GPU.mark_verified(selection, identity)
+        if item["kind"] == "video" and evaluated >= 2 and not s.motion_vis:
+            continuous = getattr(GPU, "mark_continuous_verified", None)
+            if callable(continuous):
+                continuous(selection, identity)
+        hardware = GPU.public()
         with mutex:
             group.check()
-            evaluated = int(metrics.get("nr_evaluated_frames") or 0)
-            if item["kind"] == "image" and not stage_source or item["kind"] == "video" and evaluated > 0 and not s.motion_vis:
-                GPU.mark_verified(selection)
-            if item["kind"] == "video" and evaluated >= 2 and not s.motion_vis:
-                continuous = getattr(GPU, "mark_continuous_verified", None)
-                if callable(continuous):
-                    continuous(selection)
             message = "已复用增强阶段并生成新结果。" if stage_source else "处理完成，可以查看并下载结果。"
             if stage_values.get("output_profile", {}).get("requested_codec"):
                 message = "显卡编码失败，已自动切换到 CPU 编码并完成导出。"
@@ -970,9 +1172,13 @@ def render(jid, s, item, selection, post_only=False):
                 thumbnail_path=str(thumbnail) if thumbnail else None,
                 thumbnail=f"/api/jobs/{jid}/thumbnail" if thumbnail else None,
                 download=f"/api/jobs/{jid}/download", preview=f"/api/jobs/{jid}/preview" if preview else None,
-                hardware=GPU.public())
-            trim_stage_cache()
+                hardware=hardware)
+        # The single render worker owns eviction. Scanning the other media
+        # type cannot reclaim space added by this render.
+        if item["kind"] == "video":
             trim_video_model_cache()
+        elif stage_values.get("stage_path"):
+            trim_stage_cache()
     except RenderCancelled:
         if shutdown_requested.is_set() and jobs[jid].get("resume_supported"):
             update_job(jid, save=True, status="paused", phase="paused", message="服务已退出，继续后会复用已完成片段。", resumable=True)
@@ -996,45 +1202,98 @@ def render(jid, s, item, selection, post_only=False):
                     pass
             with mutex:
                 runners.pop(jid, None)
-                cancellation.pop(jid, None)
+                if cancellation.get(jid) is event:
+                    cancellation.pop(jid, None)
+
+
+def existing_submission(s):
+    if shutdown_requested.is_set():
+        raise HTTPException(503, "任务服务正在退出，请重新打开程序。")
+    if s.request_id:
+        previous = next((j for j in jobs.values() if j.get("request_id") == s.request_id), None)
+        if previous:
+            if previous.get("settings") != s.model_dump():
+                raise HTTPException(409, "重复请求的参数不一致，请重新提交。")
+            return {"id": previous["id"]}
+    if sum(j.get("status") == "queued" for j in jobs.values()) >= 64:
+        raise HTTPException(429, "等待队列已满，请等待部分任务完成后再添加。")
+
+
+def validate_media(s, item):
+    if item["kind"] == "video":
+        tracks = item.get("audio_codecs")
+        if tracks is None and s.audio == "copy":
+            # Earlier indexes did not store a per-track codec list.
+            info = nr_video.probe(engine.find_tool("ffprobe"), item["path"])
+            tracks = [stream.get("codec_name", "") for stream in info.get("audio_streams", [])]
+        nr_video.validate_audio(s.container, s.audio, tracks, s.preserve_media)
+    if s.job_kind != "clip":
+        return
+    if item["kind"] != "video" or s.frames:
+        raise HTTPException(400, "短片段需要视频素材，不能同时限制帧数。")
+    duration = item.get("duration") or nr_video.probe(engine.find_tool("ffprobe"), item["path"])["duration"]
+    if s.clip_start >= duration or s.clip_start + s.clip_duration > duration + .001:
+        raise HTTPException(400, "片段超出视频范围，请调整起点或时长。")
+    timeline = source_timeline_window(item, s.clip_start, 5)
+    if not any(s.clip_start - .0000005 <= f["source_time"] < s.clip_start + s.clip_duration - .0000005
+               for f in timeline["frames"]):
+        raise HTTPException(400, "所选范围内没有完整视频帧，请扩大选区。")
+
+
+@api.get("/api/assets/{aid}/timeline")
+def asset_timeline(aid: str, time: float = 0, count: int = 21):
+    if not math.isfinite(time) or time < 0:
+        raise HTTPException(400, "时间点无效。")
+    with mutex:
+        item = assets.get(aid)
+        if not item or item["kind"] != "video":
+            raise HTTPException(404, "视频素材已失效，请重新上传。")
+        snapshot = item.copy()
+    try:
+        return source_timeline_window(snapshot, time, count, write_cache=not storage_warning)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, IndexError) as exc:
+        raise HTTPException(422, "无法读取原片帧时间，请检查素材。") from exc
 
 
 @api.post("/api/jobs")
 def start_job(s: Settings):
     validate_settings(s)
     with mutex:
-        if shutdown_requested.is_set():
-            raise HTTPException(503, "任务服务正在退出，请重新打开程序。")
-        item = assets.get(s.asset_id)
-        if item and item["kind"] == "video" and s.bitrate_mode == "auto":
-            s.bitrate = engine.recommended_bitrate(s.size, item["width"], item["height"])
-        if s.request_id:
-            previous = next((j for j in jobs.values() if j.get("request_id") == s.request_id), None)
-            if previous:
-                if previous.get("settings") != s.model_dump():
-                    raise HTTPException(409, "重复请求的参数不一致，请重新提交。")
-                return {"id": previous["id"]}
-        if sum(j.get("status") == "queued" for j in jobs.values()) >= 64:
-            raise HTTPException(429, "等待队列已满，请等待部分任务完成后再添加。")
-        item = assets.get(s.asset_id)
-        if not item or not Path(item["path"]).is_file():
+        original = assets.get(s.asset_id)
+        if original and original["kind"] == "video" and s.bitrate_mode == "auto":
+            s.bitrate = engine.recommended_bitrate(s.size, original["width"], original["height"])
+        if previous := existing_submission(s):
+            return previous
+        if not original or not Path(original["path"]).is_file():
             raise HTTPException(400, "请先上传素材。")
+        item = original.copy()
         if s.job_kind == "frame":
             source = assets.get(s.source_asset_id)
             if item["kind"] != "image" or not source or source["kind"] != "video" or s.frame_time is None:
                 raise HTTPException(400, "单帧测试缺少原视频或时间点，请重新测试。")
-        if s.job_kind == "clip":
-            if item["kind"] != "video" or s.frames:
-                raise HTTPException(400, "短片段需要视频素材，不能同时限制帧数。")
-            duration = item.get("duration") or nr_video.probe(engine.find_tool("ffprobe"), item["path"])["duration"]
-            if s.clip_start >= duration or s.clip_start + s.clip_duration > duration + .001:
-                raise HTTPException(400, "片段超出视频范围，请调整起点或时长。")
-        try:
-            selection = GPU.prepare()
-            identity = runtime_identity(selection)
-            cache_key, nr_key = studio_cache.render_keys(s, item, identity)
-        except RuntimeError as exc:
-            raise HTTPException(503, str(exc)) from exc
+    try:
+        validate_media(s, item)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except (OSError, RuntimeError, subprocess.SubprocessError, IndexError) as exc:
+        raise HTTPException(422, "无法核对视频时间或音轨，请检查素材。") from exc
+    try:
+        selection = GPU.prepare()
+        identity = runtime_identity(selection)
+        cache_key, nr_key = studio_cache.render_keys(s, item, identity)
+        coverage_key = studio_cache.processing_key(s, item, identity)
+        stage_key = studio_cache.model_stage_key(s, item, identity)
+    except (RuntimeError, OSError) as exc:
+        raise HTTPException(503, str(exc)) from exc
+    with mutex:
+        # Another request may have committed, or cleanup may have removed
+        # this asset during the slow pre-flight outside the registry lock.
+        if previous := existing_submission(s):
+            return previous
+        if assets.get(s.asset_id) is not original or not Path(item["path"]).is_file() or (
+                s.job_kind == "frame" and assets.get(s.source_asset_id) is not source):
+            raise HTTPException(409, "素材已变化，请重新上传。")
+        original.update(source_sha256=item["source_sha256"], fingerprint_stat=item["fingerprint_stat"])
         jid = uuid.uuid4().hex
         jobs[jid] = {"id": jid, "status": "queued", "phase": "queued", "message": "准备开始处理…", "log": "",
             "request_id": s.request_id, "asset_id": s.asset_id, "source_asset_id": s.source_asset_id,
@@ -1042,8 +1301,7 @@ def start_job(s: Settings):
             "settings": s.model_dump(), "created_at": time.time(), "queued_at": time.time(),
             "queue_version": 1, "resume_supported": item["kind"] == "video", "runtime": identity,
             "cache_key": cache_key, "nr_key": nr_key, "cache_hit": False,
-            "coverage_key": studio_cache.processing_key(s, item, identity),
-            "stage_key": studio_cache.model_stage_key(s, item, identity),
+            "coverage_key": coverage_key, "stage_key": stage_key,
             "diagnostic": s.diagnostic, "name": "连续视频自检" if s.diagnostic else "",
             "work_path": str(OUTPUTS / jid / "work") if item["kind"] == "video" else None}
         try:
@@ -1096,8 +1354,11 @@ def recent_jobs(offset: int = 0, limit: int = 20, source: str | None = None):
         ordered = sorted(jobs.values(), key=lambda j: (j.get("created_at") or 0), reverse=True)
         if source:
             ordered = [j for j in ordered if (j.get("source_asset_id") or j.get("asset_id")) == source]
-        return {"jobs": [public_job(j) for j in ordered[max(0, offset):max(0, offset)+max(1, min(limit, 50))]],
-                "total": len(ordered), "active": [public_job(j) for j in ordered if j["status"] in ACTIVE]}
+        positions = queue_positions()
+        page = ordered[max(0, offset):max(0, offset)+max(1, min(limit, 50))]
+        active = sorted((j for j in ordered if j["status"] in ACTIVE), key=lambda j: positions.get(j["id"], 0))
+        return {"jobs": [public_job(j, positions) for j in page], "total": len(ordered),
+                "active": [public_job(j, positions) for j in active]}
 
 
 @api.get("/api/history/sources")
@@ -1114,8 +1375,14 @@ def history_sources():
 
 class JobLabel(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    name: str = Field(max_length=80)
-    favorite: bool
+    name: str | None = Field(default=None, max_length=80)
+    favorite: bool | None = None
+
+    @model_validator(mode="after")
+    def validate_patch(self):
+        if not self.model_fields_set or any(getattr(self, k) is None for k in self.model_fields_set):
+            raise ValueError("请提供版本名称或满意标记，不能传入空值。")
+        return self
 
 
 @api.patch("/api/jobs/{jid}")
@@ -1123,22 +1390,43 @@ def label_job(jid: str, label: JobLabel):
     with mutex:
         if jid not in jobs:
             raise HTTPException(404, "任务不存在，可能已被清理。")
-        previous = dict(jobs[jid])
-        jobs[jid].update(name=label.name.strip(), favorite=label.favorite)
-        try:
-            persist()
-        except OSError as exc:
-            jobs[jid] = previous
-            raise HTTPException(507, "版本标记无法保存，请检查磁盘空间。") from exc
+        changes = label.model_dump(exclude_unset=True)
+        if "name" in changes:
+            changes["name"] = changes["name"].strip()
+        commit_transition(jobs[jid], **changes)
         return public_job(jobs[jid])
 
 
 @api.get("/api/jobs/{jid}")
-def job_status(jid: str):
+def job_status(jid: str, poll: bool = False):
     with mutex:
-        if jid not in jobs:
+        job = jobs.get(jid)
+        if not job:
             raise HTTPException(404, "任务不存在，可能已被清理。")
-        return public_job(jobs[jid])
+        brief = poll and job.get("status") in ACTIVE
+        result = public_job(job, progress_only=brief, coverage=False)
+        preview_path = job.get("preview_path")
+    # Never hold the queue lock while listing committed files. A terminal
+    # poll returns the full detail, including the normal download metadata.
+    if not brief:
+        attach_coverage(result)
+    # Opening a history row restores its embedded asset without calling the
+    # asset info endpoint. Migrate old direct-play decisions only on demand,
+    # never on a list, a progress poll or while holding the queue lock.
+    if not poll:
+        if result.get("preview") and preview_path and not Path(preview_path).is_file():
+            result["preview"] = None
+        for key in ("asset", "source_asset"):
+            asset = result.get(key)
+            if (asset and asset["kind"] == "video"
+                    and asset.get("preview_status") in {"not_needed", "ready"}):
+                try:
+                    result[key] = asset_info(asset["id"])
+                except HTTPException as exc:
+                    if exc.status_code != 404:
+                        raise
+                    result.pop(key, None)
+    return result
 
 
 @api.post("/api/jobs/{jid}/cancel")
@@ -1150,13 +1438,11 @@ def cancel_job(jid: str):
             return public_job(jobs[jid])
         immediate = jobs[jid]["status"] in {"queued", "paused"}
         if immediate:
+            commit_transition(jobs[jid], status="cancelled", phase="cancelled", message="已取消处理。", finished_at=time.time())
             cancellation.pop(jid, None)
         else:
             cancellation.setdefault(jid, threading.Event()).set()
-        update_job(jid, save=True, status="cancelled" if immediate else "cancelling",
-                   phase="cancelled" if immediate else "cancelling",
-                   message="已取消处理。" if immediate else "正在取消处理…",
-                   **({"finished_at": time.time()} if immediate else {}))
+            update_job(jid, save=True, status="cancelling", phase="cancelling", message="正在取消处理…")
         group = runners.get(jid)
     if group:
         group.cancel()
@@ -1172,7 +1458,8 @@ def pause_job(jid: str):
         if job["status"] not in {"queued", "running", "pausing"}:
             return public_job(job)
         if job["status"] == "queued":
-            update_job(jid, save=True, status="paused", phase="paused", message="已暂停等待任务。", paused_at=time.time())
+            commit_transition(job, status="paused", phase="paused", message="已暂停等待任务。", paused_at=time.time())
+            cancellation.pop(jid, None)
             return public_job(job)
         if not job.get("resume_supported"):
             raise HTTPException(409, "图片任务不能在处理中暂停，可取消后重新处理。")
@@ -1209,18 +1496,35 @@ def resume_job(jid: str):
             marker = studio_cache.owned_path(OUTPUTS, jid + "/pause.request")
             studio_cache.owned_path(OUTPUTS, jid + "/work")
             marker.unlink(missing_ok=True)
+        except OSError as exc:
+            raise HTTPException(507, "暂停标记无法移除，请检查目录权限。") from exc
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
-        update_job(jid, save=True, status="queued", phase="queued", message="已加入队列，继续时会复用已完成片段。",
+        commit_transition(job, status="queued", phase="queued", message="已加入队列，继续时会复用已完成片段。",
                    queued_at=time.time(), finished_at=None)
         submit_queued(jid)
         return public_job(job)
 
 
-def coverage_for(item, nr_key=None, coverage_key=None):
+def merge_source_ranges(ranges):
+    """Collapse overlap for the workbench track. Do not fill gaps between clips."""
+    merged = []
+    for start, end in sorted(ranges):
+        if not math.isfinite(start) or not math.isfinite(end) or start >= end:
+            continue
+        if merged and start <= merged[-1]["source_end"]:
+            merged[-1]["source_end"] = max(merged[-1]["source_end"], end)
+        else:
+            merged.append({"source_start": start, "source_end": end})
+    return merged
+
+
+def coverage_for(item, nr_key=None, coverage_key=None, *, compact=False):
+    if item["kind"] != "video":
+        return []
     source = studio_cache.source_fingerprint(item)
     ranges = []
-    for job in jobs.values():
+    for job in jobs.copy().values():
         candidate = assets.get(job.get("asset_id"))
         if not candidate or candidate.get("source_sha256") != source or nr_key and job.get("nr_key") != nr_key \
                 or coverage_key and job.get("coverage_key") != coverage_key:
@@ -1235,9 +1539,15 @@ def coverage_for(item, nr_key=None, coverage_key=None):
             duration = job.get("settings", {}).get("clip_duration", 0) if job.get("job_kind") == "clip" else item.get("duration", 0)
             spans = [{"start": 0, "end": duration, "source_start": start, "source_end": start + duration}]
         for span in spans:
-            ranges.append({**span, "job_id": job["id"], "nr_key": job.get("nr_key"),
-                           "coverage_key": job.get("coverage_key"), "status": job.get("status")})
-    return ranges
+            if compact:
+                try:
+                    ranges.append((float(span["source_start"]), float(span["source_end"])))
+                except (ValueError, TypeError, KeyError):
+                    continue
+            else:
+                ranges.append({**span, "job_id": job["id"], "nr_key": job.get("nr_key"),
+                               "coverage_key": job.get("coverage_key"), "status": job.get("status")})
+    return merge_source_ranges(ranges) if compact else ranges
 
 
 @api.get("/api/coverage")
@@ -1246,11 +1556,12 @@ def source_coverage(asset_id: str, nr_key: str | None = None, coverage_key: str 
         item = assets.get(asset_id)
         if not item:
             raise HTTPException(404, "素材已失效，请重新上传。")
-        return {"asset_id": asset_id, "ranges": coverage_for(item, nr_key, coverage_key)}
+        snapshot = item.copy()
+    return {"asset_id": asset_id, "ranges": coverage_for(snapshot, nr_key, coverage_key)}
 
 
 @api.post("/api/cache/lookup")
-def cache_lookup(settings: Settings):
+def cache_lookup(settings: Settings, compact: bool = False):
     validate_settings(settings)
     with mutex:
         item = assets.get(settings.asset_id)
@@ -1258,21 +1569,22 @@ def cache_lookup(settings: Settings):
             raise HTTPException(404, "素材已失效，请重新上传。")
         if item["kind"] == "video" and settings.bitrate_mode == "auto":
             settings.bitrate = engine.recommended_bitrate(settings.size, item["width"], item["height"])
-        try:
-            selection = GPU.prepare()
-            identity = runtime_identity(selection)
-        except RuntimeError as exc:
-            raise HTTPException(503, str(exc)) from exc
-        key, nr_key = studio_cache.render_keys(settings, item, identity)
-        coverage_key = studio_cache.processing_key(settings, item, identity)
-        stage_key = studio_cache.model_stage_key(settings, item, identity)
-        safe = identity.get("cacheable", True)
-        cached = completed_match(key) if safe else None
-        stage = image_stage_match(nr_key) if item["kind"] == "image" and safe else None
-        video_stage = safe and item["kind"] == "video" and any(video_stage_candidates(stage_key, settings, item))
-        return {"cache_key": key, "nr_key": nr_key, "stage_key": stage_key, "coverage_key": coverage_key, "cacheable": safe, "exact": bool(cached),
-                "job_id": cached["id"] if cached else None, "stage_reusable": bool(stage or video_stage),
-                "ranges": coverage_for(item, coverage_key=coverage_key)}
+        item = item.copy()
+    try:
+        selection = GPU.prepare()
+        identity = runtime_identity(selection)
+    except (RuntimeError, OSError) as exc:
+        raise HTTPException(503, str(exc)) from exc
+    key, nr_key = studio_cache.render_keys(settings, item, identity)
+    coverage_key = studio_cache.processing_key(settings, item, identity)
+    stage_key = studio_cache.model_stage_key(settings, item, identity)
+    safe = identity.get("cacheable", True)
+    cached = completed_match(key) if safe else None
+    stage = image_stage_match(nr_key) if item["kind"] == "image" and safe else None
+    video_stage = safe and item["kind"] == "video" and any(video_stage_candidates(stage_key, settings, item))
+    return {"cache_key": key, "nr_key": nr_key, "stage_key": stage_key, "coverage_key": coverage_key, "cacheable": safe, "exact": bool(cached),
+            "job_id": cached["id"] if cached else None, "stage_reusable": bool(stage or video_stage),
+            "ranges": coverage_for(item, coverage_key=coverage_key, compact=compact)}
 
 
 @api.get("/api/jobs/{jid}/timeline")
@@ -1310,123 +1622,85 @@ class Cleanup(BaseModel):
     preview_token: str | None = None
 
 
-def folder_files(folder):
-    def regular(path):
-        stat = path.lstat()
-        return not path.is_symlink() and not (getattr(stat, "st_file_attributes", 0) & 0x400)
-    if not regular(folder):
-        return
-    for base, directories, files in os.walk(folder, followlinks=False):
-        directories[:] = [name for name in directories if regular(Path(base) / name)]
-        for name in files:
-            path = Path(base) / name
-            if regular(path):
-                yield path
-
-
-def folder_bytes(folder):
-    return sum(path.stat().st_size for path in folder_files(folder))
-
-
-def reclaimable_bytes(folders):
-    """Count the last hard link only, so reuse never overstates freed space."""
-    inodes = {}
-    for folder in folders:
-        for path in folder_files(folder):
-            stat = path.stat()
-            key = (stat.st_dev, stat.st_ino)
-            value = inodes.setdefault(key, {"count": 0, "links": stat.st_nlink, "bytes": stat.st_size})
-            value["count"] += 1
-    return sum(value["bytes"] for value in inodes.values() if value["count"] >= value["links"])
-
-
 @api.get("/api/cache")
 def cache_stats():
     with mutex:
-        stages = sum(Path(j["stage_path"]).stat().st_size for j in jobs.values()
-                     if j.get("stage_path") and Path(j["stage_path"]).is_file())
-        return {"bytes": folder_bytes(UPLOADS) + folder_bytes(OUTPUTS), "assets": len(assets), "jobs": len(jobs),
-                "reusable_results": sum(j.get("status") == "done" and bool(j.get("cache_key")) for j in jobs.values()),
-                "stage_bytes": stages, "stage_budget": 1024 * 1024 * 1024,
-                "free_disk_bytes": shutil.disk_usage(OUTPUTS).free}
+        stage_paths = [Path(j["stage_path"]) for j in jobs.values() if j.get("stage_path")]
+        summary = {"assets": len(assets), "jobs": len(jobs),
+                   "reusable_results": sum(j.get("status") == "done" and bool(j.get("cache_key")) for j in jobs.values())}
+    stages = 0
+    for path in stage_paths:
+        try:
+            stages += path.stat().st_size
+        except FileNotFoundError:
+            continue
+    return {**summary, "bytes": folder_bytes(UPLOADS) + folder_bytes(OUTPUTS),
+            "stage_bytes": stages, "stage_budget": 1024 * 1024 * 1024,
+            "free_disk_bytes": shutil.disk_usage(OUTPUTS).free}
+
+
+def cleanup_scope(request):
+    return studio_cleanup.scope(request, jobs, assets, cache_leases | set(runners),
+                                uploading_ids | source_preview_queued, time.time())
 
 
 def cleanup_plan(request):
-    keep_jobs = set(request.keep_job_ids) | cache_leases | {j["id"] for j in jobs.values() if j["status"] in RETAINED or j.get("favorite")}
-    if not request.include_results:
-        keep_jobs |= {j["id"] for j in jobs.values() if j["status"] == "done"}
-    keep_assets = set(request.keep_asset_ids) | uploading_ids | source_preview_queued | {
-        a["id"] for a in assets.values() if a.get("preview_status") == "preparing"}
-    for jid in keep_jobs:
-        job = jobs.get(jid, {})
-        keep_assets.update(a for a in (job.get("asset_id"), job.get("source_asset_id")) if a)
-    keep_assets |= {a["id"] for a in assets.values() if time.time() - (a.get("created_at") or 0) < 3600}
-    candidates = []
-    for parent, keep, records in ((OUTPUTS, keep_jobs, jobs), (UPLOADS, keep_assets, assets)):
-        for folder in sorted(parent.iterdir()):
-            if not folder.is_dir() or folder.name in keep or not re.fullmatch(r"[0-9a-f]{32}", folder.name):
-                continue
-            if folder.resolve().parent != parent.resolve() or folder.is_symlink() or getattr(folder.lstat(), "st_file_attributes", 0) & 0x400:
-                continue
-            if parent == OUTPUTS and folder.name not in jobs and not request.include_results:
-                if any(f.is_file() and f.stat().st_size for f in folder.iterdir()):
-                    continue
-            record = records.get(folder.name, {})
-            asset = assets.get(record.get("source_asset_id") or record.get("asset_id"), {})
-            candidates.append({"id": folder.name, "kind": "asset" if parent == UPLOADS else "result" if record.get("status") == "done" else "temporary",
-                "name": record.get("name") or asset.get("name") or "未完成或旧版文件", "bytes": folder_bytes(folder)})
-    # Distribute actual reclaimable bytes across entries while accounting for
-    # duplicate immutable payloads in the same cleanup plan.
-    files = {}
-    for entry in candidates:
-        parent = UPLOADS if entry["kind"] == "asset" else OUTPUTS
-        entry["logical_bytes"] = entry["bytes"]
-        entry["bytes"] = 0
-        for path in folder_files(parent / entry["id"]):
-            stat = path.stat()
-            key = (stat.st_dev, stat.st_ino)
-            record = files.setdefault(key, {"count": 0, "links": stat.st_nlink, "bytes": stat.st_size})
-            record.update(count=record["count"] + 1, entry=entry)
-    for record in files.values():
-        if record["count"] >= record["links"]:
-            record["entry"]["bytes"] += record["bytes"]
-    token = hashlib.sha256(json.dumps(candidates, sort_keys=True).encode()).hexdigest()
-    return candidates, keep_jobs, token
+    with mutex:
+        snapshot = cleanup_scope(request)
+    try:
+        preview = studio_cleanup.scan(snapshot, OUTPUTS, UPLOADS, request.include_results)
+    except OSError as exc:
+        raise HTTPException(409, "目录正在变化或不可读取，请刷新预览后重试。") from exc
+    return snapshot, preview
 
 
 @api.post("/api/cache/preview")
 def preview_cleanup(request: Cleanup):
-    with mutex:
-        candidates, _, token = cleanup_plan(request)
-        counts = {kind: sum(i["kind"] == kind for i in candidates) for kind in ("temporary", "asset", "result")}
-        return {"items": candidates, "bytes": sum(i["bytes"] for i in candidates), "counts": counts, "preview_token": token}
+    return cleanup_plan(request)[1]
 
 
 @api.post("/api/cache/cleanup")
 def cleanup_cache(request: Cleanup):
-    removed, skipped, freed = 0, 0, 0
+    if not request.preview_token:
+        raise HTTPException(409, "请先预览本次清理范围。")
+    snapshot, preview = cleanup_plan(request)
+    pending = []
     with mutex:
-        candidates, keep_jobs, token = cleanup_plan(request)
-        if request.preview_token is not None and request.preview_token != token:
+        if request.preview_token != preview["preview_token"] or snapshot != cleanup_scope(request):
             raise HTTPException(409, "清理范围已变化，请刷新预览后重试。")
-        for entry in candidates:
+        # Reserve only the paths in the confirmed plan. A persistence failure
+        # must leave both records and files untouched. Subsequent file I/O
+        # happens outside the registry lock, after detaching those records.
+        for entry in preview["items"]:
             parent, records = (UPLOADS, assets) if entry["kind"] == "asset" else (OUTPUTS, jobs)
-            try:
-                reclaimable = reclaimable_bytes([parent / entry["id"]])
-                remove_folder(parent / entry["id"], parent)
-                records.pop(entry["id"], None)
-                removed += 1
-                freed += reclaimable
-            except (OSError, ValueError):
-                skipped += 1
-        for jid in list(jobs):
-            if jid not in keep_jobs and not (OUTPUTS / jid).exists():
-                jobs.pop(jid)
+            key = entry["id"]
+            pending.append((entry, parent, records, records.pop(key)))
         try:
             persist()
         except OSError as exc:
-            raise HTTPException(507, "文件已清理，但记录未能保存，请检查磁盘空间。") from exc
-    return {"removed": removed, "freed_bytes": freed, "skipped": skipped}
+            for entry, _, records, record in pending:
+                records[entry["id"]] = record
+            raise HTTPException(507, "记录未能保存，未清理文件。请检查磁盘空间。") from exc
+    removed, skipped, freed = 0, [], 0
+    for entry, parent, records, record in pending:
+        try:
+            if not entry["record_only"]:
+                folder = parent / entry["id"]
+                reclaimable = studio_cleanup.reclaimable_bytes(folder)
+                remove_folder(folder, parent)
+                freed += reclaimable
+            removed += 1
+        except (OSError, ValueError):
+            skipped.append((records, record))
+    if skipped:
+        with mutex:
+            for records, record in skipped:
+                records[record["id"]] = record
+            try:
+                persist()
+            except OSError as exc:
+                raise HTTPException(507, "部分文件被占用，恢复记录未能保存，请检查磁盘空间。") from exc
+    return {"removed": removed, "freed_bytes": freed, "skipped": len(skipped)}
 
 
 api.mount("/", StaticFiles(directory=ROOT / "web", html=True), name="studio")

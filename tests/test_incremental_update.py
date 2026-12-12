@@ -4,6 +4,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -75,6 +77,64 @@ class IncrementalUpdateTests(unittest.TestCase):
         self.assert_old()
         records = list((self.target / "updates/history").glob("*/rollback.json"))
         self.assertEqual(json.loads(records[0].read_text())["status"], "failed_restored")
+
+    def interrupt_install(self, index):
+        # Exit without cleanup or catching exceptions, after the Nth live replacement.
+        code = """
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import incremental_update as update
+root, archive = Path(sys.argv[2]), Path(sys.argv[3])
+original = update.atomic_copy
+count = 0
+def interrupted(source, target):
+    global count
+    original(source, target)
+    if 'incoming' in Path(source).parts:
+        count += 1
+        if count == int(sys.argv[4]):
+            os._exit(77)
+update.atomic_copy = interrupted
+update.apply_update(root, archive)
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", code, str(MODULE.parent), str(self.target),
+                                 str(self.archive), str(index)], timeout=30,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self.assertEqual(result.returncode, 77)
+
+    def test_process_exit_after_each_replace_is_recoverable(self):
+        with zipfile.ZipFile(self.archive) as archive:
+            replacements = len(update.verify(archive)["files"]) + 1  # plus package manifest
+        for index in range(1, replacements + 1):
+            with self.subTest(index=index):
+                self.interrupt_install(index)
+                self.assertEqual(len(update.recover(self.target)), 1)
+                self.assertEqual(update.recover(self.target), [])
+                self.assert_old()
+
+    def test_recovery_rejects_intervening_edits_before_touching_any_file(self):
+        self.interrupt_install(3)
+        target = self.target / "app/serve_local.py"
+        target.write_bytes(b"intervening change")
+        before = {k: k.read_bytes() for k in self.target.rglob("*") if k.is_file()}
+        with self.assertRaises(ValueError):
+            update.apply_update(self.target, self.archive)
+        self.assertEqual(before, {k: k.read_bytes() for k in self.target.rglob("*") if k.is_file()})
+        self.assert_protected()
+
+    def test_next_install_repairs_previous_interruption_and_rollback_itself_can_resume(self):
+        self.interrupt_install(2)
+        revision = update.apply_update(self.target, self.archive)
+        self.assert_new()
+        original = update.restore_operations
+        def interrupted(root, backup, items):
+            original(root, backup, items)
+            raise KeyboardInterrupt
+        with patch.object(update, "restore_operations", side_effect=interrupted), self.assertRaises(KeyboardInterrupt):
+            update.rollback(self.target, revision)
+        self.assertEqual(update.recover(self.target), [revision])
+        self.assert_old()
 
     def test_rollback_failure_restores_installed_version_transactionally(self):
         revision = update.apply_update(self.target, self.archive)

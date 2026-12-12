@@ -2,7 +2,7 @@
 
 面向 Windows 的本地 DLSS 图片与视频增强工作台，提供中文界面、深浅主题和无边框独立窗口。
 
-**[v1.5.0-preview.5 Windows x64 更新包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.5)** · [正式版 v1.4.0](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.4.0)
+**[v1.5.0-preview.6 Windows x64 更新包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.6)** · [正式版 v1.4.0](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.4.0)
 
 ## 快速使用
 
@@ -12,19 +12,19 @@
 
 需要 Windows 10/11 x64、兼容的 NVIDIA 显卡与驱动。独立窗口使用 Microsoft WebView2，缺少时可通过包内微软引导组件联网安装。从旧版升级请解压到新目录并保留旧包。
 
-v1.5.0-preview.5 可自动复用已校验的单层模型预测，加快同起点短预览和自定义重新导出。保留单层默认、现有自定义设置、NVENC 自动回退及可选的 NVIDIA Maxine 超分与补帧。NR 运行库为 **310.9.16.0**，正式版为 v1.4.0。
+v1.5.0-preview.6 修复了播放中切换到视频对比时反复暂停的问题。暂停后可用 Alt + 左右方向键逐帧查看，缩放画面时仍可独立平移。工作台改进了分段导出、历史恢复和缓存管理。NR 运行库保持 **310.9.16.0**。正式版仍为 v1.4.0。
 
 ### 安装 Windows 预览版
 
-1. 将 [v1.4.0 Windows x64 完整包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.4.0/DLSS-Studio-Windows-x64.zip) 解压到一个新的可写目录；已有预览版的用户也请从新的 v1.4.0 副本开始，不要覆盖原目录。
-2. 在 [预览版发布页](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.5) 下载 `DLSS-Studio-v1.5.0-preview.5-Update.zip`，校验 SHA-256 后解压到刚准备的新目录，使 `apply-preview.py` 与 `DLSS Studio.exe` 同级。
+1. 将 [v1.4.0 Windows x64 完整包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.4.0/DLSS-Studio-Windows-x64.zip) 解压到一个新的可写目录。已有预览版的用户也请从新的 v1.4.0 副本开始，保留原目录。
+2. 在 [预览版发布页](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.6) 下载 `DLSS-Studio-v1.5.0-preview.6-Update.zip`，校验 SHA-256 后解压到刚准备的新目录，使 `apply-preview.py` 与 `DLSS Studio.exe` 同级。
 3. 先关闭工作台，在该目录打开 PowerShell，运行以下命令。更新程序会先下载并校验固定版本的 FFmpeg，再应用预览文件。安装完成后，双击 `DLSS Studio.exe`。
 
    ```powershell
    .\runtime\python.exe .\apply-preview.py
    ```
 
-**旧断点兼容性。** preview.5 更新了原生引擎及模型预测缓存格式，旧预测在需要时重新计算。断点还会校验运行环境和处理脚本，preview.4 及更早版本的未完成任务不保证能跨版本接续。建议在旧安装中完成在途任务，保留旧目录和成片，并在新目录安装预览版。
+**旧断点兼容性。** 本版更新了引擎及处理脚本。已完成的文件仍可在旧目录中使用，旧任务的分段和预测缓存可能需要重新计算。建议在旧安装中完成在途任务，保留旧目录和成片，并在新目录安装预览版。
 
 如果更新提示文件被占用，关闭工作台后在同一目录重新运行更新命令即可。
 
@@ -57,6 +57,12 @@ v1.5.0-preview.5 可自动复用已校验的单层模型预测，加快同起点
 | RTX 30 | Maxine VSR High 路径；尚未实机验证 | FRUC 开发预览，需另取官方 Optical Flow SDK 5.0.7 构建；**尚未用官方 SDK 构建或在 RTX 30 实机验证**。不支持把 VFG 当作 RTX 30 的备用方案 |
 
 HDR 和可变帧率没有纳入本轮补帧预览。RTX 30 的 FRUC 开发配置见[本地构建说明](packaging/README-nvidia-video.md)。
+
+### v1.5.0-preview.6 播放与工作台
+
+- 播放中切到对比时，原片继续走时。增强视频先定位，再微调速度跟随原片。手动暂停后按帧时间精确对齐。
+- 快速切换素材、恢复播放或切换视图时，忽略过期的帧表和历史请求。常规 4:2:0 素材保留原有分辨率。对部分不易直接播放的 4:2:2、4:4:4 视频生成显示预览，下载保留原有输出。
+- 任务进度按需查询，清理预览保留未归属目录。详情见[工作台说明](docs/workbench-iteration.md)和[性能回归记录](docs/performance.md)。
 
 ### v1.5.0-preview.5 单层连续预览与重新导出
 
@@ -142,7 +148,7 @@ preview.2 修复了以下问题：
 
 将完整包解压到可写目录，双击 `DLSS Studio.exe`。Python 与依赖已内置；独立窗口需要 Microsoft WebView2，缺少时可选择通过微软引导组件联网安装。不要在 ZIP 内直接运行或单独移动 EXE。
 
-窗口右上角“浏览器”打开当前实例的实际地址，通常为 `http://127.0.0.1:7860/`。7860 被占用时，EXE 在 7860–7959 选择可用端口。服务只监听 `127.0.0.1`。外部浏览器与独立窗口各自保存工作台，共用处理服务；请保持 EXE 开启或最小化，关闭时会停止它启动的服务。手动 `start-web.bat` 默认使用 7860，不提供 EXE 的端口自动避让。
+窗口右上角“浏览器”打开当前实例的实际地址，通常为 `http://127.0.0.1:7860/`。7860 被占用时，EXE 在 7860–7959 选择可用端口。服务只监听 `127.0.0.1`。外部浏览器与独立窗口各自保存工作台，共用处理服务；请保持 EXE 开启或最小化，关闭时会停止它启动的服务。手动 `start-web.bat` 默认使用 7860，优先复用同一目录的服务，端口被其他程序或另一工作台占用时自动避让。关闭桌面窗口时，任务忙碌或状态未知都会要求确认。
 
 需要 Windows 10/11 x64 和兼容的 NVIDIA 显卡、驱动；CPU 编码不能代替神经渲染所需显卡。本版在 RTX PRO 6000 Blackwell、驱动 591.86、原版 NR 310.9.16.0 上完成短样片真实渲染。此结果不构成该 DLL 精确最低驱动要求，也不代表 RTX 30/40 实机或全部硬件均已验证。
 
@@ -159,7 +165,7 @@ RTX 50 文件从 [LoreanXavier 镜像](https://github.com/LoreanXavier/pt-dlss5-
 
 ## 参数、复用与接续
 
-修改设置后，现有预览与下载仍属于已经生成的版本，界面显示“设置待应用”，重新处理才生成新版本。“差分”显示浏览器中两路显示画面的差别，不是原始 HDR 像素误差测量。暂停时根据实际源 PTS 和输出映射对齐；帧映射不可用会退回媒体时间，播放同步不承诺每个刷新瞬间严格同帧。
+修改设置后，现有预览与下载仍属于已经生成的版本，界面显示“设置待应用”，重新处理才生成新版本。最近结果中的“打开素材”切换工作台，“后台继续”保留当前素材、预览和下载。完成提示中可检查实际编码、帧率及回退说明。“差分”显示浏览器中两路显示画面的差别，不是原始 HDR 像素误差测量。暂停时根据实际源 PTS 和输出映射对齐；帧映射不可用会退回媒体时间，播放同步不承诺每个刷新瞬间严格同帧。
 
 矩形保护固定在画面坐标中，不自动跟踪人物；肤色保护是颜色判断，不是人脸识别。时序稳定只作用于增强改变量，遮挡、运动不可靠和切镜头时降低复用或重置，过强可能减慢变化响应。降低推理比例保留输出尺寸及原画底图，但可能减少模型细节，默认完整精度。
 
@@ -241,6 +247,7 @@ python -m venv app/.venv
 .\app\.venv\Scripts\python.exe -X utf8 -B packaging/build_engine.py
 Copy-Item source/out/video2dlssnr.exe app/out/video2dlssnr.exe
 Copy-Item source/out/nvngx.dll_dlssnr.dll app/out/nvngx.dll_dlssnr.dll
+Copy-Item source/out/engine-build.json app/out/engine-build.json
 .\start-web.bat
 ```
 
@@ -251,7 +258,9 @@ Copy-Item source/out/nvngx.dll_dlssnr.dll app/out/nvngx.dll_dlssnr.dll
 .\app\.venv\Scripts\python.exe -X utf8 -B packaging/archive_package.py --package packaging/build/DLSS-Studio-v1.4.0 --output outputs/releases/v1.4.0/DLSS-Studio-Windows-x64.zip
 ```
 
-如果二进制、Python 环境和下载缓存已在另一处准备好，可从 Git 检出运行 `build_package.py --workspace <已准备的工作目录> --package <新的暂存目录>`。它只从该工作目录读取依赖；应用源码、启动器源码和组件清单始终取自执行脚本的 Git 检出。见[源码归属与治理记录](docs/architecture-governance.md)。
+如果 Python 环境和下载缓存位于另一目录，按[构建说明](packaging/BUILD.md)用 `--workspace` 指定依赖位置。从当前检出编译引擎，用 `--engine-out` 指定带 `engine-build.json` 的输出目录。打包时核对源码摘要、引擎、转发 DLL 和缓存协议。见[源码归属与治理记录](docs/architecture-governance.md)。
+
+[本地迭代说明](docs/workbench-iteration.md)包含索引恢复、键盘操作、升级恢复及无头测试方法。
 
 构建脚本拒绝覆盖非空暂存目录；已有目录请换新路径。打包会获取固定 WebView2 SDK 并验证微软引导安装器签名。上述命令是构建说明，不代表本次运行库已通过运行测试。历史测试媒体与大型验证输出不进入发行 ZIP。
 

@@ -1,5 +1,6 @@
 """Task reuse, queue, checkpoint and ownership contracts with real files."""
 import io
+import hashlib
 import asyncio
 import json
 import os
@@ -47,6 +48,13 @@ class JobCacheTests(unittest.TestCase):
         for item in reversed(self.patches):
             item.stop()
         self.temp.cleanup()
+
+    def clean_cache(self, payload):
+        preview = self.client.post("/api/cache/preview", json=payload)
+        self.assertEqual(preview.status_code, 200, preview.text)
+        result = self.client.post("/api/cache/cleanup", json={**payload, "preview_token": preview.json()["preview_token"]})
+        self.assertEqual(result.status_code, 200, result.text)
+        return result
 
     def upload(self):
         data = io.BytesIO()
@@ -128,7 +136,7 @@ class JobCacheTests(unittest.TestCase):
         self.assertEqual(second["reused_from"], first["id"])
         self.assertNotEqual(first["result_path"], second["result_path"])
         expected = Path(second["result_path"]).read_bytes()
-        self.client.post("/api/cache/cleanup", json={"include_results": True, "keep_job_ids": [second["id"]]})
+        self.clean_cache({"include_results": True, "keep_job_ids": [second["id"]]})
         self.assertFalse(Path(first["result_path"]).exists())
         self.assertEqual(Path(second["result_path"]).read_bytes(), expected)
 
@@ -171,6 +179,300 @@ class JobCacheTests(unittest.TestCase):
         second = self.submit(item, request_id="another")
         self.assertEqual(len(self.render_image(second)), 1)
         self.assertFalse(second["cache_hit"])
+
+    def test_defaults_have_stable_cache_keys_after_queue_roundtrip(self):
+        item = self.upload()
+        for kind in ("image", "video"):
+            item.update(kind=kind)
+            before = server.Settings(asset_id=item["id"])
+            after = server.Settings(**before.model_dump())
+            for key in (server.studio_cache.render_keys, server.studio_cache.model_stage_key):
+                self.assertEqual(key(before, item, self.identity), key(after, item, self.identity))
+
+    def test_existing_preview_is_preserved_when_refreshing_media_metadata(self):
+        item = self.upload()
+        item.update(kind="video", preview_status="ready", preview_url="/kept")
+        info = dict(fps=25, vfr=True, video_codec="hevc", sample_aspect_ratio="8:9",
+                    audio_streams=[{"codec_name": "aac"}, {"codec_name": "flac"}])
+        with patch.object(server.nr_video, "probe", return_value=info) as probe, \
+                patch.object(server, "enqueue_source_preview") as preview:
+            for _ in range(2):
+                data = self.client.get(f"/api/assets/{item['id']}/info").json()
+                self.assertEqual(data["audio_codecs"], ["aac", "flac"])
+                self.assertEqual(data["preview_url"], "/kept")
+                self.assertTrue(data["variable_frame_rate"])
+            probe.assert_called_once()
+            preview.assert_not_called()
+
+    def test_display_proxy_uses_pixel_format_even_when_raw_bit_count_is_absent(self):
+        for codec, suffix, pixel, needed in [
+            ("h264", ".mp4", "yuv420p", False), ("h264", ".m4v", "yuvj420p", False),
+            ("h264", ".mp4", "yuv420p10le", True), ("h264", ".mp4", "yuv444p", True),
+            ("vp9", ".webm", "yuv422p10le", True), ("vp9", ".webm", "yuv420p10le", False),
+            ("av1", ".mp4", "yuv444p", True), ("av1", ".mp4", "yuv420p10le", False),
+        ]:
+            with self.subTest(codec=codec, pixel=pixel):
+                info = dict(w=3840, h=2160, fps=60, video_codec=codec, pix_fmt=pixel, bits=0)
+                self.assertEqual(server.source_preview_needed(info, suffix), needed)
+                self.assertTrue(server.source_preview_needed({**info, "trc": "smpte2084"}, suffix))
+
+    def test_history_refreshes_an_old_direct_play_decision_only_when_opened(self):
+        info = dict(w=320, h=180, duration=1, fps=24, video_codec="h264", pix_fmt="yuv420p")
+        with patch.object(server.nr_video, "probe", return_value=info):
+            response = self.client.post("/api/upload", files={"file": ("video.mp4", b"source", "video/mp4")})
+        item = server.assets[response.json()["id"]]
+        self.assertEqual(item["preview_status"], "not_needed")
+        item.pop("pixel_format")
+        job = self.submit(item)
+        url = f"/api/jobs/{job['id']}"
+        with patch.object(server.nr_video, "probe", return_value={**info, "pix_fmt": "yuv444p"}) as probe, \
+                patch.object(server.preview_worker, "submit") as submit:
+            self.client.get("/api/jobs")
+            self.client.get(url + "?poll=1")
+            probe.assert_not_called()
+            for endpoint in (url, url, item["url"] + "/info"):
+                data = self.client.get(endpoint).json()
+                asset = data.get("asset", data)
+                self.assertEqual(asset["preview_status"], "preparing")
+                self.assertEqual(asset["pixel_format"], "yuv444p")
+            probe.assert_called_once()
+            submit.assert_called_once()
+        self.assertEqual(self.client.get(item["url"]).content, b"source")
+
+    def test_missing_display_files_do_not_break_history_or_hide_the_master(self):
+        item = self.upload()
+        item.update(kind="video", preview_status="ready", preview_url=item["url"] + "/preview",
+                    source_preview_path=str(Path(item["path"]).with_name("source_preview.mp4")),
+                    **server.video_metadata(dict(fps=24, duration=1, video_codec="hevc")))
+        job = self.submit(item)
+        folder = self.outputs / job["id"]
+        folder.mkdir()
+        master = folder / "result.mkv"
+        master.write_bytes(b"lossless master")
+        url = f"/api/jobs/{job['id']}"
+        job.update(status="done", preview=url + "/preview", preview_path=str(folder / "missing.mp4"),
+                   result_path=str(master), download=url + "/download")
+        with patch.object(server.preview_worker, "submit") as submit:
+            record = self.client.get(url).json()
+            self.assertEqual(record["asset"]["preview_status"], "preparing")
+            self.assertIsNone(record["asset"]["preview_url"])
+            self.assertIsNone(record["preview"])
+            submit.assert_called_once()
+        self.assertEqual(self.client.get(record["download"]).content, b"lossless master")
+
+    def test_close_guard_remains_busy_while_pause_is_not_durable(self):
+        job = self.submit(self.upload())
+        with patch.object(server, "persist", side_effect=lambda: self.assertTrue(server.health()["busy"])):
+            with server.mutex:
+                server.commit_transition(job, status="paused")
+        self.assertFalse(server.health()["busy"])
+
+    def test_history_patch_merges_fields_and_cleanup_preserves_favorite(self):
+        item = self.upload()
+        job = self.submit(item)
+        self.render_image(job)
+        url = "/api/jobs/" + job["id"]
+        self.assertTrue(self.client.patch(url, json={"favorite": True}).json()["favorite"])
+        renamed = self.client.patch(url, json={"name": "  样片  "}).json()
+        self.assertEqual(renamed["name"], "样片")
+        self.assertTrue(renamed["favorite"])
+        preview = self.client.post("/api/cache/preview", json={"include_results": True}).json()
+        self.assertEqual(preview["items"], [])
+        self.assertEqual(self.client.patch(url, json={"favorite": False}).json()["name"], "样片")
+        for fields in ({}, {"name": None}, {"favorite": None}, {"name": "a", "id": "b"}):
+            self.assertEqual(self.client.patch(url, json=fields).status_code, 422)
+
+    def test_clean_requires_exact_preview_and_no_hidden_deletes(self):
+        item = self.upload()
+        job = self.submit(item)
+        self.client.post("/api/jobs/" + job["id"] + "/cancel")
+        orphan = self.outputs / ("f" * 32) / "work"
+        orphan.mkdir(parents=True)
+        (orphan / "part.nut").write_bytes(b"retain")
+        upload = self.uploads / ("b" * 32)
+        upload.mkdir()
+        (upload / "source.png").write_bytes(b"retain")
+        preview = self.client.post("/api/cache/preview", json={"include_results": True}).json()
+        self.assertEqual(preview["protected_orphans"], 2)
+        self.assertEqual([(r["id"], r["record_only"]) for r in preview["items"]], [(job["id"], True)])
+        self.assertEqual(self.client.post("/api/cache/cleanup", json={"include_results": True}).status_code, 409)
+        request = {"include_results": True, "preview_token": preview["preview_token"]}
+        with patch.object(server, "persist", side_effect=OSError("disk full")):
+            self.assertEqual(self.client.post("/api/cache/cleanup", json=request).status_code, 507)
+        self.assertIn(job["id"], server.jobs)
+        self.assertEqual(self.client.post("/api/cache/cleanup", json=request).status_code, 200)
+        self.assertNotIn(job["id"], server.jobs)
+        self.assertTrue((orphan / "part.nut").is_file())
+        self.assertTrue((upload / "source.png").is_file())
+
+    def test_recovery_preserves_bad_index_and_never_replays_backup(self):
+        item = self.upload()
+        job = self.submit(item)
+        server.persist()
+        state = server.STATE_FILE
+        data = json.loads(state.read_text(encoding="utf8"))
+        data["jobs"].append({**data["jobs"][0], "id": "a" * 32, "work_path": "outside/work"})
+        state.write_text(json.dumps(data), encoding="utf8")
+        with self.assertLogs(level="WARNING"):
+            assets, jobs, warning = server.studio_storage.open_history(state, self.root)
+        self.assertIn(job["id"], jobs)
+        self.assertEqual(len(jobs), 1)
+        self.assertIn("隔离", warning)
+        state.write_text("{", encoding="utf8")
+        with self.assertLogs(level="WARNING"):
+            assets, jobs, warning = server.studio_storage.open_history(state, self.root)
+        self.assertIn("备份", warning)
+        self.assertIn(item["id"], assets)
+        self.assertIn(job["id"], jobs)
+        with patch.object(server, "storage_warning", warning), patch.object(server, "submit_queued") as submit:
+            with TestClient(server.api) as client:
+                self.assertEqual(client.get("/api/options").json()["storage_warning"], warning)
+                self.assertEqual(client.post("/api/jobs", json={"asset_id": item["id"]}).status_code, 503)
+                self.assertEqual(client.post("/api/cache/cleanup", json={}).status_code, 503)
+                self.assertEqual(client.get(item["url"]).status_code, 200)
+            submit.assert_not_called()
+            with self.assertRaises(OSError):
+                server.persist()
+        self.assertEqual(state.read_text(encoding="utf8"), "{")
+
+    def test_requeued_ticket_cannot_jump_ahead(self):
+        item = self.upload()
+        gate = threading.Event()
+        started = []
+        def render(jid, *_):
+            started.append(jid)
+            server.jobs[jid]["status"] = "done"
+        with ThreadPoolExecutor(max_workers=1) as pool, patch.object(server, "worker", pool), patch.object(server, "render", side_effect=render):
+            pool.submit(gate.wait, 5)
+            try:
+                a, b = [self.client.post("/api/jobs", json={"asset_id": item["id"]}).json()["id"] for _ in range(2)]
+                self.client.post(f"/api/jobs/{a}/pause").raise_for_status()
+                self.client.post(f"/api/jobs/{a}/resume").raise_for_status()
+                self.assertEqual([j["id"] for j in self.client.get("/api/jobs").json()["active"]], [b, a])
+            finally:
+                gate.set()
+            pool.submit(lambda: None).result(timeout=5)
+        self.assertEqual(started, [b, a])
+
+    def test_queue_rejects_uncommitted_pause_resume_and_cancel(self):
+        item = self.upload()
+        job = self.submit(item)
+        url = "/api/jobs/" + job["id"]
+        for action, expected in (("pause", "queued"), ("cancel", "queued"), ("resume", "paused")):
+            if action == "resume":
+                self.client.post(url + "/pause").raise_for_status()
+            with patch.object(server, "persist", side_effect=OSError("disk full")), patch.object(server.worker, "submit") as submit:
+                self.assertEqual(self.client.post(url + "/" + action).status_code, 507)
+                submit.assert_not_called()
+            self.assertEqual(job["status"], expected)
+            self.assertEqual(server.studio_storage.load(server.STATE_FILE, self.root)[1][job["id"]]["status"], expected)
+
+    def test_poll_progress_omits_heavy_data_but_done_and_detail_are_complete(self):
+        item = self.upload()
+        item.update(kind="video", duration=4)
+        job = self.submit(item)
+        url = f"/api/jobs/{job['id']}"
+        job.update(log="diagnostics", progress=37, metrics={"frames": 9})
+        with patch.object(studio_cache, "checkpoint_coverage", side_effect=AssertionError("poll touched disk")):
+            for status in ("queued", "running", "pausing", "cancelling"):
+                job["status"] = status
+                brief = self.client.get(url + "?poll=1").json()
+                self.assertEqual((brief["asset_id"], brief["status"], brief["progress"]), (item["id"], status, 37))
+                self.assertFalse(set(brief) & {"runtime", "settings", "metrics", "log", "coverage"})
+        self.assertEqual(self.client.get(url).json()["log"], "diagnostics")
+        for status in ("done", "paused", "cancelled", "error"):
+            job["status"] = status
+            self.assertEqual(self.client.get(url + "?poll=1").json(), self.client.get(url).json())
+
+    def test_compact_coverage_joins_only_touching_source_ranges(self):
+        item = self.upload()
+        item.update(kind="video", duration=20)
+        job = self.submit(item)
+        work = self.outputs / job["id"] / "work"
+        work.mkdir(parents=True)
+        spans = []
+        for n in range(12):
+            path = work / f"seg-{n:03}.nut"
+            path.touch()
+            spans.append(dict(path=path.name, start=n, end=n+1, source_start=n+2,
+                              source_end=n+3, frames=8, completed=n != 6))
+        spans.append({**spans[0], "path": "../external.nut", "source_start": 20, "source_end": 21})
+        (work.parent / "external.nut").touch()
+        (work / "checkpoint.json").write_text(json.dumps({"segments": spans}))
+        self.assertEqual(len(studio_cache.checkpoint_coverage(work)["ranges"]), 11)
+        (work / "seg-001.nut").unlink()
+        payload = {"asset_id": item["id"]}
+        full = self.client.post("/api/cache/lookup", json=payload).json()
+        self.assertEqual(len(full["ranges"]), 10)
+        compact = self.client.post("/api/cache/lookup?compact=1", json=payload).json()
+        self.assertEqual(compact["ranges"], [{"source_start": 2., "source_end": 3.},
+                                            {"source_start": 4., "source_end": 8.},
+                                            {"source_start": 9., "source_end": 14.}])
+        self.assertEqual({k:v for k, v in full.items() if k != "ranges"},
+                         {k:v for k, v in compact.items() if k != "ranges"})
+
+    def test_video_upload_computes_hash_in_copy_pass_and_detects_later_edit(self):
+        data = b"frame" * 250000 + b"end"
+        info = dict(w=640, h=360, duration=1, fps=30, video_codec="h264")
+        with patch.object(server.nr_video, "probe", return_value=info), \
+                patch.object(studio_cache, "digest_file", side_effect=AssertionError("upload reread its file")):
+            response = self.client.post("/api/upload", files={"file": ("v.mp4", data, "video/mp4")})
+            self.assertEqual(response.status_code, 200, response.text)
+            item = server.assets[response.json()["id"]]
+            self.assertEqual(studio_cache.source_fingerprint(item), hashlib.sha256(data).hexdigest())
+        Path(item["path"]).write_bytes(b"changed")
+        self.assertEqual(studio_cache.source_fingerprint(item), hashlib.sha256(b"changed").hexdigest())
+
+    def test_streamed_index_does_not_publish_failed_serialization(self):
+        item = self.upload()
+        job = self.submit(item)
+        before = server.STATE_FILE.read_bytes()
+        backup = server.STATE_FILE.with_suffix(".json.bak")
+        prior = backup.read_bytes()
+        job["bad_value"] = object()
+        with self.assertRaises(TypeError):
+            server.persist()
+        self.assertEqual(server.STATE_FILE.read_bytes(), before)
+        self.assertEqual(backup.read_bytes(), prior)
+        self.assertFalse(server.STATE_FILE.with_suffix(".json.tmp").exists())
+
+    def test_encoder_checks_confirm_concurrent_failures_alone(self):
+        calls = []
+        def probe(codec):
+            calls.append(codec)
+            return codec != "h264_nvenc" or calls.count(codec) > 1
+        with patch.object(server, "check_nvenc", side_effect=probe):
+            result = server.probe_encoders()
+        self.assertTrue(all(result.values()))
+        self.assertEqual(calls.count("h264_nvenc"), 2)
+        self.assertEqual(calls.count("av1_nvenc"), 1)
+
+    def test_history_list_and_health_do_not_wait_for_checkpoint_io(self):
+        item = self.upload()
+        item.update(kind="video", duration=2)
+        job = self.submit(item)
+        with patch.object(studio_cache, "checkpoint_coverage", side_effect=AssertionError("history must be a summary")):
+            summary = self.client.get("/api/jobs").json()["jobs"][0]
+            for key in ("log", "coverage", "metrics", "runtime"):
+                self.assertNotIn(key, summary)
+            self.assertEqual(summary["asset"]["id"], item["id"])
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with server.mutex:
+                self.assertTrue(pool.submit(server.health).result(timeout=.4)["busy"])
+        self.assertIn("coverage", self.client.get("/api/jobs/" + job["id"]).json())
+
+    def test_invalid_audio_and_empty_selection_rejected_before_gpu(self):
+        item = self.upload()
+        item.update(kind="video", duration=.2, video_codec="av1", audio_codecs=["opus", "aac"])
+        payload = {"asset_id": item["id"], "container": "webm", "codec": "av1_svt"}
+        times = {"frames": [{"source_time": t} for t in [0, .1, .125, .175]]}
+        with patch.object(server, "source_timeline_window", return_value=times), patch.object(server.GPU, "prepare") as prepare:
+            for changes in ({"audio": "aac"}, {"audio": "copy"},
+                            {"job_kind": "clip", "clip_start": .05, "clip_duration": .05}):
+                self.assertEqual(self.client.post("/api/jobs", json={**payload, **changes}).status_code, 400)
+            prepare.assert_not_called()
+            self.assertEqual(self.client.get(item["url"] + "/timeline").json(), times)
+        self.assertEqual(self.submit(item, audio="copy", container="webm", codec="av1_svt", preserve_media=False)["status"], "queued")
 
     def test_queue_accepts_other_work_and_reports_order(self):
         item = self.upload()
@@ -225,7 +527,7 @@ class JobCacheTests(unittest.TestCase):
         self.assertEqual(paused["status"], "pausing")
         self.assertTrue((self.outputs / job["id"] / "pause.request").is_file())
         job["status"] = "paused"
-        self.client.post("/api/cache/cleanup", json={"include_results": True})
+        self.clean_cache({"include_results": True})
         self.assertTrue((work / "part.mkv").is_file())
         self.assertEqual(self.client.get(f"/api/jobs/{job['id']}").json()["coverage"][0]["frames"], 240)
 
@@ -334,7 +636,7 @@ class JobCacheTests(unittest.TestCase):
         submit.assert_called_once()
         self.assertEqual(item["preview_status"], "preparing"); self.assertIsNone(item["preview_url"])
         server.assets[aid]["created_at"] = 0
-        self.client.post("/api/cache/cleanup", json={"include_results": True})
+        self.clean_cache({"include_results": True})
         raw = Path(server.assets[aid]["path"])
         self.assertEqual(raw.read_bytes(), b"high precision source")
         def build(asset, uploads, runner, nvenc, progress):

@@ -37,6 +37,13 @@ class StudioContractTests(unittest.TestCase):
         for item in reversed(self.patches): item.stop()
         self.temp.cleanup()
 
+    def clean_cache(self, payload):
+        preview = self.client.post("/api/cache/preview", json=payload)
+        self.assertEqual(preview.status_code, 200, preview.text)
+        result = self.client.post("/api/cache/cleanup", json={**payload, "preview_token": preview.json()["preview_token"]})
+        self.assertEqual(result.status_code, 200, result.text)
+        return result
+
     def upload(self):
         data = io.BytesIO(); Image.new("RGB", (80, 60), "navy").save(data, "PNG")
         response = self.client.post("/api/upload", files={"file": ("photo.png", data.getvalue(), "image/png")})
@@ -97,7 +104,8 @@ class StudioContractTests(unittest.TestCase):
         base = dict(asset_id=item['id'], job_kind='clip', codec='prores', container='mov')
         for values in ({'clip_start':4}, {'clip_start':2,'clip_duration':3}, {'frames':2}, {'clip_duration':0}):
             self.assertIn(self.client.post('/api/jobs', json={**base, **values}).status_code, (400,422))
-        with patch.object(server.worker, 'submit'):
+        with patch.object(server.worker, 'submit'), patch.object(
+                server, 'source_timeline_window', return_value={'frames': [{'source_time': 1}]}):
             response = self.client.post('/api/jobs', json={**base,'clip_start':1,'clip_duration':2})
         self.assertEqual(response.status_code,200,response.text)
         job = server.jobs[response.json()['id']]
@@ -112,7 +120,8 @@ class StudioContractTests(unittest.TestCase):
         server.assets[item['id']].update(kind='video', duration=120, fps=30)
         payload = dict(asset_id=item['id'], job_kind='clip', codec='prores', container='mov', clip_start=20, clip_duration=80)
         self.assertEqual(self.client.post('/api/jobs', json={**payload, 'clip_start':50}).status_code,400)
-        with patch.object(server.worker, 'submit'):
+        with patch.object(server.worker, 'submit'), patch.object(
+                server, 'source_timeline_window', return_value={'frames': [{'source_time': 20}]}):
             response = self.client.post('/api/jobs', json=payload)
         self.assertEqual(response.status_code,200,response.text)
         self.assertEqual(server.jobs[response.json()['id']]['settings']['clip_duration'],80)
@@ -245,13 +254,13 @@ class StudioContractTests(unittest.TestCase):
     def test_cleanup_preserves_completed_and_active_files_by_default(self):
         item=self.upload();jid=self.job(item);self.render_stub(jid,item)
         failed=self.job(item);server.jobs[failed]['status']='error';(self.outputs/failed).mkdir();(self.outputs/failed/'partial').write_bytes(b'bad')
-        result=self.client.post('/api/cache/cleanup',json={}).json()
+        result=self.clean_cache({}).json()
         self.assertGreaterEqual(result['freed_bytes'],3)
         self.assertTrue((self.outputs/jid/'source_nr.png').exists())
         self.assertFalse((self.outputs/failed).exists())
-        self.client.post('/api/cache/cleanup',json={'include_results':True,'keep_job_ids':[jid]})
+        self.clean_cache({'include_results':True,'keep_job_ids':[jid]})
         self.assertTrue((self.outputs/jid).exists())
-        self.client.post('/api/cache/cleanup',json={'include_results':True})
+        self.clean_cache({'include_results':True})
         self.assertFalse((self.outputs/jid).exists())
         self.assertEqual(self.client.get(f'/api/jobs/{jid}').status_code,404)
 

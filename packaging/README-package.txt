@@ -93,7 +93,9 @@ logs\desktop-server.log       服务日志
 
 本次NR更新通过新的完整包提供。将新包解压到独立文件夹，保留旧包；先关闭旧程序，再使用新包。需要迁移历史时一并保留app\uploads、app\ui_out和app\studio-state.json。模型改变会使旧模型缓存和未完成任务的接续信息失效，已有成片可继续保留。
 
-旧版应用增量工具tools\incremental_update.py仍只更新应用代码、界面、渲染程序和桌面启动器，不替换架构模型DLL、Python或FFmpeg，也不覆盖素材、成片、任务索引与desktop-profile。因此旧版应用增量包不能完成这次310.9.16.0模型升级。本次不提供模型增量包。
+应用增量工具 tools\incremental_update.py 只更新应用代码、界面、渲染程序和桌面启动器，不替换架构模型 DLL、Python 或 FFmpeg，也不覆盖素材、成片、任务索引与 desktop-profile。因此旧版应用增量包不能完成这次 310.9.16.0 模型升级。本次不提供模型增量包。
+
+如果应用增量安装或回退意外中断，请关闭工作台，在本目录运行 runtime\python.exe tools\incremental_update.py recover . 恢复到此次更新前的版本。检测到手动修改或备份损坏时程序会停止恢复并保留文件。请保留 updates 目录。单独的预览更新中断后，请使用同一份预览包重新运行 apply-preview.py。
 
 旧发布包与工作区的310.8文件及组件回退记录保留。新完整包只带当前两份不同的NR DLL（30/40共享一份、50一份），不带旧运行库或其回退历史，根目录旧310.8备用DLL也不进入发行包；需要回到旧运行库时使用保留的旧包。
 

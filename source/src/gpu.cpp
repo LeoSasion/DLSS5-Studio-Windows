@@ -755,15 +755,6 @@ void GpuContext::UploadRgbaHalf(GpuTexture& tex,const std::vector<uint16_t>& rgb
     cmd->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
     Transition(tex,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);EndAndWait();
 }
-std::vector<uint16_t> GpuContext::ReadbackRgbaHalf(GpuTexture& tex) {
-    CHECK(tex.fmt==DXGI_FORMAT_R16G16B16A16_FLOAT);
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};auto bytes=ReadbackBytes(tex,&fp);
-    std::vector<uint16_t> result(static_cast<size_t>(tex.w)*tex.h*4);
-    for(int y=0;y<tex.h;++y)memcpy(result.data()+static_cast<size_t>(y)*tex.w*4,
-        bytes.data()+fp.Offset+static_cast<size_t>(y)*fp.Footprint.RowPitch,static_cast<size_t>(tex.w)*8);
-    return result;
-}
-
 void GpuContext::UploadR32Float(GpuTexture& tex, const std::vector<float>& data) {
     CHECK(tex.fmt == DXGI_FORMAT_R32_FLOAT);
     CHECK(data.size() == static_cast<size_t>(tex.w) * tex.h);
@@ -802,8 +793,8 @@ void GpuContext::UploadR32Float(GpuTexture& tex, const std::vector<float>& data)
     EndAndWait();
 }
 
-std::vector<uint8_t> GpuContext::ReadbackBytes(GpuTexture& tex,
-                                               D3D12_PLACED_SUBRESOURCE_FOOTPRINT* outFp) {
+template<class T>
+std::vector<T> GpuContext::ReadbackRows(GpuTexture& tex, D3D12_PLACED_SUBRESOURCE_FOOTPRINT* outFp) {
     D3D12_RESOURCE_DESC desc = tex.res->GetDesc();
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
     UINT numRows = 0;
@@ -829,16 +820,37 @@ std::vector<uint8_t> GpuContext::ReadbackBytes(GpuTexture& tex,
     Transition(tex, prev);
     EndAndWait();
 
-    std::vector<uint8_t> bytes(static_cast<size_t>(totalBytes));
+    // Float conversion callers need the footprint. The video cache and
+    // encoder can take the original bits without a second full-frame copy.
+    const size_t stride = static_cast<size_t>(rowBytes);
+    const size_t count = outFp ? static_cast<size_t>(totalBytes) : stride * numRows;
+    CHECK(count % sizeof(T) == 0);
+    std::vector<T> bytes(count / sizeof(T));
     uint8_t* mapped = nullptr;
     D3D12_RANGE readAll{0, static_cast<SIZE_T>(totalBytes)};
     CHECK_HR(staging->Map(0, &readAll, reinterpret_cast<void**>(&mapped)));
-    memcpy(bytes.data(), mapped, static_cast<size_t>(totalBytes));
+    if (outFp || (!fp.Offset && fp.Footprint.RowPitch == stride)) {
+        memcpy(bytes.data(), mapped, count);
+    } else {
+        auto* dst = reinterpret_cast<uint8_t*>(bytes.data());
+        for (size_t y = 0; y < numRows; ++y) {
+            memcpy(dst + y * stride, mapped + fp.Offset + y * fp.Footprint.RowPitch, stride);
+        }
+    }
     D3D12_RANGE noWrite{0, 0};
     staging->Unmap(0, &noWrite);
 
     if (outFp) *outFp = fp;
     return bytes;
+}
+
+std::vector<uint8_t> GpuContext::ReadbackBytes(GpuTexture& tex, D3D12_PLACED_SUBRESOURCE_FOOTPRINT* fp) {
+    return ReadbackRows<uint8_t>(tex, fp);
+}
+
+std::vector<uint16_t> GpuContext::ReadbackRgbaHalf(GpuTexture& tex) {
+    CHECK(tex.fmt == DXGI_FORMAT_R16G16B16A16_FLOAT);
+    return ReadbackRows<uint16_t>(tex, nullptr);
 }
 
 std::vector<float> GpuContext::ReadbackRgbaFloat(GpuTexture& tex) {
@@ -901,12 +913,7 @@ std::vector<uint8_t> GpuContext::ReadbackRgba8(GpuTexture& tex) {
 
 std::vector<uint8_t> GpuContext::ReadbackPackedRgba(GpuTexture& tex) {
     CHECK(tex.fmt==DXGI_FORMAT_R8G8B8A8_UINT || tex.fmt==DXGI_FORMAT_R16G16B16A16_UINT);
-    const size_t row=static_cast<size_t>(tex.w)*(tex.fmt==DXGI_FORMAT_R16G16B16A16_UINT?8:4);
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};auto bytes=ReadbackBytes(tex,&fp);
-    if(fp.Offset==0&&fp.Footprint.RowPitch==row&&bytes.size()==row*tex.h)return bytes;
-    std::vector<uint8_t> result(row*tex.h);
-    for(int y=0;y<tex.h;++y)memcpy(result.data()+row*y,bytes.data()+fp.Offset+static_cast<size_t>(y)*fp.Footprint.RowPitch,row);
-    return result;
+    return ReadbackRows<uint8_t>(tex, nullptr);
 }
 
 void GpuContext::RecordDownsample(const DownsampleArgs& a) {

@@ -63,7 +63,7 @@ class NvidiaVideoTests(unittest.TestCase):
 
     def test_pause_preserves_original_segments_and_discards_incomplete_interpolation(self):
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
+            root = Path(folder).resolve()
             marker = root / 'pause'
             segment = root / 'segment.nut'
             segment.write_bytes(b'original segment')
@@ -87,7 +87,7 @@ class NvidiaVideoTests(unittest.TestCase):
 
     def test_resume_reuses_verified_vfg_chunk_and_replaces_corrupt_payload(self):
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
+            root = Path(folder).resolve()
             marker = root / 'pause'
             factory = SimpleNamespace(pause_file=marker, _gpu_luid='')
             pairs = [{'path':f'{i}.nut', 'frames':2, 'sha256':str(i), 'start':i/12, 'end':(i+1)/12} for i in range(2)]

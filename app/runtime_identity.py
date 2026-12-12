@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import subprocess
+import stat
 import threading
 import time
 from pathlib import Path
@@ -89,31 +90,50 @@ class RuntimeIdentity:
             self.root / "out/models"]
         self.lock = threading.RLock()
         self.checked = {}
+        self.versions = {}
         self.capability_cache = {}
+
+    @staticmethod
+    def _stamp(info):
+        # A replacement can keep both mtime and file length (notably during
+        # upgrades). Check the underlying file ID as well as the timestamps.
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
     def file(self, path):
         path = Path(path)
         try:
             for _ in range(3):
-                stat = path.stat()
-                if not path.is_file() or path.is_symlink():
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
                     return {"name": path.name, "missing": True}
-                key = (str(path.resolve()), stat.st_size, stat.st_mtime_ns)
+                key = self._stamp(info)
                 with self.lock:
-                    if key not in self.checked:
+                    cached = self.checked.get(path)
+                    if cached is None or cached[0] != key:
                         value = hashlib.sha256()
                         with path.open("rb") as stream:
                             for block in iter(lambda: stream.read(1024 * 1024), b""):
                                 value.update(block)
-                        after = path.stat()
-                        if (stat.st_size, stat.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                        if self._stamp(path.lstat()) != key:
                             continue
-                        self.checked[key] = value.hexdigest()
-                    sha = self.checked[key]
-                return {"name": path.name, "bytes": stat.st_size, "sha256": sha}
+                        cached = self.checked[path] = (key, value.hexdigest())
+                return {"name": path.name, "bytes": info.st_size, "sha256": cached[1]}
             return {"name": path.name, "unavailable": True, "changing": True}
         except OSError:
             return {"name": path.name, "unavailable": True}
+
+    def file_version(self, path, identity):
+        digest = identity.get("sha256")
+        if not digest:
+            return None
+        with self.lock:
+            cached = self.versions.get(path)
+            if cached is None or cached[0] != digest:
+                version = windows_file_version(path)
+                if version is None:
+                    return None
+                cached = self.versions[path] = (digest, version)
+            return cached[1]
 
     def models(self):
         stores = []
@@ -157,7 +177,7 @@ class RuntimeIdentity:
         drivers = []
         for path in self.driver_paths:
             item = self.file(path)
-            item["version"] = windows_file_version(path)
+            item["version"] = self.file_version(path, item)
             drivers.append(item)
         renderer = [self.file(self.root / "out" / name) for name in (
             "video2dlssnr.exe", "nvngx.dll_dlssnr.dll", "nvngx_dlss.dll")]
@@ -167,7 +187,7 @@ class RuntimeIdentity:
             "nr_video.py", "render_engine.py", "video_pipeline.py", "video_quality.py", "nvidia_video.py")
             if (self.root / name).is_file()]
         runtime = self.file(selection.dll_dir / "nvngx_dlssnr.dll")
-        runtime["file_version"] = windows_file_version(selection.dll_dir / "nvngx_dlssnr.dll")
+        runtime["file_version"] = self.file_version(selection.dll_dir / "nvngx_dlssnr.dll", runtime)
         runtime["default_nr_preset"] = getattr(selection, "nr_preset", 0)
         identity = {"identity_schema": 1, "pipeline": PIPELINE_VERSION,
                     "renderer": renderer, "optional_vsr": self.file(self.root / "out/nvngx_vsr.dll"),

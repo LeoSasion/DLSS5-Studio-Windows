@@ -49,3 +49,6 @@ source/third_party/nvngx/lib/
 *.pdb
 *.ilk
 *.lib
+/updates/
+/preview-update/.installing
+/app/studio-state.bak.tmp

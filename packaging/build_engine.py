@@ -5,13 +5,14 @@ from pathlib import Path
 import subprocess
 import shutil
 from compile_engine_shaders import compile_shaders
+from engine_build import record_build, sha, source_digest
 
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def portable_environment():
-    base = ROOT / "packaging/cache/portable-msvc"
+def portable_environment(workspace=ROOT):
+    base = workspace / "packaging/cache/portable-msvc"
     candidates = sorted((base / "msvc/VC/Tools/MSVC").glob("*"), reverse=True)
     sdk_versions = sorted((base / "sdk/c/Include").glob("*"), reverse=True)
     if not candidates or not sdk_versions:
@@ -31,19 +32,25 @@ def portable_environment():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tests", action="store_true")
+    parser.add_argument("--no-gpu", action="store_true", help="With --tests, skip native tests requiring a GPU")
+    parser.add_argument("--workspace", type=Path, default=ROOT,
+                        help="Prepared directory containing packaging/cache/portable-msvc and the NGX import library")
+    parser.add_argument("--build-dir", type=Path, default=ROOT / "source/build/portable")
     parser.add_argument("--out", type=Path, default=ROOT / "source/out")
     parser.add_argument("--runtime-shaders", action="store_true",
                         help="Compile the source-build fallback instead of embedded shader bytecode")
     parser.add_argument("--rtx-video-sdk", type=Path,
                         help="Locally obtained NVIDIA RTX Video SDK root (optional)")
     args = parser.parse_args()
-    compiler, env = portable_environment()
+    workspace = args.workspace.resolve()
+    compiler, env = portable_environment(workspace)
     source = ROOT / "source"
+    source_sha = source_digest(ROOT)
     out = args.out.resolve()
     if not args.rtx_video_sdk and (out / "nvngx_vsr.dll").exists():
         raise RuntimeError("无 VSR 的构建目标目录中存在旧 VSR DLL；请改用空输出目录。")
     out.mkdir(parents=True, exist_ok=True)
-    build = source / "build/portable"
+    build = args.build_dir.resolve()
     build.mkdir(parents=True, exist_ok=True)
     includes = [source / p for p in ("third_party/nvngx/include", "third_party/stb",
                                      "third_party/nvof", "src", "forwarder")]
@@ -70,9 +77,10 @@ def main():
     include_flags = ["/I" + str(path) for path in includes]
     shared = [source / "src" / (name + ".cpp") for name in (
         "common", "image", "gpu", "dlss", "cli", "pipeline", "nr", "optflow", "optflow_nvof", "nr_gpu_post", "vsr", "slprobe")]
-    ngx = source / "third_party/nvngx/lib/nvsdk_ngx_d.lib"
+    ngx = workspace / "source/third_party/nvngx/lib/nvsdk_ngx_d.lib"
     if not ngx.is_file():
         raise RuntimeError("缺少 NVIDIA NGX import library。先运行 packaging/bootstrap_compiler.py。")
+    ngx_sha = sha(ngx)
     libraries = [str(ngx), "d3d12.lib", "dxgi.lib", "d3dcompiler.lib", "dxguid.lib",
                  "advapi32.lib", "user32.lib", "version.lib", "shell32.lib"]
 
@@ -99,7 +107,11 @@ def main():
             compile_target("nr_post_tests.exe", [post_test], link=[])
             subprocess.run([str(out / "nr_post_tests.exe")], cwd=source, check=True, env=env)
         compile_target("video2dlssnr_tests.exe", shared + [source / "tests/test_main.cpp"], link=libraries)
-        subprocess.run([str(out / "video2dlssnr_tests.exe")], cwd=source, check=True, env=env)
+        options = ["--no-gpu"] if args.no_gpu else []
+        subprocess.run([str(out / "video2dlssnr_tests.exe"), *options], cwd=source, check=True, env=env)
+    if sha(ngx) != ngx_sha:
+        raise RuntimeError("NGX import library changed during compilation")
+    record_build(ROOT, out, source_sha, ngx_sha)
     print("Built engine and forwarder in " + str(out), flush=True)
 
 

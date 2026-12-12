@@ -12,4 +12,15 @@
 .advanced-range>span{display:flex;justify-content:space-between;gap:12px}
 .advanced-range>span output{font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
 #pause-job{white-space:nowrap}
+.history-filter>span{white-space:nowrap}
+.history-filter select{flex:1}
+.protection-layer:focus-visible{outline:2px solid var(--mint);outline-offset:-2px}
+#storage-warning{font-size:13px;padding:4px 8px;border-left:3px solid #e29051;line-height:1.5;overflow-wrap:anywhere}
+#audio-note{font-size:12px;color:var(--muted);line-height:1.5}
+@media(max-width:480px){
+ .history-filter{flex-direction:column;align-items:stretch;gap:4px}
+ .history-filter select{flex:none}
+ .version-actions{flex-shrink:1;min-width:0}
+ .output-messages{max-height:26dvh;overflow:auto}
+}
 @media(max-width:700px){.preview-tools{flex-wrap:wrap}.version-actions{margin-left:auto}.zoom-controls{flex-wrap:wrap}}

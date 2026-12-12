@@ -6,7 +6,8 @@ Video tab runs the streaming script (nr_video.py) and shows a live fps/progress 
     start.bat            # installs gradio if needed, then launches this
 """
 
-import glob
+import tempfile
+from pathlib import Path
 import importlib
 import os
 import subprocess
@@ -27,34 +28,57 @@ _ensure("gradio")
 import gradio as gr
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from gpu_runtime import GpuRuntime
 from nr_video import find_tool  # noqa: E402  (same ffmpeg lookup as the video script)
 
 from render_engine import (ROOT, EXE, NRV, OUT_DIR, STYLES, PRESETS, SR_PRESETS, SIZES, CODECS,
     CONTAINERS, QUALITIES, AUDIO, PRORES_PROFILES, nr_model_args, fit_box, custom_size_args,
     size_args_image, size_args_video, BROWSER_PLAYABLE, make_preview, _stream)
 
+
+def select_model(args, video=False):
+    """Use the same verified GPU library and network preset as Studio."""
+    if not (Path(ROOT) / "dlss5-components.json").is_file():
+        return  # Older standalone CLI installations have a root DLL only.
+    selection = GpuRuntime(ROOT).prepare()
+    args.extend(["--adapter", str(selection.adapter), "--dll-dir", str(selection.dll_dir)])
+    if video:
+        args.extend(["--nvidia-profile", selection.profile, "--gpu-luid", selection.luid])
+    index = args.index("--nr-preset") + 1
+    if args[index] == "0" and selection.nr_preset:
+        args[index] = str(selection.nr_preset)
+
+
+def output_directory():
+    # Gradio jobs are independent of Studio history and must never reuse
+    # another request's target just because the user chose the same name.
+    os.makedirs(OUT_DIR, exist_ok=True)
+    return tempfile.mkdtemp(prefix="gradio-", dir=OUT_DIR)
+
+
 def run_image(image, size, width, height, scale, sr_preset, style, preset, intensity,
               local_structure, local_tone, skin, global_tone, detail, color, ui_correction,
               auto_mask, hdr):
     if not image:
         return None, "请先上传一张图片，再开始增强。"
-    os.makedirs(OUT_DIR, exist_ok=True)
-    args = [EXE, "--nr-run", "--in", image, "--out", OUT_DIR, "--nr-sr-preset", SR_PRESETS[sr_preset]]
+    destination = output_directory()
+    args = [EXE, "--nr-run", "--in", image, "--out", destination, "--nr-sr-preset", SR_PRESETS[sr_preset]]
     args += nr_model_args(style, preset, intensity, local_structure, local_tone, skin,
                           global_tone, detail, color, ui_correction, auto_mask, hdr)
     args += size_args_image(image, size, width, height, scale)
-    before = set(glob.glob(os.path.join(OUT_DIR, "*_nr.png")))
-    p = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    try:
+        select_model(args)
+    except RuntimeError as exc:
+        return None, str(exc)
+    p = subprocess.run(args, capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                       text=True, encoding="utf-8", errors="replace")
     log = (p.stdout or "") + (p.stderr or "")
     if p.returncode != 0:
         return None, f"处理失败（退出码 {p.returncode}）\n\n{log[-4000:]}"
-    # The CLI names results by the input file; just pick the newest _nr.png this run produced.
-    cands = glob.glob(os.path.join(OUT_DIR, "*_nr.png"))
-    fresh = [c for c in cands if c not in before] or cands
-    if not fresh:
-        return None, "未生成结果图片，请查看下方日志。\n\n" + log[-4000:]
-    out = max(fresh, key=os.path.getmtime)
-    return out, log[-2000:]
+    results = list(Path(destination).glob("*_nr.png"))
+    if len(results) != 1 or not results[0].is_file() or not results[0].stat().st_size:
+        return None, "未生成唯一有效的结果图片，请查看下方日志。\n\n" + log[-4000:]
+    return str(results[0]), log[-2000:]
 
 
 # What a browser <video> tag plays (gradio's own list). Anything else gets a small H.264 preview
@@ -66,13 +90,13 @@ def run_video(video, engine, motion, motion_vis, size, width, height, scale, sr_
     if not video:
         yield None, None, "请先上传一段视频，再开始增强。"
         return
-    os.makedirs(OUT_DIR, exist_ok=True)
+    destination = output_directory()
     codec = CODECS[codec_label]
     if container not in CONTAINERS[codec]:
         container = CONTAINERS[codec][0]
     base = os.path.splitext(os.path.basename(video))[0]
     tag = "_flow" if motion_vis else "_nr"
-    out = os.path.join(OUT_DIR, f"{base}{tag}.{container}")
+    out = os.path.join(destination, f"{base}{tag}.{container}")
     args = [sys.executable, NRV, "--in", video, "--out", out,
             "--nr-motion-engine", engine, "--nr-motion", "1" if motion else "0",
             "--codec", codec, "--enc-preset", enc_preset, "--bit-depth", str(int(bit_depth)),
@@ -90,14 +114,20 @@ def run_video(video, engine, motion, motion_vis, size, width, height, scale, sr_
     if int(frames) > 0:
         args += ["--frames", str(int(frames))]
 
-    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    try:
+        select_model(args, video=True)
+    except RuntimeError as exc:
+        yield None, None, str(exc)
+        return
+    proc = subprocess.Popen(args, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                             encoding="utf-8", errors="replace", bufsize=1)
     status = ""
     for line in _stream(proc):
         status = line.strip()
         yield None, None, status
     proc.wait()
-    if proc.returncode != 0 or not os.path.exists(out):
+    if proc.returncode != 0 or not Path(out).is_file() or not Path(out).stat().st_size:
         yield None, None, status + f"\n\n处理失败（退出码 {proc.returncode}）。"
         return
     if (container, codec) in BROWSER_PLAYABLE:  # h264 is always 8-bit, av1 10-bit plays fine

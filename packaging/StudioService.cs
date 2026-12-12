@@ -31,14 +31,38 @@ internal sealed class StudioService : IDisposable {
     public Dictionary<string, object> Health(int port) {
         try {
             var req=(HttpWebRequest)WebRequest.Create("http://127.0.0.1:"+port+"/api/health");
-            req.Timeout=700; req.ReadWriteTimeout=700; req.Proxy=null;
+            req.Timeout=700; req.ReadWriteTimeout=700; req.Proxy=null; req.AllowAutoRedirect=false;
             using(var res=req.GetResponse()) using(var reader=new StreamReader(res.GetResponseStream()))
                 return new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(reader.ReadToEnd());
         } catch { return null; }
     }
-    public bool Ready() { var h=Health(Port); return h!=null && h.ContainsKey("instance") && (string)h["instance"]==Identity; }
-    public bool Busy() { var h=Health(Port); return h!=null && h.ContainsKey("busy") && (bool)h["busy"]; }
+    bool OwnInstance(Dictionary<string,object> health) {
+        object name, identity;
+        return health!=null && health.TryGetValue("app",out name) && Equals(name,"dlss-studio") &&
+               health.TryGetValue("instance",out identity) && Equals(identity,Identity);
+    }
+    public bool Ready() { return OwnInstance(Health(Port)); }
+    public bool? Busy() {
+        var h=Health(Port);
+        object busy;
+        if(!OwnInstance(h) || !h.TryGetValue("busy",out busy) || !(busy is bool))return null;
+        return (bool)busy;
+    }
     public void Validate() {
+        if(File.Exists(Path.Combine(Root,"preview-update",".installing")))
+            throw new IOException("预览更新尚未完成，请重新运行 apply-preview.py。");
+        string history=Path.Combine(Root,"updates","history");
+        if(Directory.Exists(history)){
+            foreach(string folder in Directory.GetDirectories(history)){
+                string file=Path.Combine(folder,"rollback.json");
+                if(!File.Exists(file))continue;
+                var serializer=new JavaScriptSerializer{MaxJsonLength=Int32.MaxValue};
+                var record=serializer.Deserialize<Dictionary<string,object>>(File.ReadAllText(file));
+                object status;
+                if(record.TryGetValue("status",out status) && (Equals(status,"prepared") || Equals(status,"rolling_back")))
+                    throw new IOException(@"检测到未完成更新，请在软件目录运行 runtime\python.exe tools\incremental_update.py recover .");
+            }
+        }
         foreach(var file in new[]{"runtime/python.exe","runtime/python310.dll","app/serve_local.py","app/studio_server.py","app/web/index.html","app/dlss5-components.json","app/out/video2dlssnr.exe","app/out/nvngx.dll_dlssnr.dll","app/out/nvngx_dlss.dll","app/out/ffmpeg.exe","app/out/ffprobe.exe"})
             if(!File.Exists(Path.Combine(Root,file))) throw new IOException("缺少文件："+file+"。请完整解压 ZIP，勿单独移动 EXE。");
         Directory.CreateDirectory(LogDir);
@@ -48,7 +72,12 @@ internal sealed class StudioService : IDisposable {
         if(Running) return;
         Validate();
         bool found=false;
-        for(int p=7860;p<7960;p++) {
+        int preferred;
+        if(!Int32.TryParse(Environment.GetEnvironmentVariable("DLSS_STUDIO_PORT")??"7860",out preferred)
+                || preferred<1 || preferred>65535)throw new IOException("DLSS_STUDIO_PORT 必须是 1–65535 的端口号。");
+        for(int i=0;i<=100;i++) {
+            int p=i==0?preferred:7859+i;
+            if(i>0 && p==preferred)continue;
             try { var listener=new TcpListener(IPAddress.Loopback,p); listener.Start(); listener.Stop(); Port=p; found=true; break; }
             catch(SocketException) { }
         }
@@ -58,6 +87,8 @@ internal sealed class StudioService : IDisposable {
         var info=new ProcessStartInfo(Path.Combine(Root,"runtime/python.exe"),"-X utf8 -u -B \""+Path.Combine(AppDir,"serve_local.py")+"\"");
         info.WorkingDirectory=AppDir; info.UseShellExecute=false; info.CreateNoWindow=true;
         info.RedirectStandardOutput=true; info.RedirectStandardError=true;
+        info.RedirectStandardInput=true;
+        info.EnvironmentVariables["DLSS_STUDIO_CONTROL"]="stdin";
         info.StandardOutputEncoding=Encoding.UTF8; info.StandardErrorEncoding=Encoding.UTF8;
         info.EnvironmentVariables["DLSS_STUDIO_PORT"]=Port.ToString();
         info.EnvironmentVariables["GRADIO_ANALYTICS_ENABLED"]="False";
@@ -90,6 +121,15 @@ internal sealed class StudioService : IDisposable {
     }
     void WriteLog(string line) { lock(gate) { if(log!=null) log.WriteLine(line); } }
     public void Stop() {
+        if(process!=null) {
+            try {
+                if(!process.HasExited) {
+                    process.StandardInput.WriteLine("shutdown");
+                    process.StandardInput.Flush();
+                    if(!process.WaitForExit(12000)) WriteLog("服务未在 12 秒内退出，正在停止进程组。");
+                }
+            } catch(InvalidOperationException) {} catch(IOException) {}
+        }
         if(job!=IntPtr.Zero) { CloseHandle(job); job=IntPtr.Zero; }
         if(process!=null) {
             try { if(!process.HasExited) { process.Kill(); process.WaitForExit(5000); } } catch { }

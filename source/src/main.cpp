@@ -114,7 +114,7 @@ static int Run(int argc, char** argv) {
     }
     SetVerbose(o.verbose);
     if(o.nrCapabilities){
-        printf("{\"renderer\":\"dlss-studio-native\",\"protocol\":2,\"raw_formats\":[\"rgba\",\"rgba64le\"],\"transfers\":[\"sdr\",\"pq\",\"hlg\"],\"hdr_primaries\":[\"bt709\",\"bt2020\",\"smpte432\"],\"sdr_color_pipeline\":\"legacy_srgb_proxy\",\"correction_stability\":true,\"region_protection\":true,\"skin_color_protection\":true,\"highlight_protection\":true,\"render_scale\":[0.5,1.0],\"image_stage_cache\":true,\"stage_budget_bytes\":268435456,\"video_nr_cache\":true,\"video_nr_cache_budget_bytes\":1073741824,\"stage_metrics\":true}\n");
+        printf("{\"renderer\":\"dlss-studio-native\",\"protocol\":2,\"raw_formats\":[\"rgba\",\"rgba64le\"],\"transfers\":[\"sdr\",\"pq\",\"hlg\"],\"hdr_primaries\":[\"bt709\",\"bt2020\",\"smpte432\"],\"sdr_color_pipeline\":\"legacy_srgb_proxy\",\"correction_stability\":true,\"region_protection\":true,\"skin_color_protection\":true,\"highlight_protection\":true,\"render_scale\":[0.5,1.0],\"image_stage_cache\":true,\"stage_budget_bytes\":268435456,\"video_nr_cache\":true,\"video_nr_cache_version\":3,\"video_nr_cache_budget_bytes\":1073741824,\"stage_metrics\":true}\n");
         return 0;
     }
 

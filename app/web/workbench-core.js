@@ -1,0 +1,104 @@
+/* Rules shared by the workbench, history, and the Node regression tests. */
+const StudioCore = (() => {
+  function owner(job) {
+    if (!job) return null;
+    return job.job_kind === 'frame' ? job.source_asset_id || job.source_asset?.id : job.asset_id || job.asset?.id;
+  }
+  function belongs(job, asset) {
+    return !!asset?.id && owner(job) === asset.id && (job.job_kind !== 'frame' || asset.kind === 'video');
+  }
+  function audioAllowed(mode, container, options, asset, preserve) {
+    const allowed = options.audio_by_container?.[container];
+    if (allowed && !allowed.includes(mode)) return false;
+    const copyable = options.copyable_audio?.[container], tracks = asset?.audio_codecs;
+    if (mode !== 'copy' || !copyable || !Array.isArray(tracks)) return true;
+    return (preserve ? tracks : tracks.slice(0, 1)).every(codec => copyable.includes(codec));
+  }
+  const codecNames = {
+    hevc_nvenc: 'HEVC / GPU', h264_nvenc: 'H.264 / GPU', h264_cpu: 'H.264 / CPU',
+    av1_nvenc: 'AV1 / GPU', av1_svt: 'AV1 / CPU', prores: 'ProRes', ffv1: 'FFV1'
+  };
+  function outputSummary(job) {
+    const profile = job?.output_profile;
+    if (!profile) return '';
+    const { codec, requested_codec, frame_rate, hdr_mode, interpolation_note } = profile;
+    const parts = [];
+    if (codec) parts.push(codecNames[codec] || codec);
+    if (frame_rate) {
+      const [num, den = 1] = String(frame_rate).split('/').map(Number);
+      const fps = num / den;
+      if (Number.isFinite(fps) && fps > 0) parts.push(Number(fps.toFixed(3)) + ' fps');
+    }
+    const hdr = { static_hdr: '静态 HDR', sdr_tonemapped: 'HDR 转 SDR', sdr: 'SDR' }[hdr_mode];
+    if (hdr) parts.push(hdr);
+    if (requested_codec && requested_codec !== codec) parts.push((codecNames[requested_codec] || requested_codec) + ' 编码失败，已切换编码');
+    if (interpolation_note) parts.push(interpolation_note);
+    return parts.join(' · ');
+  }
+  // A source PTS is included when start <= PTS < end, matching plan_segments().
+  const epsilon = 0.0000005;
+  function sourceTimes(map) {
+    if (!map?.exact || !map.frames?.length) throw Error('无法读取原片帧时间，请稍后重试。');
+    return map.frames.map(frame => frame.source_time);
+  }
+  function containsFrame(map, range) {
+    return sourceTimes(map).some(t => t >= range.start - epsilon && t < range.end - epsilon);
+  }
+  function trimBoundary(map, range, duration, edge, target, step = 0) {
+    const pts = sourceTimes(map);
+    const candidates = edge === 'start'
+      ? pts.filter(t => t < range.end - epsilon)
+      : pts.filter(t => t > range.start + epsilon);
+    if (edge === 'end' && duration > range.start && map.frames.at(-1).index === map.total_frames - 1) candidates.push(duration);
+    if (!candidates.length) return null;
+    let time;
+    if (step > 0) time = candidates.find(t => t > range[edge] + epsilon);
+    else if (step < 0) time = candidates.filter(t => t < range[edge] - epsilon).at(-1);
+    else time = candidates.reduce((a, b) => Math.abs(b - target) < Math.abs(a - target) ? b : a);
+    if (time == null) return null;
+    if (edge === 'start' && target <= 0 && !step) time = 0;
+    const preview = edge === 'start' ? time : pts.filter(t => t < time - epsilon).at(-1);
+    if (preview == null) return null;
+    return { time, preview };
+  }
+  function adjustRegion([x, y, w, h], [dx, dy], resize) {
+    const limit = (value, min, max) => Math.min(max, Math.max(min, value));
+    if (resize) {
+      w = limit(w + dx / 100, .01, 1 - x);
+      h = limit(h + dy / 100, .01, 1 - y);
+    } else {
+      x = limit(x + dx / 100, 0, 1 - w);
+      y = limit(y + dy / 100, 0, 1 - h);
+    }
+    return [x, y, w, h].map(n => Math.round(n * 100000) / 100000);
+  }
+  // Retain a single bounded frame window per clock. A hit needs a neighbor on
+  // each side unless this is the physical first or last frame of the source.
+  function timelineWindow(){
+    let last=null;
+    return (owner,time,read)=>{
+      if(last&&last.owner===owner){
+        if(last.time===time)return last.promise;
+        const map=last.map,frames=map?.frames;
+        if(frames?.length){
+          const first=frames[0],end=frames.at(-1);
+          if((first.index===0||time>first.source_time+.0005)&&
+             (end.index===map.total_frames-1||time<end.source_time-.0005))return last.promise;
+        }
+      }
+      const entry={owner,time};
+      last=entry;
+      entry.promise=read().then(map=>{
+        if(map?.frames?.length)entry.map=map;
+        else if(last===entry)last=null;
+        return map;
+      },error=>{
+        if(last===entry)last=null;
+        throw error;
+      });
+      return entry.promise;
+    };
+  }
+  return { owner, belongs, audioAllowed, outputSummary, sourceTimes, containsFrame, trimBoundary, adjustRegion, timelineWindow };
+})();
+if (typeof module !== 'undefined') module.exports = StudioCore;

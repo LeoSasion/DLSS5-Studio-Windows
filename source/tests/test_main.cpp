@@ -657,6 +657,12 @@ static void Test_HalfRoundTrip() {
     g_fix.gpu.UploadRgbaFloat(tex, src.px);
     const std::vector<float> back = g_fix.gpu.ReadbackRgbaFloat(tex);
 
+    // Non-aligned width exercises the row-pitch removal in the cache path.
+    const auto half = g_fix.gpu.ReadbackRgbaHalf(tex);
+    EXPECT_EQ(half.size(), src.px.size());
+    g_fix.gpu.UploadRgbaHalf(tex, half);
+    EXPECT_TRUE(g_fix.gpu.ReadbackRgbaFloat(tex) == back);
+
     EXPECT_EQ(back.size(), src.px.size());
     double worst = 0.0;
     for (size_t i = 0; i < src.px.size(); ++i) {

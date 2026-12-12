@@ -1,4 +1,6 @@
 import sys
+import os
+from unittest.mock import patch
 import tempfile
 import unittest
 import threading
@@ -11,6 +13,26 @@ from runtime_identity import RuntimeIdentity, OTA_CONFIGS, pending_ota_only
 
 
 class RuntimeIdentityTests(unittest.TestCase):
+    def test_same_size_same_time_replacement_invalidates_digest_and_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dll = root / "driver.dll"
+            dll.write_bytes(b"old")
+            stamp = dll.stat().st_mtime_ns
+            identity = RuntimeIdentity(root, [], [])
+            with patch("runtime_identity.windows_file_version", side_effect=["v1", "v2"]) as get_version:
+                before = identity.file(dll)
+                for _ in range(3):
+                    self.assertEqual(identity.file_version(dll, identity.file(dll)), "v1")
+                get_version.assert_called_once()
+                replacement = root / "new.dll"
+                replacement.write_bytes(b"new")
+                os.utime(replacement, ns=(stamp, stamp))
+                replacement.replace(dll)
+                after = identity.file(dll)
+                self.assertNotEqual(before["sha256"], after["sha256"])
+                self.assertEqual(identity.file_version(dll, after), "v2")
+
     def test_transient_model_mapping_is_not_a_new_weight_identity(self):
         with tempfile.TemporaryDirectory(prefix="dlss-mapping-") as temp:
             root = Path(temp)

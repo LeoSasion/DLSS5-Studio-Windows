@@ -99,32 +99,59 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
     const bool sixteen=post.pixelFormat=="rgba64le";
     const size_t inPixels=static_cast<size_t>(inW)*inH;
     const size_t inputBytes=inPixels*4*(sixteen?2:1);
-    const size_t maxQueued=std::clamp<size_t>((128ull*1024*1024)/std::max<size_t>(1,inPixels*16),1,4);
+    // Reuse the ordered output worker for cache checksums and writes. Keep
+    // large frames on the synchronous path to bound the extra live memory.
+    constexpr size_t outputBudget=64ull*1024*1024;
+    const size_t targetPixels=static_cast<size_t>(tW)*tH;
+    const size_t packedBytes=targetPixels*4*(sixteen?2:1);
+    const size_t cacheBytes=targetPixels*4*sizeof(float)+static_cast<size_t>(nW)*nH*4*sizeof(uint16_t);
+    const bool writeCache=!replay&&!motionVis&&cache&&cache->Enabled();
+    const bool deferCache=writeCache&&packedBytes+cacheBytes<=outputBudget;
+    // Shift 64 MiB of input prefetch to output when predictions travel
+    // with the frame. Count the packet owned by the writer in this allowance.
+    const size_t inputBudget=deferCache?outputBudget:2*outputBudget;
+    const size_t slots=deferCache?2*outputBudget/(packedBytes+cacheBytes)-1:outputBudget/packedBytes;
     struct Frame {ImageF image;bool reset;};
-    FrameQueue<Frame> inputQueue(maxQueued);
-    FrameQueue<std::vector<uint8_t>> outputQueue(std::clamp<size_t>((64ull*1024*1024)/std::max<size_t>(1,static_cast<size_t>(tW)*tH*4*(sixteen?2:1)),1,4));
+    FrameQueue<Frame> inputQueue(std::clamp<size_t>(inputBudget/std::max<size_t>(1,inPixels*16),1,4));
+    struct OutputFrame {
+        std::vector<uint8_t> bytes;
+        std::vector<float> source;
+        std::vector<uint16_t> prediction;
+    };
+    FrameQueue<OutputFrame> outputQueue(std::clamp<size_t>(slots,1,4));
+    std::atomic<bool> cacheWritable{writeCache};
     std::atomic<bool> ioFailed{false};
-    std::atomic<uint64_t> unpackNs{0},writeNs{0};
+    std::atomic<uint64_t> unpackNs{0},writeNs{0},cacheNs{0};
     const double initialization=elapsed(start);
     std::thread reader([&]{
         try {
             const int levels=sixteen?65536:256;
-            std::vector<float> decode(levels);
-            for(int i=0;i<levels;++i)decode[i]=NrPost::Decode(static_cast<float>(i)/(levels-1),post.transfer);
+            std::vector<float> decode(levels),alpha(levels);
+            for(int i=0;i<levels;++i){
+                alpha[i]=static_cast<float>(i)/(levels-1);
+                decode[i]=NrPost::Decode(alpha[i],post.transfer);
+            }
             std::vector<uint8_t> bytes(inputBytes);
             SceneHistory scenes;
             const int gw=std::max(1,static_cast<int>(64ull*inW/std::max(inW,inH))),gh=std::max(1,static_cast<int>(64ull*inH/std::max(inW,inH)));
-            while(true){
+            while(!ioFailed.load()){
                 size_t got=0;
-                while(got<inputBytes){const size_t n=std::fread(bytes.data()+got,1,inputBytes-got,stdin);if(!n)break;got+=n;}
+                while(got<inputBytes&&!ioFailed.load()){const size_t n=std::fread(bytes.data()+got,1,inputBytes-got,stdin);if(!n)break;got+=n;}
                 if(got==0)break;
                 if(got!=inputBytes){ioFailed=true;LogErr("truncated raw video frame (%zu/%zu bytes)",got,inputBytes);break;}
                 const auto t=Clock::now();
                 Frame frame;frame.image.w=inW;frame.image.h=inH;frame.image.px.resize(inPixels*4);
-                for(size_t i=0;i<inPixels*4;++i){
-                    const unsigned v=sixteen?(static_cast<unsigned>(bytes[2*i])|(static_cast<unsigned>(bytes[2*i+1])<<8)):bytes[i];
-                    frame.image.px[i]=(i%4==3)?static_cast<float>(v)/(levels-1):decode[v];
-                }
+                auto unpack=[&](auto sample){
+                    float* dst=frame.image.px.data();
+                    for(size_t i=0;i<inPixels*4;i+=4){
+                        dst[i]=decode[sample(i)];
+                        dst[i+1]=decode[sample(i+1)];
+                        dst[i+2]=decode[sample(i+2)];
+                        dst[i+3]=alpha[sample(i+3)];
+                    }
+                };
+                if(sixteen)unpack([&](size_t i){return bytes[2*i]|(bytes[2*i+1]<<8);});
+                else unpack([&](size_t i){return bytes[i];});
                 std::vector<float> gray(static_cast<size_t>(gw)*gh);
                 for(int y=0;y<gh;++y)for(int x=0;x<gw;++x){
                     const size_t p=(static_cast<size_t>(y*inH/gh)*inW+x*inW/gw)*4;
@@ -139,18 +166,26 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
         inputQueue.close();
     });
     std::thread writer([&]{
-        std::vector<uint8_t> bytes;
-        while(outputQueue.pop(bytes)){
+        OutputFrame packet;
+        while(outputQueue.pop(packet)&&!ioFailed.load()){
             const auto t=Clock::now();
+            const auto& bytes=packet.bytes;
             if(std::fwrite(bytes.data(),1,bytes.size(),stdout)!=bytes.size()){ioFailed=true;inputQueue.close();outputQueue.close();break;}
             writeNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-t).count()));
+            if(!packet.prediction.empty()&&!ioFailed.load()){
+                const auto cacheStart=Clock::now();
+                cache->WriteHalf(packet.source,packet.prediction);
+                cacheNs+=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-cacheStart).count();
+                if(!cache->Enabled())cacheWritable=false;
+            }
+            packet=OutputFrame{};
         }
         if(std::fflush(stdout)!=0)ioFailed=true;
     });
     double uploadMs=0,flowMs=0,nrMs=0,composeMs=0,readbackMs=0,gpuNrMs=0,gpuPostMs=0;
     uint64_t frames=0,resets=0,cachedFrames=0,evaluatedFrames=0;
 
-    const bool batchNr=!motionVis&&!replay&&detail!=0&&!(cache&&cache->Enabled());
+    const bool batchNr=!motionVis&&!replay&&detail!=0&&!writeCache;
     bool failed=false;
     Frame frame;
     try {
@@ -179,11 +214,23 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
                     (motionOn?motion:zeroMotion).res.Get(),output.res.Get(),nW,nH,nW,nH,frame.reset?1:0);
                 gpu.RecordTimestampEnd();
                 const bool evalFailed=NVSDK_NGX_FAILED(static_cast<NVSDK_NGX_Result>(result));
-                if(!batchNr||evalFailed){gpu.EndAndWait();gpuNrMs+=gpu.LastGpuMs();}
+                // A cache readback already submits the open command list and
+                // waits for the copy. Do not insert another fence before it.
+                const bool readHalf=cacheWritable.load();
+                if((!batchNr&&!readHalf)||evalFailed){gpu.EndAndWait();gpuNrMs+=gpu.LastGpuMs();}
                 nrMs+=elapsed(t);
                 if(evalFailed){failed=true;LogErr("evaluate failed on frame %llu: 0x%08X",frames,static_cast<unsigned>(result));break;}
                 ++evaluatedFrames;
-                if(cache&&cache->Enabled()){t=Clock::now();nrPixels=gpu.ReadbackRgbaHalf(output);readbackMs+=elapsed(t);cache->WriteHalf(anchor.px,nrPixels);}
+                if(readHalf){
+                    t=Clock::now();nrPixels=gpu.ReadbackRgbaHalf(output);readbackMs+=elapsed(t);
+                    gpuNrMs+=gpu.LastGpuMs();
+                    if(!deferCache){
+                        const auto cacheStart=Clock::now();
+                        cache->WriteHalf(anchor.px,nrPixels);
+                        cacheNs+=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-cacheStart).count();
+                        cacheWritable=cache->Enabled();
+                    }
+                }
             }
             t=Clock::now();
             std::vector<uint8_t> bytes;
@@ -205,13 +252,20 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
                 gpuPostMs+=gpuPost.LastGpuMs();
             }
             composeMs+=elapsed(t);
-            if(!outputQueue.push(std::move(bytes))){failed=true;break;}
+            OutputFrame packet;
+            packet.bytes=std::move(bytes);
+            if(deferCache&&!nrPixels.empty()){
+                packet.source=std::move(anchor.px);
+                packet.prediction=std::move(nrPixels);
+            }
+            if(!outputQueue.push(std::move(packet))){failed=true;break;}
             ++frames;if(frame.reset)++resets;
             if(frames%5==0){std::fprintf(stderr,"NRPROG %llu %.3f\n",frames,frames/std::max(.001,(elapsed(start)-initialization)/1000));std::fflush(stderr);}
         }
     }catch(const std::exception& e){failed=true;LogErr("video pipeline: %s",e.what());}
+    if(failed)ioFailed=true;
     inputQueue.close();outputQueue.close();
-    if(failed||ioFailed.load()){
+    if(ioFailed.load()){
         CancelSynchronousIo(reader.native_handle());CancelSynchronousIo(writer.native_handle());
     }
     reader.join();writer.join();
@@ -220,8 +274,8 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
     const double wall=elapsed(start);
     std::fprintf(stderr,"NRTRANSFER {\"upload_allocations\":%llu,\"readback_allocations\":%llu,\"fence_waits\":%llu}\n",
         gpu.UploadAllocationCount(),gpu.ReadbackAllocationCount(),gpu.FenceWaitCount());
-    std::fprintf(stderr,"NRMETRIC {\"version\":1,\"timing_kind\":\"synchronized_wall\",\"frames\":%llu,\"cached_nr_frames\":%llu,\"nr_evaluated_frames\":%llu,\"reset_count\":%llu,\"initialization_ms\":%.3f,\"wall_ms\":%.3f,\"nr_width\":%u,\"nr_height\":%u,\"stage_ms\":{\"upload_upscale\":%.3f,\"flow\":%.3f,\"nr\":%.3f,\"composite\":%.3f,\"readback\":%.3f,\"unpack\":%.3f,\"write\":%.3f},\"gpu_stage_ms\":{\"nr\":%.3f,\"composite\":%.3f}}\n",
-        frames,cachedFrames,evaluatedFrames,resets,initialization,wall,nW,nH,uploadMs,flowMs,nrMs,composeMs,readbackMs,unpackNs.load()/1e6,writeNs.load()/1e6,gpuNrMs,gpuPostMs);
+    std::fprintf(stderr,"NRMETRIC {\"version\":1,\"timing_kind\":\"synchronized_wall\",\"frames\":%llu,\"cached_nr_frames\":%llu,\"nr_evaluated_frames\":%llu,\"reset_count\":%llu,\"initialization_ms\":%.3f,\"wall_ms\":%.3f,\"nr_width\":%u,\"nr_height\":%u,\"stage_ms\":{\"upload_upscale\":%.3f,\"flow\":%.3f,\"nr\":%.3f,\"composite\":%.3f,\"readback\":%.3f,\"unpack\":%.3f,\"write\":%.3f,\"cache_write\":%.3f},\"gpu_stage_ms\":{\"nr\":%.3f,\"composite\":%.3f}}\n",
+        frames,cachedFrames,evaluatedFrames,resets,initialization,wall,nW,nH,uploadMs,flowMs,nrMs,composeMs,readbackMs,unpackNs.load()/1e6,writeNs.load()/1e6,cacheNs.load()/1e6,gpuNrMs,gpuPostMs);
     featureOwner.reset();
     if(nvofActive)nvof.Shutdown();else if(flowEnabled)flow.Shutdown();
     vsr.reset();srCache.clear();ngx.Shutdown();

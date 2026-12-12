@@ -1,6 +1,5 @@
 """Select an NR DLL and the exact DXGI adapter without changing shared DLLs."""
 import ctypes as C
-import hashlib
 import json
 import re
 import sys
@@ -139,58 +138,60 @@ class GpuRuntime:
         self.selection = None
         self.verified = set()
         self.continuous_verified = set()
-        self.checked = {}
         self.error = '正在识别显卡…'
         self.identities = RuntimeIdentity(self.root)
         self.refresh()
 
     def refresh(self):
         with self.lock:
-            try:
-                adapters = self.enumerate_fn()
-                architectures = self.architecture_fn()
-                candidates = [(a, classify(a, architectures)) for a in adapters]
-                chosen = next(((a, p) for a, p in candidates if p), None)
-                if not chosen:
-                    names = '、'.join(a['name'] for a in adapters if not a.get('software')) or '未检测到显卡'
-                    raise RuntimeError('未找到可匹配的 RTX 30/40/50 系显卡：' + names)
-                adapter, profile = chosen
-                manifest = json.loads((self.root / 'dlss5-components.json').read_text(encoding='utf-8'))
-                info = manifest['profiles'][profile]
-                dll = (self.root / info['path']).resolve()
-                if not dll.is_relative_to(self.root / 'out/dlss5') or dll.name != 'nvngx_dlssnr.dll':
-                    raise RuntimeError('DLSS 5 组件清单路径无效。')
-                stat = dll.stat()
-                key = (str(dll), stat.st_size, stat.st_mtime_ns, info['sha256'])
-                if key not in self.checked:
-                    if stat.st_size != info['bytes'] or hashlib.sha256(dll.read_bytes()).hexdigest() != info['sha256']:
-                        raise RuntimeError('DLSS 5 组件校验失败，请重新解压完整部署包。')
-                    self.checked[key] = True
-                nr_preset = info.get('default_nr_preset', 0)
-                if type(nr_preset) is not int or nr_preset not in (0, 1, 2):
-                    raise RuntimeError('DLSS 5 组件默认网络配置无效。')
-                self.selection = Selection(adapter['index'], adapter['name'], adapter['luid'], profile, dll.parent, info['sha256'], nr_preset)
-                self.error = None
-            except (OSError, ValueError, KeyError, RuntimeError) as exc:
-                self.selection = None
-                self.error = str(exc) if isinstance(exc, RuntimeError) else '显卡组件缺失或配置无效，请重新解压完整部署包。'
+            self._select()
             return self.public()
+
+    def _select(self):
+        """Select and verify without rebuilding the public diagnostics snapshot."""
+        try:
+            adapters = self.enumerate_fn()
+            architectures = self.architecture_fn()
+            candidates = [(a, classify(a, architectures)) for a in adapters]
+            chosen = next(((a, p) for a, p in candidates if p), None)
+            if not chosen:
+                names = '、'.join(a['name'] for a in adapters if not a.get('software')) or '未检测到显卡'
+                raise RuntimeError('未找到可匹配的 RTX 30/40/50 系显卡：' + names)
+            adapter, profile = chosen
+            manifest = json.loads((self.root / 'dlss5-components.json').read_text(encoding='utf-8'))
+            info = manifest['profiles'][profile]
+            dll = (self.root / info['path']).resolve()
+            if not dll.is_relative_to(self.root / 'out/dlss5') or dll.name != 'nvngx_dlssnr.dll':
+                raise RuntimeError('DLSS 5 组件清单路径无效。')
+            # The identity builder verifies the same binary. Stream and hash
+            # it only once instead of also allocating a full DLL-sized buffer.
+            actual = self.identities.file(dll)
+            if actual.get("bytes") != info["bytes"] or actual.get("sha256") != info["sha256"]:
+                raise RuntimeError('DLSS 5 组件校验失败，请重新解压完整部署包。')
+            nr_preset = info.get('default_nr_preset', 0)
+            if type(nr_preset) is not int or nr_preset not in (0, 1, 2):
+                raise RuntimeError('DLSS 5 组件默认网络配置无效。')
+            self.selection = Selection(adapter['index'], adapter['name'], adapter['luid'], profile, dll.parent, info['sha256'], nr_preset)
+            self.error = None
+        except (OSError, ValueError, KeyError, RuntimeError) as exc:
+            self.selection = None
+            self.error = str(exc) if isinstance(exc, RuntimeError) else '显卡组件缺失或配置无效，请重新解压完整部署包。'
 
     def prepare(self):
         # Refresh before every job: hotplug can change DXGI preference indices.
         with self.lock:
-            self.refresh()
+            self._select()
             if not self.selection:
                 raise RuntimeError(self.error)
             return self.selection
 
-    def mark_verified(self, selection):
+    def mark_verified(self, selection, identity=None):
         with self.lock:
-            self.verified.add(self.identity(selection)['digest'])
+            self.verified.add((identity or self.identity(selection))['digest'])
 
-    def mark_continuous_verified(self, selection):
+    def mark_continuous_verified(self, selection, identity=None):
         with self.lock:
-            digest = self.identity(selection)['digest']
+            digest = (identity or self.identity(selection))['digest']
             self.verified.add(digest)
             self.continuous_verified.add(digest)
 

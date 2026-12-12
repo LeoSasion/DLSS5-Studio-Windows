@@ -96,6 +96,9 @@ private:
     // Copies a texture into a readback buffer and returns its raw bytes together
     // with the footprint needed to walk the rows.
     std::vector<uint8_t> ReadbackBytes(GpuTexture& tex, D3D12_PLACED_SUBRESOURCE_FOOTPRINT* fp);
+    // With a null footprint, copy directly to the caller's tightly packed rows.
+    template<class T>
+    std::vector<T> ReadbackRows(GpuTexture& tex, D3D12_PLACED_SUBRESOURCE_FOOTPRINT* fp);
     int AllocDescriptor();
     D3D12_CPU_DESCRIPTOR_HANDLE CpuHandle(int index) const;
     D3D12_GPU_DESCRIPTOR_HANDLE GpuHandle(int index) const;

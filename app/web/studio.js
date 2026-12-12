@@ -1,24 +1,44 @@
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const form = $('#settings-form');
-const state = {mode:'image', asset:null, output:null, framePreview:null, selection:null, jobKind:'full', jobContext:null, view:'original', style:'默认', busy:false, uploading:false, sourceWidth:0,sourceHeight:0, job:null, jobRecord:null, hardware:null, pendingPayload:null};
+const state = {epoch:0, restoring:false, mode:'image', asset:null, output:null, framePreview:null, selection:null, jobKind:'full', jobContext:null, view:'original', style:'默认', busy:false, uploading:false, sourceWidth:0,sourceHeight:0, job:null, jobRecord:null, hardware:null, pendingPayload:null};
 const sessions = {image:null,video:null};
 let options = {containers:{hevc_nvenc:['mp4','mkv','mov']}};
 let dragDepth=0, pollTimer=0, polling=false;
 const videoFields=new Set(["motion_engine","motion","motion_vis","codec","container","bit_depth","cq","bitrate","bitrate_mode","audio","enc_preset","prores_profile","frames","stability","preserve_media","timing_mode","frame_interpolation"]);
 const showNotice = (text,error=false) => {$('#notice-text').textContent=text;$('#notice').hidden=false;$('#notice').classList.toggle('error',error)};
-const videoPlayer = new StudioVideoPlayer({onChange:refreshControls,onFrameCleared(){
+const videoPlayer = new StudioVideoPlayer({onChange:refreshVideoControls,onFrameCleared(){
   state.framePreview=null;
   if(state.mode==='video'){view(state.output?.preview?state.view:'original');status(state.output?'处理完成':'就绪');$('#notice').hidden=true;refreshControls()}
-},onError:message=>showNotice(message,true),onViewChange:view,onSelectionChange(selection){state.selection=selection;settingsChanged();refreshControls()}});
+},onError:message=>showNotice(message,true),onViewChange:view,onSelectionChange(selection){state.selection=selection;settingsChanged()}});
 const previewZoom = new StudioZoom(()=>{
   if(!state.asset)return null;
   if(state.mode==='image')return {stage:$('#image-stage'),area:$('#canvas'),width:state.view==='original'?state.sourceWidth:$('#result-image').naturalWidth||state.sourceWidth};
   return {stage:$('#video-viewport'),area:$('#video-picture'),width:state.framePreview&&state.view!=='original'?$('#video-frame-result').naturalWidth||state.sourceWidth:state.view==='original'?videoPlayer.source.videoWidth||state.sourceWidth:videoPlayer.result.videoWidth||state.sourceWidth};
 });
 videoPlayer.onGeometry=()=>previewZoom.fit();
-function currentOutput(){return state.mode==='video'&&state.framePreview?state.framePreview.job:state.output}
-const paintRanges=()=>$$('input[type=range][name]').forEach(el=>{el.style.setProperty('--range',`${100*(Number(el.value)-Number(el.min))/(Number(el.max)-Number(el.min))}%`);el.setAttribute('aria-valuetext',`${Math.round(Number(el.value)*100)}%`)});
+function currentOutput(){
+  const output=state.mode==='video'&&state.framePreview?state.framePreview.job:state.output;
+  return StudioCore.belongs(output,state.asset)?output:null;
+}
+function detachJob(){
+  clearTimeout(pollTimer);videoPlayer.cancelTrim();state.epoch++;
+  state.job=null;state.jobRecord=null;state.jobKind='full';state.jobContext=null;
+  state.busy=false;state.pendingPayload=null;
+}
+function isForeground(job,epoch){
+  return epoch===state.epoch&&job?.id===state.job&&StudioCore.belongs(job,state.asset);
+}
+function completionMessage(job){
+  const message=job.cache_hit?'已复用相同设置的结果':job.stage_cache_hit?'已复用增强阶段，完成合成与导出':'处理完成';
+  const details=StudioCore.outputSummary(job);
+  return [job.asset?.name,message,details,!job.preview?'此格式无法直接预览，请下载结果。':''].filter(Boolean).join(' · ');
+}
+const paintRanges=el=>{
+  if(!el){$$('input[type=range][name]').forEach(input=>paintRanges(input));return}
+  el.style.setProperty('--range',`${100*(Number(el.value)-Number(el.min))/(Number(el.max)-Number(el.min))}%`);
+  el.setAttribute('aria-valuetext',`${Math.round(Number(el.value)*100)}%`);
+};
 function theme(value){document.documentElement.dataset.theme=value;try{localStorage.setItem('dlss-theme',value)}catch{}$$('.theme-switch button').forEach(b=>{const active=b.dataset.theme===value;b.classList.toggle('active',active);b.setAttribute('aria-pressed',active)})}
 $$('.theme-switch button').forEach(b=>b.addEventListener('click',()=>theme(b.dataset.theme)));
 theme(document.documentElement.dataset.theme);
@@ -46,16 +66,39 @@ function fitStage(){
 }
 new ResizeObserver(fitStage).observe($('#canvas'));
 function sizeKey(){return $('#size-preset').value}
-function view(value){if(value!=='original'&&!currentOutput()?.preview)return;state.view=value;$$('[data-view]').forEach(b=>{b.classList.toggle('active',b.dataset.view===value);b.setAttribute('aria-pressed',b.dataset.view===value)});const compare=value==='compare'&&state.mode==='image';$('#compare-line').hidden=!compare;$('#compare-slider').hidden=!compare;$('#result-label').hidden=!compare;$('#source-label').hidden=value==='result';$('#result-image').hidden=value==='original'||state.mode!=='image';$('#result-image').style.clipPath=value==='result'?'none':`inset(0 0 0 ${$('#compare-slider').value}%)`;if(state.mode==='video')videoPlayer.setView(value);fitStage();previewZoom.reset();saveSession()}
+function view(value){
+  if(value!=='original'&&!currentOutput()?.preview)return;
+  const changed=state.view!==value;
+  state.view=value;
+  $$('[data-view]').forEach(b=>{b.classList.toggle('active',b.dataset.view===value);b.setAttribute('aria-pressed',b.dataset.view===value)});
+  const compare=value==='compare'&&state.mode==='image';
+  $('#compare-line').hidden=!compare;$('#compare-slider').hidden=!compare;$('#result-label').hidden=!compare;
+  $('#source-label').hidden=value==='result';$('#result-image').hidden=value==='original'||state.mode!=='image';
+  $('#result-image').style.clipPath=value==='result'?'none':`inset(0 0 0 ${$('#compare-slider').value}%)`;
+  if(state.mode==='video'){
+    videoPlayer.setView(value);
+    if(changed)window.StudioEnhancements?.viewChanged();
+  }else fitStage();
+  previewZoom.reset();saveSession();
+}
 $$('[data-view]').forEach(b=>b.addEventListener('click',()=>view(b.dataset.view)));
 $('#compare-slider').addEventListener('input',e=>{const value=e.target.value;$('#result-image').style.clipPath=`inset(0 0 0 ${value}%)`;$('#compare-line').style.left=`${value}%`});
+// Seeking changes media readiness, not the settings form or the stored result.
+function refreshVideoControls(){
+  const start=$('#start-button'),output=currentOutput();
+  const disabled=state.busy||state.uploading||state.restoring||!state.asset||!state.hardware?.ready||!!options.storage_warning||(state.mode==='video'&&(!videoPlayer.sourceDuration()||videoPlayer.trimPending));
+  if(start.disabled!==disabled)start.disabled=disabled;
+  for(const button of $$('[data-view]')){
+    const blocked=button.dataset.view!=='original'&&(!output?.preview||state.mode==='video'&&button.dataset.view==='compare'&&!videoPlayer.canCompare());
+    if(button.disabled!==blocked)button.disabled=blocked;
+  }
+}
 function refreshControls(){
-  const locked=state.busy||state.uploading,output=currentOutput();
-  $('#start-button').disabled=locked||!state.asset||!state.hardware?.ready||(state.mode==='video'&&!videoPlayer.sourceDuration());
-  $('#upload-button').disabled=locked;$('#empty-upload').disabled=locked;
+  const locked=state.busy||state.uploading||state.restoring,output=currentOutput();
+  refreshVideoControls();
+  $('#upload-button').disabled=locked||!!options.storage_warning;$('#empty-upload').disabled=locked||!!options.storage_warning;
   $$('[data-mode]').forEach(b=>b.disabled=locked);[...form.elements].forEach(e=>e.disabled=locked||e.dataset.codecDisabled==='true'||(state.mode==='image'&&(videoFields.has(e.name)||e.id==='quality')));$('#reset-settings').disabled=locked;
   form.elements.hdr.closest('label').hidden=state.mode==='video';form.elements.hdr.disabled=locked||state.mode==='video';
-  $$('[data-view]').forEach(b=>b.disabled=b.dataset.view!=='original'&&(!output?.preview||state.mode==='video'&&b.dataset.view==='compare'&&!videoPlayer.canCompare()));
   videoPlayer.setLocked(state.uploading||state.busy&&state.jobKind==='frame',locked);
   const download=$('#download'),ready=!!output?.download;
   download.classList.toggle('disabled',!ready);download.setAttribute('aria-disabled',String(!ready));download.tabIndex=ready?0:-1;
@@ -67,6 +110,9 @@ function refreshControls(){
   window.StudioEnhancements?.refresh();
 }
 function showAsset(){
+  if(!StudioCore.belongs(state.output,state.asset))state.output=null;
+  if(!StudioCore.belongs(state.framePreview?.job,state.asset))state.framePreview=null;
+  updateAudio();
   const item=state.asset, imageMode=state.mode==='image';
   $('#file-name').textContent=item?item.name:imageMode?'尚未选择图片':'尚未选择视频';
   $('#file-meta').textContent=item?`${item.width} × ${item.height}`:'';
@@ -86,11 +132,27 @@ function showAsset(){
   state.sourceWidth=item?.width||0;state.sourceHeight=item?.height||0;paintBitrate();
   if(state.output?.preview&&imageMode)$('#result-image').src=state.output.preview;
   else $('#result-image').removeAttribute('src');
-  view('original');refreshControls();fitStage();previewZoom.reset();
+  view('original');refreshControls();
   window.StudioEnhancements?.settingsChanged();
 }
 
-function switchMode(mode){if(state.busy||state.uploading||state.mode===mode)return;videoPlayer.pause();sessions[state.mode]={asset:state.asset,output:state.output,framePreview:state.framePreview,selection:state.selection};state.mode=mode;const saved=sessions[mode];state.asset=saved?.asset||null;state.output=saved?.output||null;state.framePreview=saved?.framePreview||null;state.selection=saved?.selection||null;$$('[data-mode]').forEach(b=>{b.classList.toggle('active',b.dataset.mode===mode);b.setAttribute('aria-pressed',b.dataset.mode===mode)});$('#video-settings').hidden=mode!=='video';$('#file-input').accept=mode==='image'?'image/png,image/jpeg,image/webp,image/bmp,image/tiff':'.mp4,.mov,.mkv,.webm,.avi,.m4v';$('#notice').hidden=true;$('#job-log').textContent='尚未开始处理。';status(currentOutput()?'处理完成':state.asset?'就绪':'等待素材');showAsset();saveSession()}
+function switchMode(mode){
+  if(state.busy||state.uploading||state.mode===mode)return;
+  videoPlayer.pause();detachJob();
+  sessions[state.mode]={asset:state.asset,output:state.output,framePreview:state.framePreview,selection:state.selection};
+  state.mode=mode;
+  const saved=sessions[mode];
+  state.asset=saved?.asset||null;state.output=saved?.output||null;
+  state.framePreview=saved?.framePreview||null;state.selection=saved?.selection||null;
+  $$('[data-mode]').forEach(b=>{
+    b.classList.toggle('active',b.dataset.mode===mode);b.setAttribute('aria-pressed',b.dataset.mode===mode);
+  });
+  $('#video-settings').hidden=mode!=='video';
+  $('#file-input').accept=mode==='image'?'image/png,image/jpeg,image/webp,image/bmp,image/tiff':'.mp4,.mov,.mkv,.webm,.avi,.m4v';
+  $('#notice').hidden=true;$('#job-log').textContent='尚未开始处理。';
+  status(currentOutput()?'处理完成':state.asset?'就绪':'等待素材');
+  showAsset();saveSession();
+}
 $$('[data-mode]').forEach(b=>b.addEventListener('click',()=>switchMode(b.dataset.mode)));
 async function readResponse(response){
   let value;
@@ -102,13 +164,30 @@ async function apiRequest(url,options={},timeout=15000){
   const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),timeout);
   try{return await readResponse(await fetch(url,{...options,signal:controller.signal}))}finally{clearTimeout(timer)}
 }
-async function upload(file){if(!file||state.busy||state.uploading)return;const isImage=/\.(png|jpe?g|webp|bmp|tiff?)$/i.test(file.name);const isVideo=/\.(mp4|mov|mkv|webm|avi|m4v)$/i.test(file.name);if(state.mode==='image'&&!isImage||state.mode==='video'&&!isVideo){showNotice(`请在${state.mode==='image'?'图片':'视频'}增强中上传对应格式的文件。`,true);return}videoPlayer.pause();$('#notice').hidden=true;state.uploading=true;refreshControls();status('正在上传…','running');const body=new FormData();body.append('file',file);try{state.asset=await readResponse(await fetch('/api/upload',{method:'POST',body}));state.output=null;state.framePreview=null;state.selection=null;$('#notice').hidden=true;$('#job-log').textContent='素材已准备好。';status('就绪');showAsset();saveSession()}catch(e){showNotice(e.message,true);status('上传失败','error')}finally{state.uploading=false;refreshControls();saveSession();$('#file-input').value=''}}
+async function upload(file){
+  if(!file||state.busy||state.uploading||state.restoring||options.storage_warning)return;
+  const isImage=/\.(png|jpe?g|webp|bmp|tiff?)$/i.test(file.name);
+  const isVideo=/\.(mp4|mov|mkv|webm|avi|m4v)$/i.test(file.name);
+  if(state.mode==='image'?!isImage:!isVideo){
+    showNotice(`请在${state.mode==='image'?'图片':'视频'}增强中上传对应格式的文件。`,true);return;
+  }
+  videoPlayer.pause();$('#notice').hidden=true;state.uploading=true;
+  refreshControls();status('正在上传…','running');
+  const body=new FormData();body.append('file',file);
+  try{
+    const asset=await readResponse(await fetch('/api/upload',{method:'POST',body}));
+    detachJob();state.asset=asset;state.output=null;state.framePreview=null;state.selection=null;
+    $('#notice').hidden=true;$('#job-log').textContent='素材已准备好。';status('就绪');showAsset();
+  }catch(e){showNotice(e.message,true);status('上传失败','error')}
+  finally{state.uploading=false;refreshControls();saveSession();$('#file-input').value=''}
+}
 $('#upload-button').addEventListener('click',()=>$('#file-input').click());$('#empty-upload').addEventListener('click',()=>$('#file-input').click());$('#file-input').addEventListener('change',e=>upload(e.target.files[0]));
 const panel=$('.canvas-panel');panel.addEventListener('dragenter',e=>{e.preventDefault();if(state.busy||state.uploading)return;dragDepth++;$('#drop-overlay').hidden=false});panel.addEventListener('dragover',e=>e.preventDefault());panel.addEventListener('dragleave',()=>{dragDepth--;if(dragDepth<=0)$('#drop-overlay').hidden=true});panel.addEventListener('drop',e=>{e.preventDefault();dragDepth=0;$('#drop-overlay').hidden=true;upload(e.dataTransfer.files[0])});document.addEventListener('dragover',e=>e.preventDefault());document.addEventListener('drop',e=>e.preventDefault());
 $$('[data-style]').forEach(b=>b.addEventListener('click',()=>{state.style=b.dataset.style;$$('[data-style]').forEach(e=>{e.classList.toggle('active',e===b);e.setAttribute('aria-pressed',e===b)})}));
-$('#intensity').addEventListener('input',e=>{$('#intensity-number').value=Math.round(Number(e.target.value)*100);paintRanges()});$('#intensity-number').addEventListener('input',e=>{if(e.target.value!==''&&e.target.validity.valid){$('#intensity').value=Number(e.target.value)/100;paintRanges()}});
+$('#intensity').addEventListener('input',e=>{$('#intensity-number').value=Math.round(Number(e.target.value)*100);paintRanges(e.target)});
+$('#intensity-number').addEventListener('input',e=>{if(e.target.value!==''&&e.target.validity.valid){$('#intensity').value=Number(e.target.value)/100;paintRanges($('#intensity'))}});
 const advanced=[['local_structure','局部结构',0,2,1],['local_tone','局部色调',0,2,1],['skin','皮肤细节',0,2,1],['global_tone','全局色调',0,2,1],['detail','效果融合',0,2,1],['color','色彩融合',0,1,1]];
-for(const [name,label,min,max,val] of advanced){const div=document.createElement('div');div.className='advanced-range';div.innerHTML=`<label for="${name}">${label}<output>${Math.round(val*100)}%</output></label><input id="${name}" name="${name}" type="range" min="${min}" max="${max}" value="${val}" step="0.05">`;div.querySelector('input').addEventListener('input',e=>{div.querySelector('output').textContent=`${Math.round(Number(e.target.value)*100)}%`;paintRanges()});$('#advanced-sliders').append(div)}
+for(const [name,label,min,max,val] of advanced){const div=document.createElement('div');div.className='advanced-range';div.innerHTML=`<label for="${name}">${label}<output>${Math.round(val*100)}%</output></label><input id="${name}" name="${name}" type="range" min="${min}" max="${max}" value="${val}" step="0.05">`;div.querySelector('input').addEventListener('input',e=>{div.querySelector('output').textContent=`${Math.round(Number(e.target.value)*100)}%`;paintRanges(e.target)});$('#advanced-sliders').append(div)}
 function populateSelect(el,entries,selected){el.replaceChildren();entries.forEach(([text,value])=>{const option=document.createElement('option');option.textContent=text;option.value=value;el.append(option)});if(selected&&entries.some(([,v])=>v===selected))el.value=selected}
 function recommendedBitrate(){
   if(sizeKey()!=='原始尺寸（不放大）')return options.video_defaults?.bitrates[sizeKey()]||6000;
@@ -116,8 +195,25 @@ function recommendedBitrate(){
   return longEdge<=1920?6000:longEdge<=2560?9000:12000;
 }
 function paintBitrate(){
-  $('#quality option[value=auto]').textContent=`推荐码率 · ${recommendedBitrate()/1000} Mbps`;
+  const option=$('#quality option[value=auto]'),label=`推荐码率 · ${recommendedBitrate()/1000} Mbps`;
+  if(option.textContent!==label)option.textContent=label;
 }
+function updateAudio(){
+  const audio=form.elements.audio,container=$('#container').value;
+  if(!container||state.mode!=='video')return;
+  let unavailable=false;
+  for(const option of audio.options){
+    option.disabled=!StudioCore.audioAllowed(option.value,container,options,state.asset,form.elements.preserve_media.checked);
+    unavailable||=option.disabled;
+  }
+  const reset=audio.selectedOptions[0]?.disabled;
+  if(reset)audio.value='auto';
+  const note=$('#audio-note');
+  note.hidden=!unavailable;
+  note.textContent=(reset?'音频已切换为自动选择。':'')+'灰色选项与当前格式或原音轨不兼容。';
+}
+$('#container').addEventListener('change',updateAudio);
+form.elements.preserve_media.addEventListener('change',updateAudio);
 function updateCodec(){
   const codec=$('#codec').value,nvenc=codec.endsWith('_nvenc'),cpuH264=codec==='h264_cpu',quality=nvenc||codec==='av1_svt'||cpuH264;
   for(const option of $('#quality').options)option.disabled=cpuH264&&!['auto','custom'].includes(option.value);
@@ -133,11 +229,11 @@ function updateCodec(){
   }
   if(cpuH264)cq.dataset.codecDisabled='true';
   $('#codec-note').textContent=codec==='prores'?'ProRes 使用固定 10 bit，画质与体积由 ProRes 规格决定。':codec==='ffv1'?'FFV1 保存无损 RGB，无需选择压缩画质和编码预设。':codec.startsWith('h264_')?'H.264 使用 8 bit；推荐码率随分辨率自动调整，也可自定义。':'推荐码率随分辨率自动调整；选择恒定画质时，数值越低，质量越高。';
-  paintBitrate();
+  paintBitrate();updateAudio();
   refreshControls();
 }
 $('#codec').addEventListener('change',updateCodec);$('#quality').addEventListener('change',updateCodec);
-$('#reset-settings').addEventListener('click',()=>{form.reset();form.elements.protect_region.value='[]';state.style='默认';$('#intensity-number').value=100;$$('[data-style]').forEach(b=>{b.classList.toggle('active',b.dataset.style==='默认');b.setAttribute('aria-pressed',b.dataset.style==='默认')});$$('details').forEach(d=>d.open=false);$('#custom-quality').hidden=true;$$('.advanced-range').forEach(div=>div.querySelector('output').textContent=`${Math.round(Number(div.querySelector('input').value)*100)}%`);updateCodec();$('#container').value=options.video_defaults.container;paintRanges();settingsChanged()});
+$('#reset-settings').addEventListener('click',()=>{form.reset();form.elements.protect_region.value='[]';state.style='默认';$('#intensity-number').value=100;$$('[data-style]').forEach(b=>{b.classList.toggle('active',b.dataset.style==='默认');b.setAttribute('aria-pressed',b.dataset.style==='默认')});$$('details').forEach(d=>d.open=false);$('#custom-quality').hidden=true;$$('.advanced-range').forEach(div=>div.querySelector('output').textContent=`${Math.round(Number(div.querySelector('input').value)*100)}%`);updateCodec();$('#container').value=options.video_defaults.container;updateAudio();paintRanges();settingsChanged()});
 function settings(){const result={asset_id:state.asset?.id,size:sizeKey(),style:state.style};for(const el of form.elements){if(!el.name||el.dataset.codecDisabled==='true'||(state.mode==='image'&&videoFields.has(el.name))||(state.mode==='video'&&el.name==='hdr'))continue;result[el.name]=el.type==='checkbox'?el.checked:el.type==='number'||el.type==='range'?Number(el.value):el.value}result.size=sizeKey();if(result.bit_depth!==undefined)result.bit_depth=Number(result.bit_depth);result.render_scale=Number(result.render_scale??1);try{result.protect_region=JSON.parse(result.protect_region||'[]')}catch{result.protect_region=[]}if(result.codec?.startsWith('h264_'))result.bit_depth=8;if(state.mode==='video'&&$('#quality').dataset.codecDisabled!=='true'){const quality=$('#quality').value;result.bitrate_mode=quality==='auto'?'auto':'manual';if(quality==='auto'){result.cq=19;result.bitrate=recommendedBitrate()}else if(quality!=='custom'){result.cq=Number(quality);result.bitrate=0}}return result}
 function showProgress(job){
   state.jobRecord=job;
@@ -146,7 +242,7 @@ function showProgress(job){
   let text=job.message||'准备处理…';
   if(job.phase==='render'&&job.status!=='cancelling')text=`正在增强 · ${job.progress}% · ${job.frame}/${job.total_frames} 帧${job.eta&&job.eta!=='--:--'?` · 预计剩余 ${job.eta}`:''}`;
   if(job.phase==='render'&&job.disk_warning)text+=` · ${job.disk_warning}`;
-  $('#progress-text').textContent=text;
+  if($('#progress-text').textContent!==text)$('#progress-text').textContent=text;
   $('#cancel-job').textContent=job.status==='cancelling'?'取消中…':'取消任务';
   $('#cancel-job').disabled=!state.job||job.status==='cancelling';
   status(job.phase==='preview'?'正在生成预览':job.status==='cancelling'?'正在取消':Number.isFinite(job.progress)?`正在处理 ${job.progress}%`:'正在处理…','running');
@@ -154,17 +250,29 @@ function showProgress(job){
   if(job.status==='pausing')status('正在保存暂停点…','running');
   window.StudioEnhancements?.refresh();
 }
-function schedulePoll(id,delay){clearTimeout(pollTimer);pollTimer=setTimeout(()=>poll(id),delay)}
-async function poll(id,attempt=0){
-  if(id!==state.job)return;
+function schedulePoll(id,delay){
+  const epoch=state.epoch;
+  clearTimeout(pollTimer);pollTimer=setTimeout(()=>poll(id,0,epoch),delay);
+}
+async function poll(id,attempt=0,epoch=state.epoch){
+  if(id!==state.job||epoch!==state.epoch||document.hidden)return;
   if(polling){schedulePoll(id,150);return}
   polling=true;
   try{
-    const job=await apiRequest(`/api/jobs/${id}`,{},8000);if(id!==state.job)return;
-    $('#job-log').textContent=job.log||job.message;
+    const detail=$('#log-dialog').open;
+    const job=await apiRequest(`/api/jobs/${id}${detail?'':'?poll=1'}`,{},8000);
+    if(id!==state.job||epoch!==state.epoch)return;
+    if(!isForeground(job,epoch)){
+      detachJob();status('任务已转入后台');showNotice('任务与当前素材不匹配，请在最近结果中打开对应素材。',true);
+      refreshControls();saveSession();return;
+    }
+    if(detail||job.log!==undefined)$('#job-log').textContent=[job.message,StudioCore.outputSummary(job),job.log].filter(Boolean).join('\n');
+    const previous=state.jobRecord;
     state.jobRecord=job;
     if(['queued','running','pausing','cancelling'].includes(job.status)){
-      state.busy=true;refreshControls();showProgress(job);schedulePoll(id,1200);return;
+      if(!state.busy||previous?.id!==id){state.busy=true;refreshControls()}
+      showProgress(job);
+      schedulePoll(id,!detail&&$('#log-dialog').open?0:1200);return;
     }
     state.busy=false;state.pendingPayload=null;
     if(job.status==='done'){
@@ -177,50 +285,72 @@ async function poll(id,attempt=0){
         if(state.mode==='image'&&job.preview)$('#result-image').src=job.preview;
         if(state.mode==='video')videoPlayer.setResult(job.preview||null,job.preview_offset??job.actual_start??job.clip_start??0,job.job_kind==='clip');
         view(job.preview?'result':'original');
-        showNotice(job.cache_hit?'已复用相同设置的结果，可以直接查看或下载。':job.stage_cache_hit?'已复用增强阶段，完成合成与导出。':job.preview?'处理完成，可以切换预览或下载结果。':'处理完成，此格式无法直接预览，请下载结果。');
+        showNotice(completionMessage(job));
       }
-      if(job.storage_warning)showNotice(job.storage_warning,true);
     }else if(job.status==='paused'){status('已暂停');showNotice(job.message||'已保存处理进度。',job.phase==='disk_space')}
     else{status(job.status==='cancelled'?'已取消':'处理失败',job.status==='cancelled'?'':'error');showNotice(job.message,job.status!=='cancelled')}
+    if(job.storage_warning)showNotice([job.message,job.storage_warning].filter(Boolean).join(' '),true);
     refreshControls();saveSession();window.StudioEnhancements?.lookup();
   }catch(error){
-    if(id!==state.job)return;
+    if(id!==state.job||epoch!==state.epoch)return;
     if(error.status===404){state.busy=false;status('任务已失效','error');showNotice(error.message,true);refreshControls();saveSession();return}
     state.busy=true;refreshControls();status('正在重连…','error');$('#progress-text').textContent='连接暂时中断，正在自动重连；当前任务仍保留。';
-    clearTimeout(pollTimer);pollTimer=setTimeout(()=>poll(id,attempt+1),Math.min(10000,1200*2**Math.min(attempt,3)));
+    clearTimeout(pollTimer);pollTimer=setTimeout(()=>poll(id,attempt+1,epoch),Math.min(10000,1200*2**Math.min(attempt,3)));
   }finally{polling=false}
 }
 async function submitJob(payload){
-  payload.request_id ||= crypto.randomUUID();state.pendingPayload=payload;saveSession();
+  const epoch=state.epoch;
+  payload.request_id ||= crypto.randomUUID();state.pendingPayload=payload;rememberPending(payload);saveSession();
   while(state.busy&&state.pendingPayload===payload){
     try{
       const job=await apiRequest('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
-      state.job=job.id;state.pendingPayload=null;saveSession();poll(job.id);return;
+      if(epoch!==state.epoch||state.pendingPayload!==payload)return;
+      state.job=job.id;state.pendingPayload=null;saveSession();forgetPending(payload);poll(job.id);return;
     }catch(error){
-      if(error.status&&![408,502,504].includes(error.status)){state.pendingPayload=null;saveSession();throw error}
+      if(epoch!==state.epoch||state.pendingPayload!==payload)return;
+      if(error.status&&![408,502,504].includes(error.status)){state.pendingPayload=null;saveSession();forgetPending(payload);throw error}
       status('正在重连…','error');$('#progress-text').textContent='正在确认任务是否已提交，恢复连接后会继续，不会重复处理。';
       await new Promise(resolve=>setTimeout(resolve,3000));
     }
   }
 }
+document.addEventListener('visibilitychange',()=>{
+  clearTimeout(pollTimer);
+  if(!document.hidden&&state.job&&state.busy)schedulePoll(state.job,0);
+});
 $('#cancel-job').addEventListener('click',async()=>{
   if(!state.job||!state.busy)return;
-  $('#cancel-job').disabled=true;
-  try{const job=await apiRequest(`/api/jobs/${state.job}/cancel`,{method:'POST'});showProgress(job);schedulePoll(state.job,200)}
-  catch(error){showNotice('取消请求未确认，请恢复连接后重试。',true);$('#cancel-job').disabled=false}
+  const {epoch,job:id}=state;$('#cancel-job').disabled=true;
+  try{
+    const job=await apiRequest(`/api/jobs/${id}/cancel`,{method:'POST'});
+    if(isForeground(job,epoch)){showProgress(job);schedulePoll(id,200)}
+  }catch(error){if(epoch===state.epoch){showNotice(error.status?error.message:'取消请求未确认，请恢复连接后重试。',true);$('#cancel-job').disabled=false}}
 });
 $('#start-button').addEventListener('click',async()=>{
-  if(!state.asset||state.busy||state.uploading||!state.hardware?.ready)return;
+  if(!state.asset||state.busy||state.uploading||state.restoring||!state.hardware?.ready||options.storage_warning)return;
   if(!form.reportValidity()||!$('#intensity-number').reportValidity())return;
   const payload=settings();
   // Timeline handles own the range; legacy history frame caps never limit exports.
   if(state.mode==='video'){
+    if(videoPlayer.trimPending)return;
     const range=videoPlayer.getSelection();
     if(!(range.duration>0)){showNotice('视频尚未准备好，请稍后重试。',true);return}
     payload.frames=0;
-    if(!range.full)Object.assign(payload,{job_kind:'clip',clip_start:range.start,clip_duration:range.duration});
+    if(!range.full){
+      const epoch=state.epoch;
+      state.restoring=true;refreshControls();status('正在检查选区…','running');
+      try{
+        const map=await videoPlayer.sourceTimeline(range.start);
+        if(epoch!==state.epoch)return;
+        if(!StudioCore.containsFrame(map,range))throw Error('所选范围内没有视频帧，请扩大选区。');
+      }catch(error){
+        if(epoch!==state.epoch)return;
+        status('请检查选区','error');showNotice(error.message,true);return;
+      }finally{state.restoring=false;refreshControls()}
+      Object.assign(payload,{job_kind:'clip',clip_start:range.start,clip_duration:range.duration});
+    }
   }videoPlayer.pause();videoPlayer.clearFrame(false);
-  state.busy=true;state.jobKind=payload.job_kind||'full';state.job=null;state.framePreview=null;
+  detachJob();state.busy=true;state.jobKind=payload.job_kind||'full';state.framePreview=null;
   view('original');refreshControls();$('#notice').hidden=true;showProgress({message:'准备处理…'});
   try{await submitJob(payload)}catch(e){state.busy=false;showNotice(e.message,true);status('无法开始','error');refreshControls();saveSession()}
 });
@@ -231,7 +361,7 @@ async function renderFrame(){
   videoPlayer.pause();
   if(!$('#intensity-number').reportValidity()||frameFields.some(name=>{const el=form.elements.namedItem(name);return el?.reportValidity&&!el.reportValidity()}))return;
   const all=settings(),payload=Object.fromEntries(frameFields.filter(name=>name in all).map(name=>[name,all[name]]));
-  state.busy=true;state.jobKind='frame';state.job=null;refreshControls();$('#notice').hidden=true;showProgress({message:'读取当前帧…'});
+  detachJob();state.busy=true;state.jobKind='frame';refreshControls();$('#notice').hidden=true;showProgress({message:'读取当前帧…'});
   try{
     const frame=await videoPlayer.captureFrame(),body=new FormData();
     body.append('file',frame.blob,`当前帧-${Math.round(frame.time*1000)}ms.png`);
@@ -240,11 +370,24 @@ async function renderFrame(){
     status('正在增强当前帧…','running');await submitJob(payload);
   }catch(e){state.busy=false;showNotice(e.message,true);status('单帧测试失败','error');refreshControls();saveSession()}
 }
-$('#close-notice').addEventListener('click',()=>$('#notice').hidden=true);$('#status-button').addEventListener('click',()=>$('#log-dialog').showModal());$('#close-log').addEventListener('click',()=>$('#log-dialog').close());$('#log-dialog').addEventListener('click',e=>{if(e.target===$('#log-dialog')){const r=e.target.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)e.target.close()}});
+$('#close-notice').addEventListener('click',()=>$('#notice').hidden=true);
+$('#status-button').addEventListener('click',()=>{
+  $('#log-dialog').showModal();
+  if(state.busy){
+    $('#job-log').textContent=state.jobRecord?.message||'正在读取处理日志…';
+    if(state.job)schedulePoll(state.job,0);
+  }
+});
+$('#close-log').addEventListener('click',()=>$('#log-dialog').close());$('#log-dialog').addEventListener('click',e=>{if(e.target===$('#log-dialog')){const r=e.target.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)e.target.close()}});
 form.addEventListener('submit',e=>e.preventDefault());
 async function init(){
   try{
-    options=await apiRequest('/api/options');paintHardware(options.hardware);const codecLabels={hevc_nvenc:'HEVC · 日常播放 / GPU',h264_nvenc:'H.264 · 通用播放 / GPU',h264_cpu:'H.264 · 通用播放 / CPU',av1_nvenc:'AV1 · 较小文件 / GPU',av1_svt:'AV1 · 较小文件 / CPU',prores:'ProRes · 后期剪辑 / CPU',ffv1:'FFV1 · 无损归档 / CPU'};populateSelect($('#codec'),Object.entries(options.codecs).map(([label,value])=>[codecLabels[value]||label,value]));
+    options=await apiRequest('/api/options');
+    $('#notice').hidden=true;
+    $('#continuous-self-test').disabled=!!options.storage_warning;
+    $('#storage-warning').hidden=!options.storage_warning;
+    $('#storage-warning').textContent=options.storage_warning||'';
+    paintHardware(options.hardware);const codecLabels={hevc_nvenc:'HEVC · 日常播放 / GPU',h264_nvenc:'H.264 · 通用播放 / GPU',h264_cpu:'H.264 · 通用播放 / CPU',av1_nvenc:'AV1 · 较小文件 / GPU',av1_svt:'AV1 · 较小文件 / CPU',prores:'ProRes · 后期剪辑 / CPU',ffv1:'FFV1 · 无损归档 / CPU'};populateSelect($('#codec'),Object.entries(options.codecs).map(([label,value])=>[codecLabels[value]||label,value]));
     const interpolation=form.elements.frame_interpolation;
     interpolation.dataset.codecDisabled=String(!options.nvidia_video?.interpolation);
     interpolation.disabled=interpolation.dataset.codecDisabled==='true';
@@ -254,8 +397,9 @@ async function init(){
       option.defaultSelected=option.value===defaults.codec;
     }
     select.value=defaults.codec;
-    updateCodec();paintRanges();showAsset();await restoreSession();
-  }catch(error){$('#gpu-status').textContent='服务离线';$('.engine-status').dataset.ready='false';showNotice('无法连接处理服务，正在重试…',true);setTimeout(init,5000)}
+    state.restoring=true;updateCodec();paintRanges();showAsset();await restoreSession();
+    state.restoring=false;refreshControls();window.dispatchEvent(new Event('studio-ready'));
+  }catch(error){state.restoring=true;refreshControls();$('#gpu-status').textContent='服务离线';$('.engine-status').dataset.ready='false';showNotice('无法连接处理服务，正在重试…',true);setTimeout(init,5000)}
 }
 // history.js supplies recovery before the deferred initialization starts.
 window.addEventListener('DOMContentLoaded',init,{once:true});

@@ -50,7 +50,7 @@ def allowed(name):
         return False
     return ((len(path.parts) == 2 and path.parts[0] == "app" and path.suffix == ".py" and not path.name.startswith("test_")) or
             (len(path.parts) >= 3 and path.parts[:2] == ("app", "web")) or
-            name in ("app/out/video2dlssnr.exe", "app/out/nvngx.dll_dlssnr.dll", "DLSS Studio.exe"))
+            name in ("app/out/video2dlssnr.exe", "app/out/nvngx.dll_dlssnr.dll", "app/out/engine-build.json", "DLSS Studio.exe"))
 
 
 def safe_target(root, name):
@@ -122,12 +122,14 @@ def package_transaction(function):
                             break
                         except OSError:
                             if time.monotonic() >= until:
-                                raise RuntimeError("另一个进程正在更新应用，请稍后重试。")
+                                raise RuntimeError("工作台仍在运行或正在更新，请关闭工作台后重试。")
                             time.sleep(.1)
                 else:
                     import fcntl
                     fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
                 try:
+                    if (root / "preview-update/.installing").exists():
+                        raise RuntimeError("预览更新尚未完成，请先重新运行 apply-preview.py。")
                     return function(root, *args, **kwargs)
                 finally:
                     stream.seek(0)
@@ -246,9 +248,69 @@ def restore_operations(root, backup, operations):
         raise RuntimeError("回退未能全部完成；完整备份仍保留在更新历史中。" + "; ".join(errors))
 
 
+def validated_operations(record, revision):
+    if (record.get("format") != "dlss-studio-rollback" or record.get("version") != 2
+            or record.get("revision") != revision or not re.fullmatch(r"\d+-[a-f0-9]{8}", revision)):
+        raise ValueError("回退记录无效。")
+    files = record.get("files")
+    if not isinstance(files, list) or not 1 <= len(files) <= 20001:
+        raise ValueError("回退记录文件列表无效。")
+    seen = set()
+    for item in files:
+        name = item.get("path")
+        if not (allowed(name) or name == "manifest.json" and item.get("internal_manifest") is True) or name.casefold() in seen:
+            raise ValueError("回退记录包含受保护路径。")
+        seen.add(name.casefold())
+        if (type(item.get("existed")) is not bool or not re.fullmatch(r"[a-f0-9]{64}", item.get("after", ""))
+                or item["existed"] and not re.fullmatch(r"[a-f0-9]{64}", item.get("before", ""))):
+            raise ValueError("回退摘要记录无效。")
+    return files
+
+
+def recover_pending(root):
+    """Interrupted install and rollback both converge on the pre-install version."""
+    recovered = []
+    history = safe_target(root, "updates/history")
+    for path in sorted(history.glob("*/rollback.json"), reverse=True):
+        path = safe_target(root, path.relative_to(root).as_posix())
+        record = json.loads(path.read_text(encoding="utf-8"))
+        status = record.get("status")
+        if status not in {"prepared", "rolling_back"}:
+            continue
+        backup = path.parent
+        changed = []
+        for item in validated_operations(record, backup.name):
+            name = item["path"]
+            target = safe_target(root, name)
+            if target.exists() and not target.is_file():
+                raise ValueError(f"更新目标类型未知，保留当前文件：{name}")
+            current = digest(target) if target.exists() else None
+            if current == (item["before"] if item["existed"] else None):
+                continue
+            if current != item["after"]:
+                raise ValueError(f"更新中断后文件发生变化，保留当前文件：{name}")
+            if item["existed"]:
+                old = safe_target(backup, "before/" + name)
+                if not old.is_file() or digest(old) != item["before"]:
+                    raise ValueError(f"更新备份缺失或损坏：{name}")
+            changed.append(item)
+        # Validate every path and hash first. Another interruption is safe to retry.
+        restore_operations(root, backup, changed)
+        record["status"] = "failed_restored" if status == "prepared" else "rolled_back"
+        journal(path, record)
+        recovered.append(backup.name)
+    return recovered
+
+
+@package_transaction
+def recover(package):
+    return recover_pending(package)
+
+
 @package_transaction
 def apply_update(package, update):
     root = Path(package).resolve()
+    recover_pending(root)
     if not safe_target(root, "app/serve_local.py").is_file():
         raise ValueError("目标不是工作台目录。")
     revision = f"{time.time_ns()}-{uuid.uuid4().hex[:8]}"
@@ -263,7 +325,9 @@ def apply_update(package, update):
         manifest_data = package_manifest_data(root, manifest["files"])
         backup.mkdir(parents=True, exist_ok=False)
         operations = []
-        for name, info in manifest["files"].items():
+        # Put the guarded Python launcher in place first, and revert it last.
+        for name in sorted(manifest["files"], key=lambda n: n != "app/serve_local.py"):
+            info = manifest["files"][name]
             incoming = safe_target(backup, "incoming/" + name)
             incoming.parent.mkdir(parents=True, exist_ok=True)
             with archive.open(name) as stream, incoming.open("xb") as target:
@@ -318,20 +382,15 @@ def rollback(package, revision):
     if not re.fullmatch(r"\d+-[a-f0-9]{8}", revision):
         raise ValueError("回退标识无效。")
     root = Path(package).resolve()
+    recover_pending(root)
     backup = safe_target(root, "updates/history/" + revision)
     record_path = safe_target(backup, "rollback.json")
     record = json.loads(record_path.read_text(encoding="utf-8"))
-    if record.get("format") != "dlss-studio-rollback" or record.get("version") != 2 or record.get("status") != "applied":
+    if record.get("status") != "applied":
         raise ValueError("回退记录无效或已回退。")
-    files = record.get("files")
-    if not isinstance(files, list) or not 1 <= len(files) <= 20001:
-        raise ValueError("回退记录文件列表无效。")
-    seen = set()
+    files = validated_operations(record, revision)
     for item in files:
-        name = item.get("path")
-        if not (allowed(name) or name == "manifest.json" and item.get("internal_manifest")) or name.casefold() in seen:
-            raise ValueError("回退记录包含受保护路径。")
-        seen.add(name.casefold())
+        name = item["path"]
         target = safe_target(root, name)
         if not target.is_file() or digest(target) != item["after"]:
             raise ValueError("更新后文件已变化，拒绝覆盖用户修改。")
@@ -344,6 +403,8 @@ def rollback(package, revision):
     for item in files:
         atomic_copy(safe_target(root, item["path"]), safe_target(current, "before/" + item["path"]))
     reverted = []
+    record["status"] = "rolling_back"
+    journal(record_path, record)
     try:
         for item in reversed(files):
             restore_operations(root, backup, [item])
@@ -352,6 +413,8 @@ def rollback(package, revision):
         journal(record_path, record)
     except Exception:
         restore_operations(root, current, reverted)
+        record["status"] = "applied"
+        journal(record_path, record)
         raise
 
 
@@ -367,12 +430,16 @@ def main():
     undo = sub.add_parser("rollback")
     undo.add_argument("package", type=Path)
     undo.add_argument("revision")
+    repair = sub.add_parser("recover", help="Restore an interrupted application update or rollback")
+    repair.add_argument("package", type=Path)
     args = parser.parse_args()
     if args.action == "create":
         manifest = create(args.package, args.output)
         print(json.dumps({"files": len(manifest["files"]), "bytes": args.output.stat().st_size, "sha256": digest(args.output)}))
     elif args.action == "apply":
         print(apply_update(args.package, args.update))
+    elif args.action == "recover":
+        print(json.dumps({"restored": recover(args.package)}))
     else:
         rollback(args.package, args.revision)
         print("Restored application files; media, settings and runtime components preserved.")

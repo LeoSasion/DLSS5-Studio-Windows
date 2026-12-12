@@ -7,6 +7,8 @@ interface and lossless intermediate, independently of delivery codec choice.
 """
 
 import argparse
+from fractions import Fraction
+from functools import lru_cache
 import glob
 import json
 import os
@@ -60,6 +62,30 @@ COPYABLE_AUDIO = {
     ".mkv": None,  # anything
     ".webm": {"opus", "vorbis"},
 }
+# The CLI also exposes PCM. Keep it out of the workbench's list of choices.
+AUDIO_BY_CONTAINER = {
+    ext[1:]: [mode for mode in AUDIO if mode != "pcm" and
+              (mode in {"auto", "copy", "none"} or codecs is None or mode in codecs)]
+    for ext, codecs in COPYABLE_AUDIO.items()
+}
+
+
+def validate_audio(container, mode, audio_codecs, preserve_media=True):
+    """Validate only tracks that will actually be mapped to the output."""
+    choices = AUDIO_BY_CONTAINER.get(container)
+    if choices is None:
+        raise ValueError("所选输出容器不受支持。")
+    if audio_codecs == []:
+        return
+    if mode not in choices and not (mode == "pcm" and container in {"mov", "mkv", "mp4"}):
+        raise ValueError(f"{container.upper()} 不支持所选音频编码 {mode.upper()}，请改用自动选择。")
+    allowed = COPYABLE_AUDIO["." + container]
+    if mode == "copy" and allowed is not None and audio_codecs:
+        for index, codec in enumerate(audio_codecs if preserve_media else audio_codecs[:1], 1):
+            if codec not in allowed:
+                raise ValueError(f"{container.upper()} 无法直接保留第 {index} 条音轨（{codec or '未知编码'}），请改用自动选择。")
+
+
 PRORES_PROFILES = ["proxy", "lt", "standard", "hq", "4444", "4444xq"]
 # NVENC hardware limits (Ada / Blackwell): H.264 stops at 4096x4096, HEVC / AV1 at 8192x8192.
 NVENC_MAX = {"h264_nvenc": 4096, "hevc_nvenc": 8192, "av1_nvenc": 8192}
@@ -83,11 +109,32 @@ def find_tool(name):
     return None
 
 
-def probe(ffprobe, path):
+def _probe_bytes(ffprobe, path):
+    return subprocess.run([ffprobe, "-v", "error", "-print_format", "json", "-show_streams",
+                           "-show_format", "-show_chapters", path], capture_output=True, check=True,
+                          timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+
+
+@lru_cache(maxsize=4)
+def _probe_snapshot(ffprobe, path, tool_stamp, media_stamp):
+    # A preview usually follows the result check immediately. Cache only the
+    # tool's immutable bytes, so callers never share mutable stream metadata.
+    return _probe_bytes(ffprobe, path)
+
+
+def _cached_probe(ffprobe, path):
+    from studio_cache import CheckpointDigests
+    try:
+        tool, media = Path(ffprobe).resolve(), Path(path).resolve()
+        tool_stamp, media_stamp = CheckpointDigests.stamp(tool), CheckpointDigests.stamp(media)
+    except (OSError, TypeError):
+        return _probe_bytes(ffprobe, path)
+    return _probe_snapshot(str(tool), str(media), tool_stamp, media_stamp)
+
+
+def probe(ffprobe, path, *, cache=True):
     """Video geometry / rate / colour tags and the first audio codec, via ffprobe JSON."""
-    out = subprocess.run([ffprobe, "-v", "error", "-print_format", "json", "-show_streams",
-                          "-show_format", "-show_chapters", path], capture_output=True, check=True,
-                         timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+    out = _cached_probe(ffprobe, path) if cache else _probe_bytes(ffprobe, path)
     # FFprobe writes UTF-8 JSON independently of the Windows ANSI code page.
     info = json.loads(out or b"{}")
     video_streams = [s for s in info.get("streams", []) if s.get("codec_type") == "video"]
@@ -103,8 +150,18 @@ def probe(ffprobe, path):
     if abs((rotation - quarter * 90 + 180) % 360 - 180) > 1:
         raise ValueError("视频包含非直角旋转，请先将方向转正后再上传。")
     width, height = int(v["width"]), int(v["height"])
+    if width <= 0 or height <= 0:
+        raise ValueError("无法确定视频画面尺寸。")
+    try:
+        sar = Fraction(str(v.get("sample_aspect_ratio")).replace(":", "/"))
+        if sar <= 0:
+            sar = Fraction(1)
+    except (ValueError, ZeroDivisionError):
+        sar = Fraction(1)
     if quarter % 2:
         width, height = height, width
+        sar = 1 / sar
+    dar = Fraction(width, height) * sar
     audio_streams = [s for s in info.get("streams", []) if s.get("codec_type") == "audio"]
     a = audio_streams[0] if audio_streams else None
     def valid_rate(value):
@@ -115,6 +172,10 @@ def probe(ffprobe, path):
             return False
     nominal_rate = v.get("r_frame_rate") if valid_rate(v.get("r_frame_rate")) else None
     rate = v["avg_frame_rate"] if valid_rate(v.get("avg_frame_rate")) else nominal_rate or "25/1"
+    # Ranking hint only. Frame selection always uses decoded PTS, even when
+    # nominal and average rates happen to agree on a variable-rate recording.
+    vfr = (not nominal_rate or not valid_rate(v.get("avg_frame_rate"))
+           or Fraction(nominal_rate) != Fraction(rate))
     num, den = (rate.split("/") + ["1"])[:2]
     fps = float(num) / float(den or 1)
     try:
@@ -122,6 +183,9 @@ def probe(ffprobe, path):
     except (ValueError, TypeError):
         frames = 0
     if frames <= 0:  # some containers don't store a frame count; estimate from duration
+        # Matroska can report the same nominal value twice even for variable
+        # cadence. Without a declared count, require the PTS-based trim path.
+        vfr = True
         try:
             dur = float(v.get("duration") or info.get("format", {}).get("duration") or 0)
             frames = round(dur * fps)
@@ -140,6 +204,8 @@ def probe(ffprobe, path):
     extent=max(0,video_start-format_start)+stream_duration if stream_duration else number(info.get("format", {}).get("duration"),frames/fps if fps else 0)
     return {
         "w": width, "h": height, "rotation": rotation, "fps": fps, "rate": rate, "nominal_rate": nominal_rate, "frames": frames,
+        "sample_aspect_ratio": f"{sar.numerator}:{sar.denominator}",
+        "display_aspect_ratio": f"{dar.numerator}:{dar.denominator}", "vfr": vfr,
         "duration": extent,
         "pix_fmt": v.get("pix_fmt", ""), "range": unk(v.get("color_range")),
         "matrix": unk(v.get("color_space")), "primaries": unk(v.get("color_primaries")),

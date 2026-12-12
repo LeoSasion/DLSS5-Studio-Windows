@@ -1,5 +1,7 @@
 # DLSS Studio native renderer protocol 2
 
+The capability field `video_nr_cache_version` identifies the on-disk model prediction cache. Version 3 validates per-frame SHA-256 digests and supports shorter temporal prefixes. Require a matching engine build manifest when packaging.
+
 The Studio invokes this renderer directly for images and through `app/nr_video.py` for video. Query `video2dlssnr.exe --nr-capabilities` before using optional protocol features. A matched DLL is not proof that NGX evaluation works on a particular GPU or driver.
 
 Build the renderer and its matching forwarder with:
@@ -80,3 +82,8 @@ Scene initialization resets history without starting the weak-cut debounce windo
 This revision was exercised on an NVIDIA RTX PRO 6000 Blackwell Workstation Edition, driver 591.86, signed NR 310.9.16.0, preset 2. Actual image/video NR, full/scaled GPU post paths, FP16 cache replay, FPS cache invalidation, RGBA8/16 passthrough (including truncated input rejection), PQ/HLG and LK execution passed. A 4-frame cache replay produced the same raw output SHA-256 as its fresh render. Full-frame HDR protection differed from the original by at most 1 LSB for PQ and 0 for HLG in the synthetic 16-bit fixture. These are functional and precision checks on short fixtures, not a general image-quality score or cross-GPU benchmark.
 
 The isolated desktop E2E also passed real upload, render/download, synchronized source/result playback, current-frame capture, clip offsets, narrow-window layout, 4K landscape/portrait *preview layout*, themes, history/presets, polling/submission recovery and service cleanup after close. The 4K preview checks do not represent a long 4K NR export test. NVIDIA VSR remains disabled without the official SDK.
+
+
+### Performance counters for the ordered video pipeline
+
+The optional `stage_ms.cache_write` counter measures the CPU work to hash and write prediction records. It can overlap GPU rendering. The `readback` counter now includes the wait for the NR command and copy when they share a submission. Use `gpu_stage_ms.nr` to compare the actual GPU work and `wall_ms` for elapsed time. Stage counters must not be summed. Cache format 3, record order, payload identity and the completion check remain unchanged.

@@ -8,6 +8,7 @@ import bisect
 import json
 import os
 import shutil
+import stat
 import uuid
 from pathlib import Path
 
@@ -147,8 +148,8 @@ def model_stage_key(settings, item, runtime):
 
 def regular(path):
     path = Path(path)
-    stat = path.lstat()
-    return not path.is_symlink() and not (getattr(stat, "st_file_attributes", 0) & 0x400)
+    info = path.lstat()
+    return not stat.S_ISLNK(info.st_mode) and not (getattr(info, "st_file_attributes", 0) & 0x400)
 
 
 def owned_path(root, relative):
@@ -167,19 +168,35 @@ def owned_path(root, relative):
     return target
 
 
-def link_or_copy(source, target):
+def link_or_copy(source, target, check=None):
     source, target = Path(source), Path(target)
     if not source.is_file() or not regular(source):
         raise ValueError("缓存不是普通文件")
     target.parent.mkdir(parents=True, exist_ok=True)
+    if check:
+        check()
     target.unlink(missing_ok=True)
     try:
         os.link(source, target)
     except OSError:
-        shutil.copy2(source, target)
+        if check is None:
+            shutil.copy2(source, target)
+            return
+        # Hard links may be unavailable on a removable or network volume.
+        # Never expose a partial copy if the user cancels mid-file.
+        partial = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            with source.open("rb") as src, partial.open("xb") as dest:
+                for block in iter(lambda: src.read(4 * 1024**2), b""):
+                    check()
+                    dest.write(block)
+            shutil.copystat(source, partial)
+            partial.replace(target)
+        finally:
+            partial.unlink(missing_ok=True)
 
 
-def clone_result(job, folder):
+def clone_result(job, folder, check=None):
     """Return job-owned paths. No cache record ever references a foreign folder."""
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
@@ -197,13 +214,13 @@ def clone_result(job, folder):
             continue
         if source not in copied:
             target = folder / source.name
-            link_or_copy(source, target)
+            link_or_copy(source, target, check)
             copied[source] = target
         paths[key] = str(copied[source])
     return paths
 
 
-def clone_timeline(root, source_id, target_id):
+def clone_timeline(root, source_id, target_id, check=None):
     """Give a reused video its own immutable PTS maps, without following links.
 
     Older results may have no maps. Leave any existing destination untouched
@@ -221,7 +238,7 @@ def clone_timeline(root, source_id, target_id):
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
             staged = owned_path(root, f"{target_id}/work/.{name}.{uuid.uuid4().hex}.tmp")
-            link_or_copy(source, staged)
+            link_or_copy(source, staged, check)
             staged.replace(target)
             copied.append(name)
         except (OSError, ValueError):
@@ -235,18 +252,31 @@ def clone_timeline(root, source_id, target_id):
     return copied
 
 
-def valid_result(job):
+def valid_result(job, check=None):
     path = Path(job.get("result_path", ""))
     try:
         if job.get("status") != "done" or not path.is_file() or not regular(path) or path.stat().st_size == 0:
             return False
         stat = path.stat()
         unchanged = job.get("result_stat") == [stat.st_size, stat.st_mtime_ns]
-        if not unchanged and job.get("result_sha256") and digest_file(path) != job["result_sha256"]:
+        if not unchanged and job.get("result_sha256") and digest_file(path, check=check) != job["result_sha256"]:
             return False
         return True
     except (OSError, ValueError):
         return False
+
+
+def _flat_segments(work):
+    """One fresh directory enumeration, never a cross-request validity cache."""
+    with os.scandir(work) as entries:
+        files = set()
+        for entry in entries:
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            if os.name == "nt" and entry.stat(follow_symlinks=False).st_file_attributes & 0x400:
+                continue
+            files.add(entry.name)
+        return files
 
 
 def checkpoint_coverage(work):
@@ -255,10 +285,24 @@ def checkpoint_coverage(work):
     try:
         value = json.loads((work / "checkpoint.json").read_text(encoding="utf-8"))
         spans = []
-        for segment in value.get("segments", []):
-            path = (work / segment["path"]).resolve()
-            if not path.is_relative_to(work) or not path.is_file() or not regular(path) or not segment.get("completed"):
+        segments = value.get("segments", [])
+        # New checkpoints store sibling files. Avoid opening every segment just
+        # to query its attributes. Nested paths from old checkpoints still need
+        # the full ownership check (including ancestor junctions).
+        siblings = _flat_segments(work) if segments else set()
+        for segment in segments:
+            if not segment.get("completed"):
                 continue
+            name = segment["path"]
+            if name not in siblings:
+                # Older indexes can contain nested names. A fresh ownership
+                # check also covers Windows case variations.
+                try:
+                    path = owned_path(work, name)
+                    if not path.is_file() or not regular(path):
+                        continue
+                except (OSError, ValueError):
+                    continue
             start, end = float(segment["start"]), float(segment["end"])
             if 0 <= start < end:
                 spans.append({"start": start, "end": end, "source_start": segment.get("source_start", start),
@@ -266,7 +310,7 @@ def checkpoint_coverage(work):
         return {"render_key": value.get("application_render_key") or value.get("render_key"), "ranges": spans,
                 "duration": value.get("duration", 0), "total_frames": value.get("total_frames", 0),
                 "metrics": value.get("metrics", {})}
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return {"ranges": []}
 
 
@@ -304,21 +348,24 @@ def timeline_window(work, time, count=5):
             "exact": len(source) == len(result) and value.get("timing", "preserve") == "preserve"}
 
 
-def clone_work(source, target, render_key):
-    """Copy a validated checkpoint and immutable payloads, never pause markers."""
+def clone_work(source, target, render_key, check=None):
+    """Stage candidates only. The consumer validates their hashes before use."""
     source, target = Path(source).resolve(), Path(target).resolve()
     if source == target:
         return False
     try:
-        checkpoint = json.loads((source / "checkpoint.json").read_text(encoding="utf-8"))
+        checkpoint = json.loads(owned_path(source, "checkpoint.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        return False
+    if not isinstance(checkpoint, dict) or not isinstance(checkpoint.get("segments"), list):
         return False
     if (checkpoint.get("application_render_key") or checkpoint.get("render_key")) != render_key:
         return False
     committed = []
-    verified = CheckpointDigests(digest_file)
     for segment in checkpoint.get("segments", []):
-        if not segment.get("completed") or not segment.get("sha256"):
+        if check:
+            check()
+        if not isinstance(segment, dict) or not segment.get("completed") or not segment.get("sha256"):
             continue
         try:
             payloads = [(segment["path"], segment["sha256"])]
@@ -326,18 +373,16 @@ def clone_work(source, target, render_key):
                 payloads.append((segment["raw_path"], segment.get("raw_sha256")))
             checked = []
             for relative, expected in payloads:
-                original = (source / relative).resolve()
-                destination = (target / relative).resolve()
-                if not original.is_relative_to(source) or not destination.is_relative_to(target) or not regular(original):
-                    raise ValueError("分段缓存路径无效")
-                if verified(original) != expected:
-                    raise ValueError("分段缓存校验失败")
-                checked.append((original, destination, expected))
-            for original, destination, expected in checked:
-                if not destination.exists() or verified(destination) != expected:
-                    link_or_copy(original, destination)
+                original = owned_path(source, relative)
+                destination = owned_path(target, relative)
+                if not original.is_file() or not isinstance(expected, str) or len(expected) != 64:
+                    raise ValueError("分段缓存信息无效")
+                checked.append((original, destination))
+            for original, destination in checked:
+                if not destination.exists() or not original.samefile(destination):
+                    link_or_copy(original, destination, check)
             committed.append(segment)
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, TypeError):
             continue
     if not committed:
         return False
@@ -347,14 +392,16 @@ def clone_work(source, target, render_key):
     for name in ("timeline.json", "frame-map.json"):
         original = source / name
         if original.is_file() and regular(original):
-            link_or_copy(original, target / name)
-    temp = target / "checkpoint.tmp"
+            link_or_copy(original, target / name, check)
+    if check:
+        check()
+    temp = target / f"checkpoint.{uuid.uuid4().hex}.tmp"
     temp.write_text(json.dumps(checkpoint, ensure_ascii=False, sort_keys=True), encoding="utf-8")
     temp.replace(target / "checkpoint.json")
     return True
 
 
-def clone_neural_cache(source, target):
+def clone_neural_cache(source, target, check=None):
     """Raw NR caches verify their model key, per-frame input and payload in C++."""
     source, target = Path(source).resolve(), Path(target).resolve()
     original_root = source / "nr"
@@ -367,11 +414,11 @@ def clone_neural_cache(source, target):
                 continue
             original = segment / "model.nrvc"
             if original.is_file() and regular(original):
-                link_or_copy(original, target / original.relative_to(source))
+                link_or_copy(original, target / original.relative_to(source), check)
                 copied = True
         except OSError:
             continue
     original = source / "timeline.json"
     if copied and original.is_file() and regular(original):
-        link_or_copy(original, target / original.name)
+        link_or_copy(original, target / original.name, check)
     return copied

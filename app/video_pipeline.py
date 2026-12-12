@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import bisect
 import copy
+from concurrent.futures import ThreadPoolExecutor
 import errno
 from fractions import Fraction
+from functools import lru_cache
 import hashlib
+from itertools import pairwise
 import json
 import math
 import os
@@ -28,6 +31,7 @@ import uuid
 import nr_video as nv
 import nvidia_video
 from process_runner import FFMPEG_PROGRESS_ARGS, FFmpegProgress
+from runtime_identity import RuntimeIdentity, digest_json
 from studio_cache import CheckpointDigests
 
 PIPELINE_VERSION = "studio-video-pts16-v4b-overlap"
@@ -42,14 +46,60 @@ def digest(path, progress=None):
     value = hashlib.sha256()
     total=Path(path).stat().st_size
     processed,last=0,time.monotonic()
+    block = memoryview(bytearray(min(4 * 1024**2, max(1, total))))
     with Path(path).open("rb") as source:
-        for block in iter(lambda: source.read(4 * 1024 * 1024), b""):
-            value.update(block)
-            processed+=len(block)
+        while size := source.readinto(block):
+            value.update(block[:size])
+            processed+=size
             if progress and time.monotonic()-last>=1:
                 progress(processed,total)
                 last=time.monotonic()
     return value.hexdigest()
+
+
+def checkpoint_reader():
+    """Report progress both for a single large file and many small segments."""
+    last = 0.0
+
+    def report(done, total):
+        nonlocal last
+        now = time.monotonic()
+        if now - last >= 1:
+            emit("NRINFO", {"phase": "checkpoint_hash", "bytes": done, "total_bytes": total})
+            last = now
+
+    def read(path):
+        report(0, path.stat().st_size)
+        return digest(path, progress=report)
+
+    return CheckpointDigests(read)
+
+
+def cli_runtime_identity(args):
+    """Match the native search locations when Studio hasn't supplied its identity."""
+    from gpu_runtime import enumerate_adapters
+
+    engine_dir = Path(args.exe).resolve().parent
+    dll_dir = Path(args.dll_dir or engine_dir).resolve()
+    identity = RuntimeIdentity(engine_dir.parent)
+    adapters = [a for a in enumerate_adapters() if not a["software"]
+                and (args.adapter < 0 or args.adapter == a["index"])]
+    if not adapters or not all(a.get("luid") for a in adapters):
+        raise ValueError("无法确认渲染显卡。")
+    # Bind default adapter selection to the ordered DXGI list, not a CUDA index.
+    required = [dll_dir / "nvngx_dlssnr.dll", engine_dir / "nvngx.dll_dlssnr.dll",
+                *identity.driver_paths, Path(__file__), Path(nv.__file__)]
+    search = dict.fromkeys((dll_dir, engine_dir, engine_dir.parent, engine_dir.parent.parent, Path.cwd()))
+    for name in ("nvngx_dlss.dll", "nvngx_vsr.dll", "nvofapi64.dll"):
+        for folder in search:
+            if (folder / name).is_file():
+                required.append(folder / name)
+    files = [identity.file(path) for path in required]
+    models = identity.models()
+    if not models["stable"] or not all(f.get("sha256") and f.get("bytes") for f in files):
+        raise ValueError("运行组件或模型配置暂时无法确认。")
+    return digest_json({"components": files, "models": models["digest"], "adapters": adapters,
+                        "adapter": args.adapter, "luid": args._gpu_luid})
 
 
 def atomic_json(path, value):
@@ -62,7 +112,7 @@ def atomic_json(path, value):
     try:
         with temporary.open("x", encoding="utf-8") as target:
             owned = True
-            json.dump(value, target, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            target.write(json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False))
             target.flush()
             os.fsync(target.fileno())
         for attempt in range(len(_REPLACE_RETRY_DELAYS) + 1):
@@ -103,8 +153,8 @@ def checked(command, **kwargs):
 
 
 def probe_checkpoint(ffprobe, path):
-    # ffprobe defaults to one decoder thread. Slice workers avoid buffering several full RGB frames.
-    result = checked([ffprobe, "-v", "error", "-threads", str(min(8, os.cpu_count() or 1)),
+    # Slice workers decode each frame in parallel without buffering several full RGB frames.
+    result = checked([ffprobe, "-v", "error", "-threads", str(min(12, os.cpu_count() or 1)),
                       "-thread_type", "slice", "-count_frames", "-select_streams", "v:0",
                       "-show_entries", "stream=width,height,nb_read_frames,pix_fmt", "-of", "json", str(path)])
     if result.stderr:
@@ -153,13 +203,13 @@ def timeline_payload(timeline, source_hash, probe_hash):
 def read_timeline_cache(path, source_hash, probe_hash):
     try:
         saved=json.loads(Path(path).read_text(encoding="utf-8"))
-        if saved.get("version")!=1 or saved.get("source_sha256")!=source_hash or saved.get("ffprobe_sha256")!=probe_hash:
+        if not isinstance(saved, dict) or saved.get("version")!=1 or saved.get("source_sha256")!=source_hash or saved.get("ffprobe_sha256")!=probe_hash:
             return None
         timeline=saved["timeline"]
         points=timeline["pts"]
         if not points or not isinstance(points,list) or any(not isinstance(p,(int,float)) or not math.isfinite(p) for p in points):
             return None
-        if any(b<=a for a,b in zip(points,points[1:])) or not math.isfinite(timeline["end"]) or timeline["end"]<=points[-1] or not math.isfinite(timeline["origin"]):
+        if any(b<=a for a,b in pairwise(points)) or not math.isfinite(timeline["end"]) or timeline["end"]<=points[-1] or not math.isfinite(timeline["origin"]):
             return None
         if timeline_payload(timeline,source_hash,probe_hash)["timeline_sha256"]!=saved.get("timeline_sha256"):
             return None
@@ -168,12 +218,22 @@ def read_timeline_cache(path, source_hash, probe_hash):
         return None
 
 
-def source_timeline(ffprobe, path, src):
+def source_timeline(ffprobe, path, src, *, report=True):
     """Stream timestamps from ffprobe, without retaining a full frame JSON tree."""
-    command = [ffprobe, "-v", "error", "-select_streams", str(src.get("video_index",0)), "-show_frames",
+    # Decode every frame for presentation order, including reordered B-frames.
+    # Skip deblocking only on the disposable timestamp scan, never on export.
+    decode = ["-threads", str(min(12, os.cpu_count() or 1))]
+    if src.get("video_codec") in {"h264", "hevc"}:
+        decode += ["-skip_loop_filter", "all"]
+    elif src.get("video_codec") == "ffv1":
+        decode += ["-thread_type", "slice"]
+    command = [ffprobe, "-v", "error", *decode, "-select_streams", str(src.get("video_index",0)), "-show_frames",
                "-show_entries", "frame=best_effort_timestamp_time,duration_time,pkt_duration_time",
                "-of", "compact=p=0:nk=0", str(path)]
-    times, durations = [], []
+    times = []
+    # Browser media time and FFmpeg -ss are relative to the container start,
+    # not necessarily the first video frame (audio can begin earlier).
+    origin = src.get("format_start_time")
     last_report=time.monotonic()
     with tempfile.TemporaryFile() as errors:
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=errors,
@@ -187,14 +247,14 @@ def source_timeline(ffprobe, path, src):
                     continue
                 if not math.isfinite(stamp):
                     continue
-                duration = fields.get("duration_time") or fields.get("pkt_duration_time") or "0"
-                try:
-                    duration = max(0.0, float(duration))
-                except ValueError:
-                    duration = 0.0
-                times.append(stamp)
-                durations.append(duration)
-                if time.monotonic()-last_report>=1:
+                if origin is None:
+                    origin = stamp
+                relative = round(stamp - origin, 6)
+                if times and relative <= times[-1]:
+                    raise ValueError("视频帧时间戳不递增，请先修复时间戳或转换为固定帧率视频。")
+                times.append(relative)
+                last_fields = fields
+                if report and time.monotonic()-last_report>=1:
                     emit("NRINFO",{"phase":"timeline_scan","frames_scanned":len(times),
                                     "source_seconds":round(stamp-src.get("format_start_time",0),3)})
                     last_report=time.monotonic()
@@ -209,18 +269,64 @@ def source_timeline(ffprobe, path, src):
                 process.wait()
     if not times:
         raise ValueError("视频没有可读取的呈现时间戳。")
-    # Browser media time and FFmpeg -ss are relative to the container start,
-    # not necessarily the first video frame (audio can begin earlier).
-    origin = src.get("format_start_time",times[0])
-    times = [round(t - origin, 6) for t in times]
-    if any(b <= a for a, b in zip(times, times[1:])):
-        raise ValueError("视频帧时间戳不递增，请先修复时间戳或转换为固定帧率视频。")
-    last_duration = durations[-1] or (times[-1] - times[-2] if len(times) > 1 else 1 / src["fps"])
+    try:
+        duration = max(0.0, float(last_fields.get("duration_time") or last_fields.get("pkt_duration_time") or "0"))
+    except ValueError:
+        duration = 0.0
+    last_duration = duration or (times[-1] - times[-2] if len(times) > 1 else 1 / src["fps"])
     # Some demuxers store the final packet's nominal duration even for VFR. The
     # stream's declared endpoint is useful only when it actually follows the frame.
     declared = src.get("stream_duration", 0)+max(0,src.get("start_time",origin)-origin) if src.get("stream_duration",0) else 0
     end = declared if times[-1] < declared <= times[-1] + max(1.0, last_duration * 4) else times[-1] + last_duration
     return {"pts": times, "end": round(end, 6), "origin": origin}
+
+
+@lru_cache(maxsize=16)
+def _timeline_lock(path):
+    return threading.Lock()
+
+
+@lru_cache(maxsize=2)
+def _source_points(path, source_stamp, source_hash, ffprobe, probe_stamp, write_cache):
+    """Read or build one validated map per file identity, independent of exports."""
+    source_hash = source_hash or digest(path)
+    probe_hash = digest(ffprobe)
+    sidecar = owned_timeline_path(path)
+    if sidecar is not None:
+        timeline = read_timeline_cache(sidecar, source_hash, probe_hash)
+        if timeline is not None:
+            return timeline
+    timeline = source_timeline(ffprobe, path, nv.probe(ffprobe, str(path)), report=False)
+    if CheckpointDigests.stamp(path) != source_stamp or CheckpointDigests.stamp(ffprobe) != probe_stamp:
+        raise OSError("读取时间轴时源视频或媒体工具已改变。")
+    if write_cache and sidecar is not None:
+        try:
+            atomic_json(sidecar, timeline_payload(timeline, source_hash, probe_hash))
+        except OSError:
+            pass  # A read-only upload can still be inspected.
+    return timeline
+
+
+def source_timeline_window(item, time, count=21, *, write_cache=True):
+    """Return at most 21 original PTS, even before a first render exists."""
+    if not math.isfinite(time):
+        raise ValueError("时间点无效。")
+    tool = nv.find_tool("ffprobe")
+    if not tool:
+        raise ValueError("缺少 ffprobe，无法读取视频时间轴。")
+    path, ffprobe = Path(item["path"]), Path(tool)
+    with _timeline_lock(path):
+        stamp = CheckpointDigests.stamp(path)
+        known = item.get("source_sha256") if item.get("fingerprint_stat") == list(stamp[2:4]) else None
+        timeline = _source_points(path, stamp, known, ffprobe, CheckpointDigests.stamp(ffprobe), write_cache)
+    pts = timeline["pts"]
+    at = min(len(pts) - 1, bisect.bisect_left(pts, time))
+    if at and abs(pts[at - 1] - time) <= abs(pts[at] - time):
+        at -= 1
+    count = min(21, max(1, count))
+    first = max(0, min(at - count // 2, len(pts) - count))
+    return {"frames": [{"index": i, "source_time": pts[i]} for i in range(first, min(len(pts), first + count))],
+            "index": at, "exact": True, "total_frames": len(pts), "duration": timeline["end"]}
 
 
 def plan_segments(timeline, start, duration, seconds, warmup, frame_cap=0):
@@ -368,7 +474,14 @@ def monitor_pipeline(commands, total, offset, warm, overall, args, interpolation
                 raise RuntimeError("视频处理阶段失败：\n" + "\n".join(logs)[-5000:])
             if time.monotonic() - last_activity[0] > args.stall_timeout:
                 raise RuntimeError("视频处理长时间没有进展，已停止本段；已完成片段可继续使用。")
-            time.sleep(0.05)
+            # Let the last live process wake the supervisor immediately. On
+            # Windows this is a timed handle wait, not a polling sleep.
+            waiting = next((p for p in reversed(processes) if p.returncode is None), None)
+            if waiting is not None:
+                try:
+                    waiting.wait(timeout=.05)
+                except subprocess.TimeoutExpired:
+                    pass
         for thread in threads:
             thread.join(timeout=5)
         codes = [process.wait() for process in processes]
@@ -409,34 +522,30 @@ def validate_segment(ffprobe, path, frames, dimensions, raw_pixel):
     return record["pix_fmt"]
 
 
-def resolve_seam(segment, previous, timeline, work, ffmpeg, raw_pixel, src, verified=digest, *, compact=None, ffprobe=None):
+def prediction_path(work, previous, verified):
+    previous_raw = (work / previous.get("raw_path", previous["path"])).resolve()
+    if (previous_raw.parent != work or not previous_raw.is_file()
+            or verified(previous_raw) != previous.get("raw_sha256", previous["sha256"])):
+        raise RuntimeError("上一片段的接缝上下文已损坏，请重新处理该片段。")
+    return previous_raw
+
+
+def seam_graph(segment, previous, timeline, raw_pixel, compact, fade, current):
     """Blend two predictions of the SAME source frames, never adjacent times.
 
     A previous segment keeps a short forward prediction. At a join its first
     prediction continues the old NR history, then fades to the new NR history.
     This removes a hard reset jump without pretending to serialize NGX state.
     """
-    started=time.monotonic()
-    fade = min(segment["frames"], prediction_frames(previous)) if previous else 0
-    if not fade:
-        return {**segment, "seam_frames": 0, "seam_wall_ms": 0.0, "seam_source_sha256": None}
-    raw=work/segment["path"]
-    target=work/f"resolved-{segment['index']:06d}.nut"
-    partial=target.with_suffix(".partial.nut")
-    command=[ffmpeg,"-y","-v","error","-i",str(raw)]
     # Older checkpoints store the prediction after the visible frames in one file.
     raw_start = previous.get("raw_start", previous["frames"])
-    previous_raw=(work/previous.get("raw_path",previous["path"])).resolve()
-    if previous_raw.parent!=work or not previous_raw.is_file() or verified(previous_raw)!=previous.get("raw_sha256",previous["sha256"]):
-        raise RuntimeError("上一片段的接缝上下文已损坏，请重新处理该片段。")
-    command += ["-i",str(previous_raw)]
     has_rest=segment["frames"]>fade
     graph=(f"[1:v:0]trim=start_frame={raw_start}:end_frame={raw_start+fade},setpts=PTS-STARTPTS,format=gbrap16le[old];")
     if has_rest:
-        graph += "[0:v:0]split=2[headsrc][restsrc];"
+        graph += f"{current}split=2[headsrc][restsrc];"
         graph += f"[headsrc]trim=end_frame={fade},setpts=PTS-STARTPTS,format=gbrap16le[new];"
     else:
-        graph += f"[0:v:0]trim=end_frame={fade},setpts=PTS-STARTPTS,format=gbrap16le[new];"
+        graph += f"{current}trim=end_frame={fade},setpts=PTS-STARTPTS,format=gbrap16le[new];"
     # First frame keeps continuous old-history prediction; last frame is
     # entirely the new prediction. Identical predictions remain identical.
     # blend's N is one-based in the bundled FFmpeg; clamp both endpoints.
@@ -452,7 +561,20 @@ def resolve_seam(segment, previous, timeline, work, ffmpeg, raw_pixel, src, veri
     graph += f"[{label}]settb=1/1000000,setpts='{pts_expression(local_times)}',format={raw_pixel if raw_pixel=='rgba64le' else 'bgra'}"
     if compact:
         graph += "," + compact_filters(raw_pixel, compact)
-    graph += "[resolved]"
+    return graph + "[resolved]"
+
+
+def resolve_seam(segment, previous, timeline, work, ffmpeg, raw_pixel, src, verified=digest, *, compact=None, ffprobe=None):
+    """Resolve a pre-existing raw segment; new renders blend before FFV1 encoding."""
+    started=time.monotonic()
+    fade = min(segment["frames"], prediction_frames(previous)) if previous else 0
+    if not fade:
+        return {**segment, "seam_frames": 0, "seam_wall_ms": 0.0, "seam_source_sha256": None}
+    raw=work/segment["path"]
+    target=work/f"resolved-{segment['index']:06d}.nut"
+    partial=target.with_suffix(".partial.nut")
+    command=[ffmpeg,"-y","-v","error","-i",str(raw),"-i",str(prediction_path(work, previous, verified))]
+    graph = seam_graph(segment, previous, timeline, raw_pixel, compact, fade, "[0:v:0]")
     script=work/f"resolved-{segment['index']:06d}.filter"
     script.write_text(graph,encoding="utf-8")
     command += ["-/filter_complex",str(script),"-map","[resolved]","-fps_mode","passthrough","-enc_time_base","1/1000000",
@@ -486,10 +608,10 @@ def vfx_command(args, effect, raw_pixel, dimensions, target=(), source_fps=None)
 
 def require_render_space(work, segment, previous, raw_pixel, dimensions, compact=None):
     stored = segment["render_stop"] - segment["first"]
-    blends = previous is not None and prediction_frames(previous) > 0
     visible = segment["frames"]
-    # Compact visible frames and native seam buffers can coexist while writing.
-    native_pixels = dimensions[0] * dimensions[1] * (stored - visible + visible * blends)
+    # The outgoing prediction is native. The incoming blend no longer needs a
+    # second complete, unblended segment on disk.
+    native_pixels = dimensions[0] * dimensions[1] * (stored - visible)
     width, height = compact or dimensions
     raw_bytes = (native_pixels + width * height * visible) * (8 if raw_pixel == "rgba64le" else 4)
     reserve = max(512 * 1024**2, min(shutil.disk_usage(work).total // 10, 2 * 1024**3))
@@ -516,7 +638,7 @@ def render_segment(args, src, timeline, segment, work, ffmpeg, ffprobe, raw_pixe
     count = segment["render_stop"] - segment["warm_first"]
     stored_frames = segment["render_stop"] - segment["first"]
     lookahead = stored_frames - segment["frames"]
-    blends = previous is not None and prediction_frames(previous) > 0
+    fade = min(segment["frames"], prediction_frames(previous)) if previous else 0
     tags = nv.colour_tags(src)
     setp = f"setparams=colorspace={tags[0]}:color_primaries={tags[1]}:color_trc={tags[2]}"
     work_primary=working_primaries(src)
@@ -548,8 +670,25 @@ def render_segment(args, src, timeline, segment, work, ffmpeg, ffprobe, raw_pixe
               "-s", f"{dimensions[0]}x{dimensions[1]}", "-framerate", src["rate"], "-i", "-"]
     ffv1 = ["-fps_mode", "passthrough", "-enc_time_base", "1/1000000", "-c:v", "ffv1",
             "-level", "3", "-coder", "1", "-context", "1", "-g", "1", "-slicecrc", "1"]
-    visible_size = compact if compact and not blends else dimensions
-    if visible_size != dimensions and tail_partial is not None:
+    visible_size = compact or dimensions
+    if fade:
+        # Blend the incoming predictions in the raw encode graph. Keep the
+        # outgoing tail native and untouched for the following segment.
+        target = work / f"resolved-{segment['index']:06d}.nut"
+        partial = target.with_suffix(".partial.nut")
+        encode += ["-i", str(prediction_path(work, previous, verified))]
+        graph = "[0:v]" + ",".join(filters)
+        if tail_partial is not None:
+            graph += (",split[visible][tail];"
+                      f"[tail]trim=start_frame={segment['frames']},setpts=PTS-STARTPTS[native];")
+        else:
+            graph += "[visible];"
+        graph += seam_graph(segment, previous, timeline, raw_pixel, compact, fade, "[visible]")
+        script.write_text(graph, encoding="utf-8")
+        encode += ["-/filter_complex", str(script), "-map", "[resolved]", *ffv1, "-f", "nut", str(partial)]
+        if tail_partial is not None:
+            encode += ["-map", "[native]", *ffv1, "-f", "nut", str(tail_partial)]
+    elif visible_size != dimensions and tail_partial is not None:
         graph = ("[0:v]" + ",".join(filters) + "[prepared];[prepared]split[visible][tail];"
                  f"[visible]trim=end_frame={segment['frames']},{compact_filters(raw_pixel, visible_size)}[small];"
                  f"[tail]trim=start_frame={segment['frames']},setpts=PTS-STARTPTS[native]")
@@ -582,8 +721,8 @@ def render_segment(args, src, timeline, segment, work, ffmpeg, ffprobe, raw_pixe
             for path, _ in parts:
                 path.unlink(missing_ok=True)
             try:
-                metrics = monitor_pipeline(commands, segment["frames"], sum(s["frames"] for s in overall[:segment["index"]]),
-                                           warm, sum(s["frames"] for s in overall), args)
+                metrics = monitor_pipeline(commands, segment["frames"], segment["first"] - overall[0]["first"],
+                                           warm, overall[-1]["stop"] - overall[0]["first"], args)
                 break
             except RuntimeError as exc:
                 if attempt or "NR cache identity mismatch" not in str(exc):
@@ -600,13 +739,13 @@ def render_segment(args, src, timeline, segment, work, ffmpeg, ffprobe, raw_pixe
         fmt = validate_segment(ffprobe, partial, segment["frames"], visible_size, raw_pixel)
         if tail_partial is not None:
             validate_segment(ffprobe, tail_partial, lookahead, dimensions, raw_pixel)
-        rendered = {**segment, "path": partial.name, "stored_frames": stored_frames, "completed": True,
-                    "metrics": metrics, "pixel_format": fmt}
-        resolved = resolve_seam(rendered, previous, timeline, work, ffmpeg, raw_pixel, src, verified,
-                                compact=compact, ffprobe=ffprobe)
-        if not resolved["seam_frames"]:
-            partial.replace(target)
-            resolved.update(path=target.name, sha256=digest(target), bytes=target.stat().st_size)
+        partial.replace(target)
+        resolved = {**segment, "path": target.name, "stored_frames": stored_frames, "completed": True,
+                    "metrics": metrics, "pixel_format": fmt, "sha256": digest(target), "bytes": target.stat().st_size,
+                    "seam_frames": fade, "seam_wall_ms": 0.0,
+                    "seam_source_sha256": previous.get("raw_sha256", previous["sha256"]) if fade else None}
+        if fade:
+            metrics["seam_in_checkpoint_encode"] = True
         if tail_partial is not None:
             tail = target.with_name(f"tail-{segment['index']:06d}.nut")
             tail_partial.replace(tail)
@@ -649,7 +788,8 @@ def media_args(src, ext, args, start, duration):
         flags = nv.audio_args(src, ext, args.audio, args.audio_bitrate)
         if streams and flags[-2:] == ["-c:a", "copy"]:
             flags += copied_audio_tail(streams[0], 0)
-        return flags
+        # FFmpeg automatically copies chapters, even with explicit stream maps.
+        return flags + ["-map_chapters", "-1", "-map_metadata", "-1"]
     result = []
     if args.audio == "none":
         result += ["-an"]
@@ -676,7 +816,7 @@ def media_args(src, ext, args, start, duration):
         selected += 1
     if ext == ".mkv":
         result += ["-map", "1:t?", "-c:t", "copy"]
-    result += ["-map_metadata", "1", "-map_chapters", "1"]
+    result += ["-map_metadata", "1"]
     return result
 
 
@@ -736,7 +876,10 @@ def encode_with_progress(command, checkpoint, stall_timeout, pause_file=None):
                 check_encode_pause(pause_file)
                 if time.monotonic()-last[0]>max(300,stall_timeout):
                     raise RuntimeError("视频编码长时间没有输出进展；增强片段已保留，可更换编码后继续导出。")
-                time.sleep(.1)
+                try:
+                    process.wait(timeout=.1)
+                except subprocess.TimeoutExpired:
+                    pass
             reader.join(timeout=5)
             if process.returncode:
                 errors.seek(0)
@@ -898,6 +1041,10 @@ def export_video_attempt(args, src, checkpoint, work, ffmpeg, out_dimensions, ex
     rgb = pixel in {"bgr0", "bgra", "rgba64le", "rgb48le", "gbrp16le"}
     if not rgb:
         filters.append(f"scale=out_color_matrix={tags[0]}:out_range=tv:flags={nv.SWS}")
+    if src.get("sample_aspect_ratio", "1:1") != "1:1":
+        # Raw RGB has no pixel aspect metadata. Restore the rotated source's
+        # display aspect after all scaling, including rounded/even output sizes.
+        filters.append("setdar=dar=" + src["display_aspect_ratio"].replace(":", "/") + ":max=65535")
     filters += [f"format={pixel}", f"setparams=colorspace={'gbr' if rgb else tags[0]}:color_primaries={tags[1]}:color_trc={tags[2]}:range={'pc' if rgb else 'tv'}"]
     duration = checkpoint["duration"]
     command = [ffmpeg, "-y", "-v", "error", *master,
@@ -979,9 +1126,18 @@ def run_pipeline(args):
         work = Path(args.work_dir or temporary.name).resolve()
         work.mkdir(parents=True, exist_ok=True)
         started = time.monotonic()
-        source_hash = digest(args.inp,progress=lambda done,total:emit("NRINFO",{"phase":"source_hash","bytes":done,"total_bytes":total}))
-        media_tools={"ffprobe":digest(ffprobe),"ffmpeg":digest(ffmpeg)}
-        src = nv.probe(ffprobe, args.inp)
+        ext = Path(args.out).suffix.lower()
+        if nv.resolve_codec(args.codec) not in nv.CONTAINERS.get(ext, ()):
+            raise ValueError("所选编码与输出容器不兼容。")
+        # Exports always use a fresh probe and full SHA-256 checks. Run tool
+        # hashing alongside the source probe and source hash.
+        with ThreadPoolExecutor(max_workers=2) as hashes:
+            tools = {"ffprobe": hashes.submit(digest, ffprobe), "ffmpeg": hashes.submit(digest, ffmpeg)}
+            src = nv.probe(ffprobe, args.inp, cache=False)
+            nv.validate_audio(ext[1:], args.audio, [s.get("codec_name") for s in src.get("audio_streams", [])],
+                              args.preserve_media)
+            source_hash = digest(args.inp,progress=lambda done,total:emit("NRINFO",{"phase":"source_hash","bytes":done,"total_bytes":total}))
+            media_tools = {name: future.result() for name, future in tools.items()}
         probe_ms = (time.monotonic() - started) * 1000
         if args.start < 0 or args.start >= src["duration"] or args.duration < 0 or args.duration and args.start + args.duration > src["duration"] + .001:
             raise ValueError("视频选区超出素材范围。")
@@ -1017,33 +1173,41 @@ def run_pipeline(args):
             signature["upscale"] = [digest(path) for path in nvidia_video.effect_files("vsr")]
         post_fields={"nr_detail","nr_color","nr_stability","nr_protect","nr_protect_skin","nr_protect_highlights","nr_hdr","nr_cache_key"}
         model_controls={key:value for key,value in vars(args).items() if key.startswith("nr_") and key not in post_fields}
-        if args.nr_cache_key:
+        if args.nr_cache_key and args.render_key:
+            # Studio has verified the selected DLL, GPU and runtime separately.
             args._nr_model_key=args.nr_cache_key
         else:
-            runtime_dll=Path(args.dll_dir or Path(args.exe).parent)/"nvngx_dlssnr.dll"
             try:
-                drivers=checked(["nvidia-smi","--query-gpu=uuid,driver_version","--format=csv,noheader"],timeout=5).stdout.decode("utf-8","replace").strip()
-            except (OSError,RuntimeError,subprocess.SubprocessError):
-                drivers="unavailable"
-            args._nr_model_key=hashlib.sha256(json.dumps({"source":source_hash,"engine":signature["engine_sha256"],
-                    "runtime":digest(runtime_dll) if runtime_dll.is_file() else "unavailable","drivers":drivers,
+                runtime = cli_runtime_identity(args)
+            except (OSError, RuntimeError, ValueError):
+                # An unknown runtime is never interchangeable with a previous
+                # unknown one, including the native pre-composite frame cache.
+                runtime = uuid.uuid4().hex
+                emit("NRINFO", {"message": "无法核实完整运行环境，本次不复用已有的增强段或模型预测。"})
+            signature["cli_runtime"] = runtime
+            args._nr_model_key=digest_json({"source":source_hash,"engine":signature["engine_sha256"],
+                    "runtime":runtime, "cache_key":args.nr_cache_key,
                     "model":model_controls,"pixel_format":raw_pixel,"transfer":transfer,"dimensions":dimensions,
-                    "working_primaries":working_primaries(src),"media_tools":media_tools},sort_keys=True).encode()).hexdigest()
+                    "working_primaries":working_primaries(src),"media_tools":media_tools})
         checkpoint_path, timeline_path = work / "checkpoint.json", work / "timeline.json"
         timeline_started = time.monotonic()
-        timeline = None
-        source_cache=owned_timeline_path(args.inp)
-        for candidate in (source_cache,timeline_path):
-            if candidate is not None:
-                timeline=read_timeline_cache(candidate,source_hash,media_tools["ffprobe"])
-                if timeline is not None:break
+        # A validated job-local timeline is already durable. Don't rewrite
+        # either map or rescan the upload on every pause/resume or re-encode.
+        timeline = read_timeline_cache(timeline_path, source_hash, media_tools["ffprobe"])
         if timeline is None:
-            timeline = source_timeline(ffprobe, args.inp, src)
-        saved=timeline_payload(timeline,source_hash,media_tools["ffprobe"])
-        atomic_json(timeline_path,saved)
-        if source_cache is not None:
-            try:atomic_json(source_cache,saved)
-            except OSError:emit("NRINFO",{"message":"源素材时间轴缓存暂时无法保存，本次处理继续使用已校验时间轴。"})
+            source_cache = owned_timeline_path(args.inp)
+            if source_cache is not None:
+                timeline = read_timeline_cache(source_cache, source_hash, media_tools["ffprobe"])
+            scanned = timeline is None
+            if scanned:
+                timeline = source_timeline(ffprobe, args.inp, src)
+            saved = timeline_payload(timeline, source_hash, media_tools["ffprobe"])
+            atomic_json(timeline_path, saved)
+            if scanned and source_cache is not None:
+                try:
+                    atomic_json(source_cache, saved)
+                except OSError:
+                    emit("NRINFO",{"message":"源素材时间轴缓存暂时无法保存，本次处理继续使用已校验时间轴。"})
         timeline_ms = (time.monotonic() - timeline_started) * 1000
         plan = plan_segments(timeline, args.start, args.duration, args.segment_seconds, args.warmup_frames, args.frames)
         overlap=min(30,max(2,round(src["fps"]*args.seam_seconds))) if args.seam_seconds else 0
@@ -1077,14 +1241,18 @@ def run_pipeline(args):
         relative_times = [round(stamp-checkpoint["source_start"], 6) for stamp in selected_times]
         frame_map = {"version":1, "actual_start":checkpoint["source_start"],
                     "source_pts_origin":timeline["origin"], "source_times":selected_times,
-                    "result_times":delivered_source_times(relative_times, src, args.timing), "timing":args.timing}
+                    "result_times":delivered_source_times(relative_times, src, args.timing, rate if can_interpolate else None),
+                    "timing":args.timing}
         atomic_json(work/"frame-map.json", frame_map)
         checkpoint.update(actual_start=checkpoint["source_start"], source_pts_origin=timeline["origin"], timeline_file="frame-map.json")
         existing = {segment["index"]: segment for segment in checkpoint["segments"]}
         completed, reused, render_ms, reused_indexes = [], 0, 0.0, set()
-        verified = CheckpointDigests(digest)
+        verified = checkpoint_reader()
         for segment in plan:
             previous = existing.get(segment["index"])
+            if previous and args.pause_file and Path(args.pause_file).exists():
+                emit("NRSTATE", {"status": "paused", "completed_frames": sum(s["frames"] for s in completed)})
+                return PAUSED
             valid = (previous and previous.get("completed") and previous.get("frames") == segment["frames"]
                      and previous.get("source_start") == segment["source_start"]
                      and previous.get("source_end") == segment["source_end"])
@@ -1180,7 +1348,9 @@ def run_pipeline(args):
         checkpoint["metrics"]["seam_wall_ms"]=sum(segment.get("seam_wall_ms",0) for segment in completed if segment["index"] not in reused_indexes)
         checkpoint["metrics"].update(engine_gpu_stage_ms=gpu_totals,cached_nr_frames=cached_nr_frames,
                 nr_evaluated_frames=evaluated_nr_frames,bypassed_nr_frames=bypassed_nr_frames,initialization_ms=initialization_ms,
-                engine_timing_note="stage_ms includes synchronization; gpu_stage_ms is native timestamp timing. Counts include pre-roll. Reused final segments do not count as this-run NR work.")
+                engine_timing_note=("stage_ms includes synchronization; gpu_stage_ms is native timestamp timing. "
+                    "NR cache writes may overlap frame work; cached-frame readback includes GPU wait. "
+                    "Counts include pre-roll. Reused final segments do not count as this-run NR work."))
         checkpoint["metrics"]["total_wall_ms"] = (time.monotonic() - started) * 1000
         checkpoint["output"] = {"codec": actual_codec, "timing": args.timing, "bytes": Path(args.out).stat().st_size}
         if args._vsr:
@@ -1193,9 +1363,6 @@ def run_pipeline(args):
         if actual_codec != nv.resolve_codec(args.codec):
             checkpoint["output"]["requested_codec"] = nv.resolve_codec(args.codec)
         checkpoint["output"]["hdr_mode"]="sdr_tonemapped" if transfer!="sdr" and actual_codec.startswith("h264_") else "static_hdr" if transfer!="sdr" else "sdr"
-        if checkpoint.get("interpolation_rate"):
-            frame_map["result_times"] = delivered_source_times(relative_times, src, args.timing, rate)
-            atomic_json(work/"frame-map.json", frame_map)
         chunks = checkpoint.pop("interpolation_chunks", [])
         atomic_json(checkpoint_path, checkpoint)
         if chunks:

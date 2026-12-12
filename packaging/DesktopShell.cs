@@ -125,7 +125,7 @@ internal sealed class DesktopShell : Form {
     readonly CaptionButton loadingMaximize = new CaptionButton("maximize");
     readonly bool smoke;
     readonly uint activateMessage;
-    bool starting = true, allowClose, smokeStarted, smokeDownloadComplete, documentLoaded, transparentHost, glassMode, maximizedState;
+    bool starting = true, allowClose, closing, smokeStarted, smokeDownloadComplete, documentLoaded, transparentHost, glassMode, maximizedState;
     public int TestResult = 1;
     public DesktopShell(bool test, uint messageId) {
         smoke=test;activateMessage=messageId;
@@ -238,6 +238,7 @@ internal sealed class DesktopShell : Form {
                 if(smoke && !smokeStarted){smokeStarted=true;await SmokeTest();}
             };
             core.ProcessFailed+=(s,e)=>{if(!IsDisposed){message.Text="浏览器组件已退出\n请重新打开 DLSS Studio";loading.Show();}};
+            startup.Token.ThrowIfCancellationRequested();
             core.Navigate(service.Url);
         } catch(OperationCanceledException) { allowClose=true;Close(); }
         catch(Exception ex) {
@@ -289,10 +290,28 @@ internal sealed class DesktopShell : Form {
     }
     void DragWindow(){ReleaseCapture();SendMessage(Handle,0xA1,new IntPtr(2),IntPtr.Zero);}
     void ToggleMaximize(){MaximizedBounds=Screen.FromHandle(Handle).WorkingArea;WindowState=WindowState==FormWindowState.Maximized?FormWindowState.Normal:FormWindowState.Maximized;}
-    void OnClosing(object sender,FormClosingEventArgs e){
+    async void OnClosing(object sender,FormClosingEventArgs e){
         if(allowClose)return;
-        if(starting){e.Cancel=true;startup.Cancel();return;}
-        if(service.Busy() && MessageBox.Show(this,"关闭窗口会中断正在处理的任务，确定关闭？","关闭 DLSS Studio",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)e.Cancel=true;
+        e.Cancel=true;
+        if(closing)return;
+        if(starting && !service.Running){startup.Cancel();return;}
+        closing=true;
+        try{
+            if(service.Running){
+                var busy=await Task.Run(()=>service.Busy());
+                if(busy!=false){
+                    string warning=busy==true?"关闭窗口会中断正在处理的任务。":"暂时无法确认任务状态，关闭窗口可能中断任务。";
+                    if(MessageBox.Show(this,warning+"\n确定关闭？","关闭 DLSS Studio",MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
+                }
+            }
+            if(starting){startup.Cancel();return;}
+            message.Text="正在保存任务状态并关闭服务…";
+            loading.Show();loading.BringToFront();
+            await Task.Run((Action)service.Stop);
+            allowClose=true;
+            Close();
+        } finally {closing=false;}
     }
     protected override void WndProc(ref Message m){
         if((uint)m.Msg==activateMessage){if(WindowState==FormWindowState.Minimized)WindowState=maximizedState?FormWindowState.Maximized:FormWindowState.Normal;Show();Activate();SetForegroundWindow(Handle);return;}
