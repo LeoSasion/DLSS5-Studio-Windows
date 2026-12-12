@@ -2,22 +2,22 @@
 
 面向 Windows 的本地 DLSS 图片与视频增强工作台，提供中文界面、深浅主题和无边框独立窗口。
 
-**[v1.5.0-preview.6 Windows x64 更新包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.6)** · [正式版 v1.4.0](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.4.0)
+**[v1.5.0-preview.7 Windows x64 更新包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.7)** · [正式版 v1.4.0](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.4.0)
 
 ## 快速使用
 
-1. 下载 Windows x64 完整包，完整解压到可写文件夹；请保留整个目录，不要直接在 ZIP 中运行。
-2. 双击 `DLSS Studio.exe`。Python、依赖、FFmpeg 和处理引擎已内置，无需另装 Python。
-3. 上传图片或视频，选择尺寸、风格和强度，点击“开始处理”；在预览中比较并下载结果。
+1. 首次使用预览版，请按下方步骤将更新包安装到新解压的 v1.4.0 完整包。只使用正式版时，直接解压 v1.4.0 即可。
+2. 双击 `DLSS Studio.exe`。包内提供 Python、依赖、FFmpeg 和处理引擎。Windows 10/11 x64 需要兼容的 NVIDIA 显卡和驱动。独立窗口使用 Microsoft WebView2，缺少时可通过包内引导程序安装。
+3. 选取图片或视频，设置输出分辨率、画面风格和增强强度。处理完成后选择分割或并排查看结果，点击“下载结果”保存。
 
-需要 Windows 10/11 x64、兼容的 NVIDIA 显卡与驱动。独立窗口使用 Microsoft WebView2，缺少时可通过包内微软引导组件联网安装。从旧版升级请解压到新目录并保留旧包。
+**本次预览版**支持在右上角齿轮的“偏好设置”里将功能区放在右方或下方。切换布局时保留当前素材、参数和播放位置。NR 运行库保持 **310.9.16.0**。
 
-v1.5.0-preview.6 修复了播放中切换到视频对比时反复暂停的问题。暂停后可用 Alt + 左右方向键逐帧查看，缩放画面时仍可独立平移。工作台改进了分段导出、历史恢复和缓存管理。NR 运行库保持 **310.9.16.0**。正式版仍为 v1.4.0。
+[右方布局实测](docs/desktop.png) · [下方布局实测](docs/desktop-light.png) · [界面验收记录](design-qa.md)
 
 ### 安装 Windows 预览版
 
 1. 将 [v1.4.0 Windows x64 完整包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.4.0/DLSS-Studio-Windows-x64.zip) 解压到一个新的可写目录。已有预览版的用户也请从新的 v1.4.0 副本开始，保留原目录。
-2. 在 [预览版发布页](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.6) 下载 `DLSS-Studio-v1.5.0-preview.6-Update.zip`，校验 SHA-256 后解压到刚准备的新目录，使 `apply-preview.py` 与 `DLSS Studio.exe` 同级。
+2. 在 [预览版发布页](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.7) 下载 `DLSS-Studio-v1.5.0-preview.7-Update.zip`，校验 SHA-256 后解压到刚准备的新目录，使 `apply-preview.py` 与 `DLSS Studio.exe` 同级。
 3. 先关闭工作台，在该目录打开 PowerShell，运行以下命令。更新程序会先下载并校验固定版本的 FFmpeg，再应用预览文件。安装完成后，双击 `DLSS Studio.exe`。
 
    ```powershell
@@ -57,6 +57,13 @@ v1.5.0-preview.6 修复了播放中切换到视频对比时反复暂停的问题
 | RTX 30 | Maxine VSR High 路径；尚未实机验证 | FRUC 开发预览，需另取官方 Optical Flow SDK 5.0.7 构建；**尚未用官方 SDK 构建或在 RTX 30 实机验证**。不支持把 VFG 当作 RTX 30 的备用方案 |
 
 HDR 和可变帧率没有纳入本轮补帧预览。RTX 30 的 FRUC 开发配置见[本地构建说明](packaging/README-nvidia-video.md)。
+
+### v1.5.0-preview.7 双布局工作台
+
+- 右方布局默认分割，下方布局默认并排，两种模式都能手动切换。点击当前缩放比例回到 100%，点击“适应”查看完整画面。
+- 在下方布局点击滑杆图标打开更多设置。小窗口用“增强设置”展开面板，桌面窄窗口可在偏好设置里切换主题。
+- 视频时间轴显示缩略图和选区。可用播放键两侧的按钮逐帧查看，或点击“单帧测试”检查增强效果。恢复播放或拖动时间轴后返回视频。
+- 增强视频预览加载失败时，工作台回到原片并保留下载入口。布局、字号和对比方式的变化不影响导出画质。
 
 ### v1.5.0-preview.6 播放与工作台
 
@@ -135,7 +142,9 @@ preview.2 修复了以下问题：
 - 保存自定义设置，历史命名、满意标记和复用设置；缓存清理先预览并保护当前、满意、活动与暂停任务。
 - 无边框 WebView2 窗口、深浅主题、普通窗口实时玻璃；最大化使用不透明主题底色，还原恢复玻璃偏好。适配小窗口与 200% 显示缩放。
 
-![工作台界面示意](docs/desktop.png)
+![右方布局下的分割对比](docs/desktop.png)
+
+[查看下方布局的并排对比](docs/desktop-light.png)
 
 ## 获取与运行
 

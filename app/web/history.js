@@ -299,6 +299,10 @@ async function loadSession(){
   }
   // Cheap status-only polling keeps background work visible without replacing the draft.
   const historyButton=$('#history-button');
+  const historyLabel=historyButton.querySelector('span');
+  const queueLabel=document.createElement('span');
+  queueLabel.className='queue-label';
+  historyButton.append(queueLabel);
   let healthTimer,checking=false;
   async function queueStatus(){
     if(checking||document.hidden)return;
@@ -307,12 +311,15 @@ async function loadSession(){
     try{
       const health=await apiRequest('/api/health',{},4000);
       const text=health.busy?(health.queued?`等待 ${health.queued}`:'处理中'):health.paused?`暂停 ${health.paused}`:'';
-      const label=text?'最近结果 · '+text:'最近结果';
+      const label=text?' · '+text:'';
       const title=`最近结果 · 排队 ${health.queued||0} · 暂停 ${health.paused||0}`;
-      if(historyButton.textContent!==label)historyButton.textContent=label;
+      if(queueLabel.textContent!==label){
+        queueLabel.textContent=label;
+        historyButton.setAttribute('aria-label',historyLabel.textContent+label);
+      }
       if(historyButton.title!==title)historyButton.title=title;
       if(health.busy)delay=2500;
-    }catch{historyButton.textContent='最近结果';historyButton.title='队列状态暂时不可用'}
+    }catch{queueLabel.textContent='';historyButton.removeAttribute('aria-label');historyButton.title='队列状态暂时不可用'}
     finally{checking=false;healthTimer=setTimeout(queueStatus,delay)}
   }
   document.addEventListener('visibilitychange',queueStatus);

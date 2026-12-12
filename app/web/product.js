@@ -33,6 +33,15 @@ function resultDirty(desired){
 function paintDraft(values){
   const output=currentOutput(),dirty=resultDirty(values),video=state.mode==='video',locked=state.busy||state.uploading;
   const range=videoPlayer.getSelection();
+  $('.workspace').classList.toggle('ready-to-save',!!output?.download&&!dirty&&!locked&&!state.restoring&&output.job_kind!=='frame');
+  if(video){
+    const codec=values.codec?.split('_')[0];
+    const format=codec==='h264'?'H.264':codec==='prores'?'ProRes':codec?.toUpperCase();
+    const fps=state.asset?.fps*(values.frame_interpolation?2:1);
+    const label=[values.container?.toUpperCase(),format,fps&&Number(fps.toFixed(2))+' fps'].filter(Boolean).join(' · ');
+    $('#export-format').textContent=label;
+    $('#video-settings summary').title='视频导出 '+label;
+  }
   if(dirty&&!locked&&$('#status-text').textContent.includes('完成'))status('设置待应用');
   if(!dirty&&!locked&&$('#status-text').textContent==='设置待应用')status('处理完成','done');
   if(!locked){

@@ -1,5 +1,16 @@
 /* Zoom both halves as one surface so comparison always stays aligned. */
 window.StudioZoom = class StudioZoom {
+  static sizeStage(stage,area,ratio){
+    const paired=stage.classList.contains('paired'),gap=paired?8:0,count=paired?2:1;
+    const width=Math.max(0,Math.min((area.clientWidth-gap)/count,area.clientHeight*ratio));
+    stage.style.width=`${width*count+gap}px`;
+    stage.style.height=`${width/ratio}px`;
+    stage.style.setProperty('--pane-gap',gap+'px');
+  }
+  paneWidth(stage){
+    const style=getComputedStyle(stage),width=parseFloat(style.width)||stage.clientWidth;
+    return stage.classList.contains('paired')?(width-parseFloat(style.getPropertyValue('--pane-gap')))/2:width;
+  }
   constructor(getMedia) {
     this.getMedia=getMedia;this.factor=null;this.x=0;this.y=0;this.pan=false;this.space=false;
     this.buttons=['zoom-fit','zoom-native','zoom-in','zoom-out','zoom-pan'].map(id=>document.getElementById(id));
@@ -51,7 +62,7 @@ window.StudioZoom = class StudioZoom {
   }
   reset(){this.drag=null;this.factor=null;this.x=this.y=0;this.pan=false;this.fit()}
   set(factor){this.factor=Math.max(.05,Math.min(8,factor));this.x=this.y=0;this.fit()}
-  step(direction){const m=this.getMedia();if(m)this.set((this.factor??parseFloat(getComputedStyle(m.stage).width)/m.width)*Math.pow(1.25,direction))}
+  step(direction){const m=this.getMedia();if(m)this.set((this.factor??this.paneWidth(m.stage)/m.width)*Math.pow(1.25,direction))}
   fit(){
     if(this.panFrame){cancelAnimationFrame(this.panFrame);this.panFrame=0}
     const m=this.getMedia();
@@ -60,14 +71,20 @@ window.StudioZoom = class StudioZoom {
     if(!m){this.bounds=null;this.label.textContent='适应';return}
     // clientWidth/clientHeight round fractional fitted sizes, which magnifies the
     // rounding error at native zoom on a tall 4K preview.
-    const style=getComputedStyle(m.stage),width=parseFloat(style.width)||m.stage.clientWidth,height=parseFloat(style.height)||m.stage.clientHeight;
+    const paired=m.stage.classList.contains('paired');
+    const width=this.paneWidth(m.stage),height=parseFloat(getComputedStyle(m.stage).height)||m.stage.clientHeight;
     const scale=this.factor===null?1:this.factor*m.width/Math.max(1,width);
-    this.bounds={stage:m.stage,scale,maxX:Math.max(0,(width*scale-m.area.clientWidth)/2),maxY:Math.max(0,(height*scale-m.area.clientHeight)/2)};
+    this.bounds={stage:m.stage,scale,paired,
+      maxX:Math.max(0,(width*scale-(paired?width:m.area.clientWidth))/2),
+      maxY:Math.max(0,(height*scale-(paired?height:m.area.clientHeight))/2)};
     this.applyTransform();
-    this.buttons[1].title=`按当前预览的 ${m.width} 像素宽度显示；视频预览可能小于导出尺寸。`;
+    this.buttons[1].title=`点击恢复 100%（当前预览宽 ${m.width} 像素）；视频预览可能小于导出尺寸。`;
     m.area.classList.toggle('pan-enabled',this.pan);
-    const label=this.factor===null?'适应':`${Math.round(this.factor*100)}%`;
-    if(this.label.textContent!==label)this.label.textContent=label;
+    const label=`${Math.round((this.factor??width/m.width)*100)}%`;
+    if(this.label.textContent!==label){
+      this.label.textContent=label;
+      this.buttons[1].setAttribute('aria-label',`当前缩放 ${label}，按原像素查看（100%）`);
+    }
     this.buttons[0].setAttribute('aria-pressed',String(this.factor===null));
     this.buttons[1].setAttribute('aria-pressed',String(this.factor===1));
     this.buttons[4].setAttribute('aria-pressed',String(this.pan));
@@ -76,6 +93,10 @@ window.StudioZoom = class StudioZoom {
     if(!this.bounds)return;
     const {stage,scale,maxX,maxY}=this.bounds;
     this.x=Math.max(-maxX,Math.min(maxX,this.x));this.y=Math.max(-maxY,Math.min(maxY,this.y));
-    stage.style.transform=`translate(${this.x}px,${this.y}px) scale(${scale})`;
+    const transform=`translate(${this.x}px,${this.y}px) scale(${scale})`;
+    if(this.bounds.paired){
+      stage.style.transform='none';
+      stage.style.setProperty('--paired-zoom',transform);
+    }else stage.style.transform=transform;
   }
 };

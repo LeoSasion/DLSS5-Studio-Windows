@@ -9,7 +9,7 @@ const videoFields=new Set(["motion_engine","motion","motion_vis","codec","contai
 const showNotice = (text,error=false) => {$('#notice-text').textContent=text;$('#notice').hidden=false;$('#notice').classList.toggle('error',error)};
 const videoPlayer = new StudioVideoPlayer({onChange:refreshVideoControls,onFrameCleared(){
   state.framePreview=null;
-  if(state.mode==='video'){view(state.output?.preview?state.view:'original');status(state.output?'处理完成':'就绪');$('#notice').hidden=true;refreshControls()}
+  if(state.mode==='video'){view(hasPreview()?state.view:'original');status(state.output?'处理完成':'就绪');$('#notice').hidden=true;refreshControls()}
 },onError:message=>showNotice(message,true),onViewChange:view,onSelectionChange(selection){state.selection=selection;settingsChanged()}});
 const previewZoom = new StudioZoom(()=>{
   if(!state.asset)return null;
@@ -20,6 +20,9 @@ videoPlayer.onGeometry=()=>previewZoom.fit();
 function currentOutput(){
   const output=state.mode==='video'&&state.framePreview?state.framePreview.job:state.output;
   return StudioCore.belongs(output,state.asset)?output:null;
+}
+function hasPreview(){
+  return !!currentOutput()?.preview&&(state.mode!=='video'||!!state.framePreview||!videoPlayer.resultFailed);
 }
 function detachJob(){
   clearTimeout(pollTimer);videoPlayer.cancelTrim();state.epoch++;
@@ -50,6 +53,7 @@ function glass(enabled,persist=true){
   button.classList.toggle('active',enabled);
   button.setAttribute('aria-pressed',String(enabled));
   button.disabled=maximized;
+  button.textContent=maximized?'最大化时关闭':enabled?'已开启':'已关闭';
   button.title=maximized?'最大化时关闭玻璃，还原后恢复设置':enabled?'关闭面板玻璃':'开启面板玻璃';
   if(persist&&!maximized)try{localStorage.setItem('dlss-glass',enabled?'on':'off')}catch{}
 }
@@ -61,16 +65,32 @@ function fitStage(){
   if(!state.sourceWidth||!state.sourceHeight)return;
   if(state.mode==='video'){videoPlayer.fit();return}
   const el=$('#canvas'),ratio=state.sourceWidth/state.sourceHeight;
-  $('#image-stage').style.width=`${Math.min(el.clientWidth,el.clientHeight*ratio)}px`;
-  $('#image-stage').style.aspectRatio=String(ratio);previewZoom.fit();
+  StudioZoom.sizeStage($('#image-stage'),el,ratio);
+  previewZoom.fit();
 }
 new ResizeObserver(fitStage).observe($('#canvas'));
 function sizeKey(){return $('#size-preset').value}
+// Both comparison layouts use the same source, result and playback clock.
+let paired=document.documentElement.dataset.dock==='bottom';
+function paintComparison(){
+  const side=state.view==='compare'&&paired;
+  for(const button of $$('.view-switch button')){
+    const active=button.id==='paired-view'?side:!side&&button.dataset.view===state.view;
+    button.classList.toggle('active',active);
+    button.setAttribute('aria-pressed',String(active));
+  }
+  for(const stage of [$('#image-stage'),$('#video-viewport')])stage.classList.toggle('paired',side);
+}
+function setComparisonLayout(side){
+  paired=side;
+  paintComparison();
+  fitStage();
+}
 function view(value){
-  if(value!=='original'&&!currentOutput()?.preview)return;
+  if(value!=='original'&&!hasPreview())return;
   const changed=state.view!==value;
   state.view=value;
-  $$('[data-view]').forEach(b=>{b.classList.toggle('active',b.dataset.view===value);b.setAttribute('aria-pressed',b.dataset.view===value)});
+  paintComparison();
   const compare=value==='compare'&&state.mode==='image';
   $('#compare-line').hidden=!compare;$('#compare-slider').hidden=!compare;$('#result-label').hidden=!compare;
   $('#source-label').hidden=value==='result';$('#result-image').hidden=value==='original'||state.mode!=='image';
@@ -81,17 +101,28 @@ function view(value){
   }else fitStage();
   previewZoom.reset();saveSession();
 }
-$$('[data-view]').forEach(b=>b.addEventListener('click',()=>view(b.dataset.view)));
+$$('.view-switch button').forEach(button=>button.addEventListener('click',()=>{
+  const value=button.dataset.view||'compare';
+  if(value==='compare'){
+    const side=button.id==='paired-view';
+    if(state.view==='compare'){setComparisonLayout(side);return}
+    paired=side;
+  }
+  view(value);
+}));
 $('#compare-slider').addEventListener('input',e=>{const value=e.target.value;$('#result-image').style.clipPath=`inset(0 0 0 ${value}%)`;$('#compare-line').style.left=`${value}%`});
 // Seeking changes media readiness, not the settings form or the stored result.
 function refreshVideoControls(){
-  const start=$('#start-button'),output=currentOutput();
+  const start=$('#start-button'),preview=hasPreview();
   const disabled=state.busy||state.uploading||state.restoring||!state.asset||!state.hardware?.ready||!!options.storage_warning||(state.mode==='video'&&(!videoPlayer.sourceDuration()||videoPlayer.trimPending));
   if(start.disabled!==disabled)start.disabled=disabled;
   for(const button of $$('[data-view]')){
-    const blocked=button.dataset.view!=='original'&&(!output?.preview||state.mode==='video'&&button.dataset.view==='compare'&&!videoPlayer.canCompare());
+    const blocked=button.dataset.view!=='original'&&(!preview||state.mode==='video'&&button.dataset.view==='compare'&&!videoPlayer.canCompare());
     if(button.disabled!==blocked)button.disabled=blocked;
   }
+  $('#paired-view').disabled=$('[data-view=compare]').disabled;
+  $('#difference-view').disabled=!preview;
+  $('#test-frame').disabled=disabled||!videoPlayer.canCapture();
 }
 function refreshControls(){
   const locked=state.busy||state.uploading||state.restoring,output=currentOutput();
@@ -115,7 +146,8 @@ function showAsset(){
   updateAudio();
   const item=state.asset, imageMode=state.mode==='image';
   $('#file-name').textContent=item?item.name:imageMode?'尚未选择图片':'尚未选择视频';
-  $('#file-meta').textContent=item?`${item.width} × ${item.height}`:'';
+  $('#file-name').title=item?.name||'';
+  $('#file-meta').textContent=item?[`${item.width} × ${item.height}`,item.fps&&Number(Number(item.fps).toFixed(2))+' fps'].filter(Boolean).join(' · '):'';
   $('#source-label').textContent='原图';
   if(item?.kind==='image')$('#source-image').src=item.url;
   else $('#source-image').removeAttribute('src');
@@ -355,9 +387,9 @@ $('#start-button').addEventListener('click',async()=>{
   try{await submitJob(payload)}catch(e){state.busy=false;showNotice(e.message,true);status('无法开始','error');refreshControls();saveSession()}
 });
 const frameFields=['size','style','intensity','local_structure','local_tone','skin','global_tone','detail','color','ui_correction','auto_mask','hdr','protect_region','protect_skin','protect_highlights','render_scale'];
-// Retained for legacy frame-history validation; the workspace exports timeline selections.
+$('#test-frame').addEventListener('click',renderFrame);
 async function renderFrame(){
-  if(state.mode!=='video'||!state.asset||state.busy||state.uploading||!state.hardware?.ready)return;
+  if(state.mode!=='video'||$('#test-frame').disabled||!videoPlayer.canCapture())return;
   videoPlayer.pause();
   if(!$('#intensity-number').reportValidity()||frameFields.some(name=>{const el=form.elements.namedItem(name);return el?.reportValidity&&!el.reportValidity()}))return;
   const all=settings(),payload=Object.fromEntries(frameFields.filter(name=>name in all).map(name=>[name,all[name]]));

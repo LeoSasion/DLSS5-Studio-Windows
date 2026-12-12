@@ -112,11 +112,11 @@
     $('#difference-view').setAttribute('aria-pressed',String(difference));
   }
   $('#difference-view').onclick=()=>{
-    if(!currentOutput()?.preview)return;
+    if(!hasPreview())return;
     videoPlayer.pause();if(!difference)view('result');setDifference(!difference);
     if(state.mode==='video')alignPaused();
   };
-  for(const button of $$('[data-view]'))button.addEventListener('click',()=>setDifference(false));
+  for(const button of $$('.view-switch button'))button.addEventListener('click',()=>setDifference(false));
   // Buffering may temporarily pause the source. Only a deliberate pause should
   // request a frame mapping or allow a late step to move the playback clock.
   function inspecting(){
@@ -126,6 +126,7 @@
   function viewChanged(){
     stepRevision++;alignRevision++;
     if(state.view!=='original')alignPaused();
+    else setDifference(false);
   }
   async function alignPaused(){
     const job=state.output;
@@ -154,7 +155,11 @@
   document.addEventListener('keydown',async event=>{
     if(!event.altKey||event.ctrlKey||event.metaKey||!['ArrowLeft','ArrowRight'].includes(event.key)||
       state.mode!=='video'||!state.asset||videoPlayer.locked||drawing||event.target.closest('input,select,textarea,dialog'))return;
-    event.preventDefault();videoPlayer.pause();const time=videoPlayer.source.currentTime,forward=event.key==='ArrowRight';
+    event.preventDefault();return stepFrame(event.key==='ArrowRight');
+  });
+  async function stepFrame(forward){
+    if(state.mode!=='video'||!state.asset||videoPlayer.locked||drawing)return;
+    videoPlayer.pause();const time=videoPlayer.source.currentTime;
     const assetId=state.asset.id,jobId=state.output?.id,revision=++stepRevision,epoch=state.epoch;
     const current=()=>revision===stepRevision&&epoch===state.epoch&&inspecting()&&!videoPlayer.locked&&!drawing&&
       state.asset?.id===assetId&&state.output?.id===jobId&&Math.abs(videoPlayer.source.currentTime-time)<.002;
@@ -166,8 +171,10 @@
       if(map.exact&&frames.length)return;
     }catch{}
     if(current())videoPlayer.seek(time+(forward?1:-1)/(videoPlayer.fps||30));
-  });
+  }
   const coverage=document.createElement('div');coverage.className='cached-ranges';coverage.setAttribute('aria-hidden','true');$('.video-track').prepend(coverage);
+  $('#previous-frame').onclick=()=>stepFrame(false);
+  $('#next-frame').onclick=()=>stepFrame(true);
   let paintedRanges,paintedDuration;
   function paintCoverage(ranges){
     const duration=videoPlayer.sourceDuration();
@@ -269,10 +276,9 @@
     $('#protect-select').textContent=drawing?'取消选择':value.length?'重新选择':'选择区域';
     $('#protect-select').setAttribute('aria-pressed',String(drawing));
     $('#protect-clear').disabled=!value.length||state.busy||state.uploading;
-    $('#difference-view').disabled=!currentOutput()?.preview;
-    if(!currentOutput()?.preview||state.view==='original')setDifference(false);
+    if(!hasPreview()||state.view==='original')setDifference(false);
     $('#batch-add').disabled=batchBusy||!state.hardware?.ready||!!options.storage_warning||state.restoring;
-    $('#batch-add').textContent=batchBusy?'正在加入…':'批量添加';
+    $('#batch-add').setAttribute('aria-label',batchBusy?'正在加入…':'批量添加');
     $('#retry-source-preview').hidden=state.mode!=='video'||state.asset?.preview_status!=='failed';
     $('#retry-source-preview').disabled=state.uploading||!!options.storage_warning;
     const job=state.jobRecord,current=job&&isForeground(job,state.epoch);

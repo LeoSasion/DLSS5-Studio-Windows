@@ -21,7 +21,11 @@ window.StudioVideoPlayer = class StudioVideoPlayer {
     this.muteButton=document.querySelector('#video-mute');
     this.loading=document.querySelector('#video-loading');
     this.timeLabel=document.querySelector('#video-time');
-    this.controls=this.stage.querySelector('.video-transport');
+    this.steps=[document.querySelector('#previous-frame'),document.querySelector('#next-frame')];
+    this.clearTrim=document.querySelector('#clear-trim');
+    this.clearTrim.onclick=()=>{
+      this.cancelTrim();this.setSelection(null);this.onSelectionChange(null);this.onChange();
+    };
     this.playIcon=this.playButton.querySelector('img');
     this.transportCache={};
     this.onChange=onChange;this.onFrameCleared=onFrameCleared;this.onError=onError;
@@ -33,7 +37,6 @@ window.StudioVideoPlayer = class StudioVideoPlayer {
     this.playButton.addEventListener('click',()=>this.wantPlaying||!this.source.paused?this.pause():this.play());
     this.timeline.addEventListener('input',()=>this.seek(Number(this.timeline.value)));
     this.bindSelection(this.trimStart,'start');this.bindSelection(this.trimEnd,'end');
-    this.bindTransportVisibility();
     this.muteButton.addEventListener('click',()=>{this.source.muted=!this.source.muted;this.paintTransport()});
     this.slider.addEventListener('input',()=>this.paintView());
     for(const event of ['loadedmetadata','loadeddata','canplay','durationchange']){
@@ -74,12 +77,20 @@ window.StudioVideoPlayer = class StudioVideoPlayer {
     });
     this.result.addEventListener('error',()=>{
       if(!this.resultUrl)return;
-      this.resultFailed=true;this.pause();this.paint();this.onChange();
+      this.resultFailed=true;
+      if(!this.visible||this.frame)return;
+      this.pause();
+      if(this.view!=='original')this.onViewChange?.('original');
+      this.paint();this.onChange();
       this.onError('增强结果的预览加载失败，可以下载视频后查看。');
     });
     for(const image of [this.frameOriginal,this.frameResult]){
       image.addEventListener('load',()=>{this.paint();this.onChange()});
-      image.addEventListener('error',()=>{if(this.frame){this.onError('单帧预览加载失败，请重试或下载此帧。');this.clearFrame()}});
+      image.addEventListener('error',()=>{
+        if(!this.frame)return;
+        this.clearFrame();
+        this.onError('单帧预览加载失败，请重试或在最近结果中下载此帧。');
+      });
     }
     new ResizeObserver(()=>this.fit()).observe(this.picture);
   }
@@ -92,63 +103,6 @@ window.StudioVideoPlayer = class StudioVideoPlayer {
     const total=Math.floor(Number.isFinite(value)?Math.max(0,value):0),hours=Math.floor(total/3600);
     return `${hours?String(hours).padStart(2,'0')+':':''}${String(Math.floor(total/60)%60).padStart(2,'0')}:${String(total%60).padStart(2,'0')}`;
   }
-  paintControlsVisibility(){
-    this.stage.classList.toggle('controls-visible',!!(this.controlsNearBottom||this.controlsDragging||this.controlsKeyboard||this.controlsTouch));
-  }
-  clearControlsVisibility(){
-    clearTimeout(this.controlsTimer);
-    this.controlsNearBottom=this.controlsDragging=this.controlsKeyboard=this.controlsTouch=false;
-    this.paintControlsVisibility();
-  }
-  showTouchControls(){
-    clearTimeout(this.controlsTimer);this.controlsTouch=true;this.paintControlsVisibility();
-    this.controlsTimer=setTimeout(()=>{this.controlsTouch=false;this.paintControlsVisibility()},2800);
-  }
-  bindTransportVisibility(){
-    let touchOrigin=null;
-    this.stage.addEventListener('pointermove',event=>{
-      if(event.pointerType==='touch')return;
-      this.controlsKeyboard=false;
-      const rect=this.stage.getBoundingClientRect();
-      this.controlsNearBottom=event.clientY>=rect.bottom-72&&event.clientY<=rect.bottom&&event.clientX>=rect.left&&event.clientX<=rect.right;
-      this.paintControlsVisibility();
-    });
-    this.stage.addEventListener('pointerleave',()=>{this.controlsNearBottom=false;this.paintControlsVisibility()});
-    this.stage.addEventListener('pointerdown',event=>{
-      this.controlsKeyboard=false;
-      if(event.pointerType==='touch')touchOrigin={id:event.pointerId,x:event.clientX,y:event.clientY};
-      if(this.controls.contains(event.target)){
-        this.controlsDragging=!!event.target.closest('input[type=range],.trim-handle');
-        if(event.pointerType==='touch')this.showTouchControls();
-      }
-      this.paintControlsVisibility();
-    });
-    this.stage.addEventListener('pointerup',event=>{
-      if(event.pointerType==='touch'&&touchOrigin?.id===event.pointerId&&!this.controls.contains(event.target)&&Math.hypot(event.clientX-touchOrigin.x,event.clientY-touchOrigin.y)<8){
-        if(this.controlsTouch){this.controlsTouch=false;clearTimeout(this.controlsTimer)}else this.showTouchControls();
-        this.paintControlsVisibility();
-      }
-      touchOrigin=null;
-    });
-    const release=event=>{
-      if(this.controlsDragging&&event.pointerType==='touch')this.showTouchControls();
-      this.controlsDragging=false;this.paintControlsVisibility();
-    };
-    window.addEventListener('pointerup',release);window.addEventListener('pointercancel',release);
-    this.controls.addEventListener('focusin',event=>{
-      if(event.target.matches(':focus-visible')){this.controlsKeyboard=true;this.paintControlsVisibility()}
-    });
-    this.controls.addEventListener('focusout',()=>queueMicrotask(()=>{
-      if(!this.controls.contains(document.activeElement)){this.controlsKeyboard=false;this.paintControlsVisibility()}
-    }));
-    this.controls.addEventListener('keydown',event=>{
-      if(event.key==='Escape'){
-        event.preventDefault();event.stopPropagation();document.activeElement.blur();this.clearControlsVisibility();
-      }else{this.controlsKeyboard=true;this.paintControlsVisibility()}
-    },true);
-    window.addEventListener('blur',()=>this.clearControlsVisibility());
-    this.paintControlsVisibility();
-  }
   setSource(asset){
     const url=asset?.preview_url||(asset?.preview_status==='preparing'?null:asset?.url)||null;
     this.sourcePreparing=asset?.preview_status==='preparing';this.sourcePreviewFailed=asset?.preview_status==='failed';
@@ -159,7 +113,7 @@ window.StudioVideoPlayer = class StudioVideoPlayer {
       if(url)this.source.src=url;else this.source.removeAttribute('src');
       this.source.load();this.paint();return;
     }
-    this.clearControlsVisibility();this.cancelTrim();
+    this.cancelTrim();
     this.vfr=!!asset?.variable_frame_rate;
     this.pause();this.assetId=asset?.id||null;this.sourceFailed=false;
     this.sourceLength=Number(asset?.duration)||0;this.fps=Number(asset?.fps)>0?Number(asset.fps):30;
@@ -169,10 +123,10 @@ window.StudioVideoPlayer = class StudioVideoPlayer {
     if(url)this.source.src=url;else this.source.removeAttribute('src');
     this.source.load();this.paint();
   }
-  setVisible(visible){this.visible=visible;this.stage.hidden=!visible;if(!visible){this.pause();this.viewKey=null;this.loading.hidden=true;this.clearControlsVisibility()}else{this.fit();this.paintView()}}
+  setVisible(visible){this.visible=visible;this.stage.hidden=!visible;if(!visible){this.pause();this.viewKey=null;this.loading.hidden=true;}else{this.fit();this.paintView()}}
   setResult(url,offset=0,isClip=false){
     this.resultClip=isClip;
-    if(this.resultUrl===url&&this.resultOffset===offset)return;
+    if(this.resultUrl===url&&this.resultOffset===offset&&!this.resultFailed)return;
     this.exactMapping=null;
     this.lastCorrection=null;this.stillTarget=null;
     this.resultOffset=offset;
@@ -283,6 +237,8 @@ window.StudioVideoPlayer = class StudioVideoPlayer {
   paintSelection(){
     const range=this.getSelection(),duration=this.sourceDuration(),gap=this.minimumGap(duration),disabled=this.selectionLocked||!duration;
     const key=[range.start,range.end,duration,disabled].join(':');if(this.selectionPaintKey===key)return;this.selectionPaintKey=key;
+    this.clearTrim.disabled=disabled||range.full;
+    document.querySelector('#selection-time').textContent=`选区  ${StudioVideoPlayer.formatTime(range.start)} – ${StudioVideoPlayer.formatTime(range.end)}`;
     this.track.style.setProperty('--trim-start',`${duration?range.start/duration*100:0}%`);
     this.track.style.setProperty('--trim-end',`${duration?range.end/duration*100:100}%`);
     for(const [handle,edge,label,min,max] of [[this.trimStart,'start','片段起点',0,Math.max(0,range.end-gap)],[this.trimEnd,'end','片段终点',Math.min(duration,range.start+gap),duration]]){
@@ -413,11 +369,10 @@ window.StudioVideoPlayer = class StudioVideoPlayer {
     const media=this.view==='result'?(this.frame?this.frameResult:this.result):this.source;
     const ratio=(media.videoWidth||media.naturalWidth)/(media.videoHeight||media.naturalHeight)||this.source.videoWidth/this.source.videoHeight;
     if(!Number.isFinite(ratio)||ratio<=0)return;
-    const width=Math.min(this.picture.clientWidth,this.picture.clientHeight*ratio);
-    const key=[width,ratio,this.picture.clientWidth,this.picture.clientHeight,media.videoWidth,media.naturalWidth,this.view].join(':');
+    const key=[this.viewport.classList.contains('paired'),ratio,this.picture.clientWidth,this.picture.clientHeight,media.videoWidth,media.naturalWidth,this.view].join(':');
     if(this.geometryKey===key)return;
     this.geometryKey=key;
-    this.viewport.style.width=`${width}px`;this.viewport.style.height=`${width/ratio}px`;
+    StudioZoom.sizeStage(this.viewport,this.picture,ratio);
     this.onGeometry?.();
   }
   paintView(){
@@ -449,13 +404,16 @@ window.StudioVideoPlayer = class StudioVideoPlayer {
       this.paintSelection();
     }
     const noSeek=this.locked||!duration,noPlay=this.locked||(!this.wantPlaying&&!this.canCapture());
-    if(this.timeline.disabled!==noSeek)this.timeline.disabled=noSeek;
+    if(this.timeline.disabled!==noSeek){
+      this.timeline.disabled=noSeek;
+      for(const button of this.steps)button.disabled=noSeek;
+    }
     if(this.playButton.disabled!==noPlay)this.playButton.disabled=noPlay;
     // Synchronization remains per frame; text and timeline paint at most 20 times/s.
     const bucket=Math.floor(time*20);
     if(cache.timeDuration!==duration||cache.bucket!==bucket||paused&&cache.time!==time){
       cache.bucket=bucket;cache.time=time;this.timeline.value=String(time);
-      const stamp=StudioVideoPlayer.formatTime(time),label=`${StudioVideoPlayer.playbackTime(time)} / ${StudioVideoPlayer.playbackTime(duration)}`;
+      const stamp=StudioVideoPlayer.formatTime(time),label=`${stamp} / ${StudioVideoPlayer.formatTime(duration)}`;
       if(this.timeLabel.textContent!==label)this.timeLabel.textContent=label;
       if(cache.stamp!==stamp||cache.timeDuration!==duration){this.timeline.setAttribute('aria-valuetext',stamp);this.timeLabel.title=`${stamp} / ${StudioVideoPlayer.formatTime(duration)}`;cache.stamp=stamp;cache.timeDuration=duration}
     }

@@ -22,7 +22,10 @@
     const selection = focused && typeof focused.selectionStart === 'number'
       ? [focused.selectionStart, focused.selectionEnd, focused.selectionDirection] : null;
     pagesHost.replaceChildren(); pages = []; page = 0;
-    const budget = Math.max(80, innerHeight - 190);
+    const layout = getComputedStyle(dialog);
+    const budget = Math.max(80, innerHeight - 32 - parseFloat(layout.paddingTop)
+      - parseFloat(layout.paddingBottom) - dialog.querySelector('.dialog-heading').offsetHeight
+      - dialog.querySelector('.settings-footer').offsetHeight - 44);
     let current;
     for (const item of items) {
       if (!current) { current = document.createElement('div'); current.className = 'settings-page'; pages.push(current); pagesHost.append(current); }
@@ -44,8 +47,11 @@
     if (dialog.open) return;
     owner = details;
     dialog.querySelector('.restore').hidden = !details.classList.contains('advanced');
-    trigger = details.querySelector('summary');
-    dialog.querySelector('h2').textContent = trigger.textContent.trim();
+    const more = document.querySelector('#more-settings');
+    const summary = details.querySelector('summary');
+    trigger = more.hasAttribute('popover') && more.contains(details) ? document.querySelector('#more-button') : summary;
+    if (more.matches(':popover-open')) more.hidePopover();
+    dialog.querySelector('h2').textContent = summary.querySelector('span')?.textContent || summary.textContent.trim();
     const content = details.querySelector('.detail-content');
     // Keep the controls associated with their original form and event listeners.
     items = [...content.children];
@@ -70,53 +76,19 @@
       }
     }
   }
-  const inlineRestore = document.createElement('div');
-  inlineRestore.className = 'inline-restore';
-  inlineRestore.innerHTML = '<button type="button" class="glass-button">恢复默认</button>';
-  const advancedContent = form.querySelector('.advanced .detail-content');
-  advancedContent.append(inlineRestore);
-  inlineRestore.querySelector('button').onclick = () => restoreAdvanced([advancedContent]);
-  sections.forEach(details => {
+  // Secondary options stay in the same dialogs at every window size.
+  for (const details of sections) {
     details.open = false;
-    details.querySelector('summary').addEventListener('click', event => {
-      event.preventDefault();
-      if (!details.classList.contains('inline-settings')) open(details);
-    });
-  });
-  let layoutFrame;
-  function scheduleLayout() {
-    cancelAnimationFrame(layoutFrame);
-    layoutFrame = requestAnimationFrame(fitSettings);
+    const summary = details.querySelector('summary');
+    summary.setAttribute('aria-haspopup','dialog');
+    summary.addEventListener('click', event => { event.preventDefault(); open(details); });
   }
-  function fitSettings() {
-    if (dialog.open) return;
-    const focusedSection = document.activeElement?.closest('details');
-    for (const details of sections) {
-      details.classList.remove('inline-settings'); details.open = false;
-      details.querySelector('summary').setAttribute('aria-haspopup', 'dialog');
-    }
-    if (!inspector.getClientRects().length) return;
-    const bottom = inspector.getBoundingClientRect().bottom - parseFloat(getComputedStyle(inspector).paddingBottom) - 4;
-    for (const details of sections) {
-      if (!details.getClientRects().length || details.hasAttribute('data-collapsed')) continue;
-      details.classList.add('inline-settings'); details.open = true;
-      if (form.getBoundingClientRect().bottom > bottom) {
-        details.classList.remove('inline-settings'); details.open = false;
-      } else details.querySelector('summary').removeAttribute('aria-haspopup');
-    }
-    if (focusedSection && !focusedSection.open) focusedSection.querySelector('summary').focus();
-  }
-  new ResizeObserver(scheduleLayout).observe(inspector);
-  new ResizeObserver(scheduleLayout).observe(form);
-  new MutationObserver(scheduleLayout).observe(form, {subtree:true,attributes:true,attributeFilter:['hidden']});
-  form.addEventListener('change', scheduleLayout);
-  form.addEventListener('reset', scheduleLayout);
-  window.addEventListener('resize', scheduleLayout);
-  document.fonts.ready.then(scheduleLayout);
-  scheduleLayout();
   dialog.addEventListener('close', () => {
     if (owner) owner.querySelector('.detail-content').append(...items);
-    owner = null; items = []; pagesHost.replaceChildren(); trigger?.focus(); scheduleLayout();
+    owner = null; items = []; pagesHost.replaceChildren();
+    // The window may have crossed a dock breakpoint while the dialog was open.
+    const targets = [trigger, document.querySelector('#more-button'), settingsButton, document.querySelector('#size-preset')];
+    targets.find(button => button?.getClientRects().length && !button.disabled)?.focus();
   });
   dialog.querySelector('.dialog-heading button').onclick = () => dialog.close();
   dialog.querySelector('.restore').onclick = () => {
@@ -139,7 +111,7 @@
       page = pages.findIndex(p => p.contains(event.target)); render();
     } else {
       const details = event.target.closest('details');
-      if (details && !details.classList.contains('inline-settings')) { open(details); page = pages.findIndex(p => p.contains(event.target)); render(); }
+      if (details) { open(details); page = pages.findIndex(p => p.contains(event.target)); render(); }
     }
   }, true);
   const settingsButton = document.createElement('button');
@@ -150,7 +122,22 @@
   document.querySelector('.inspector-title').append(close);
   const background = [document.querySelector('.topbar'), ...document.querySelector('.workspace').children].filter(el => el !== inspector);
   function closeInspector() { inspector.classList.remove('mobile-open'); background.forEach(el => el.inert = false); settingsButton.setAttribute('aria-expanded','false'); settingsButton.focus(); }
-  settingsButton.onclick = () => { inspector.classList.add('mobile-open'); background.forEach(el => el.inert = true); settingsButton.setAttribute('aria-expanded','true'); close.focus(); scheduleLayout(); };
+  settingsButton.onclick = async () => {
+    // The drawer is outside the fullscreen panel. Make it reachable before
+    // disabling the preview, including when leaving fullscreen changes size.
+    if (document.fullscreenElement) {
+      try { await document.exitFullscreen(); }
+      catch { showNotice('请先退出全屏，再打开增强设置。', true); return; }
+    }
+    if (getComputedStyle(settingsButton).display === 'none') {
+      document.querySelector('#size-preset').focus();
+      return;
+    }
+    inspector.classList.add('mobile-open');
+    background.forEach(el => el.inert = true);
+    settingsButton.setAttribute('aria-expanded','true');
+    close.focus();
+  };
   close.onclick = closeInspector;
   window.addEventListener('resize', () => { if (getComputedStyle(settingsButton).display === 'none' && inspector.classList.contains('mobile-open')) closeInspector(); });
   document.addEventListener('keydown', e => {
@@ -210,7 +197,7 @@
     '电影': '选择电影风格；建议对比光影和色调是否符合预期。'
   };
   for (const button of document.querySelectorAll('[data-style]')) describe(button, styles[button.dataset.style]);
-  for (const button of document.querySelectorAll('.restore,.inline-restore button')) {
+  for (const button of document.querySelectorAll('.restore')) {
     describe(button, '将全部高级强度恢复为 100%，并关闭高级勾选项，不改变输出分辨率和画面风格。');
   }
 })();

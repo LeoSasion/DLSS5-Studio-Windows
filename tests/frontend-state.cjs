@@ -145,6 +145,7 @@ function frameStepper() {
   const context = vm.createContext({
     state: { mode: 'video', view: 'compare', asset: { id: 'source-A' }, output: { id: 'job-A', preview:'/result' } },
     stepRevision: 0,alignRevision:0,drawing:false,readResultTimeline:StudioCore.timelineWindow(),
+    difference:true, setDifference(enabled){context.difference=enabled},
     document:{addEventListener(name,listener){handlers[name]=listener}},
     $:()=>title,StudioVideoPlayer:{formatTime:String},
     videoPlayer: {
@@ -166,7 +167,7 @@ test('a delayed frame step cannot interrupt playback or a newly chosen view',asy
     const {context,requests,seeks,step}=frameStepper(),pending=step();
     if(change==='play')context.videoPlayer.source.paused=false;
     if(change==='buffering')context.videoPlayer.buffering=true;
-    if(change==='view'){context.state.view='original';context.viewChanged()}
+    if(change==='view'){context.state.view='original';context.viewChanged();assert.equal(context.difference,false)}
     if(change==='drawing')context.drawing=true;
     requests[0].response.resolve({frames:[{source_time:10.04}]});
     await pending;

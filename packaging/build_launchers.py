@@ -47,7 +47,8 @@ def build_launchers(package, root, *, cache=None):
     compiler = Path(os.environ["SystemRoot"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     common = [str(compiler), "/nologo", "/target:winexe", "/platform:x64", "/optimize+", "/codepage:65001",
         "/reference:System.Windows.Forms.dll", "/reference:System.Drawing.dll", "/reference:System.Web.Extensions.dll"]
-    subprocess.run(common + ["/main:DesktopProgram", "/out:" + str(package / "DLSS Studio.exe"),
+    subprocess.run(common + ["/main:DesktopProgram", "/win32icon:" + str(root / "app/web/assets/robot.ico"),
+        "/out:" + str(package / "DLSS Studio.exe"),
         "/reference:" + str(package / "Microsoft.Web.WebView2.Core.dll"),
         "/reference:" + str(package / "Microsoft.Web.WebView2.WinForms.dll"),
         str(source / "StudioService.cs"), str(source / "DesktopShell.cs")], check=True)

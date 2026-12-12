@@ -50,6 +50,19 @@ def stage(package, root):
 
 
 def exercise(page, url, out, results, root):
+    def switch_dock(edge):
+        page.locator("#preferences-button").click()
+        page.locator(f'[name="dock"][value="{edge}"]').check()
+        page.keyboard.press("Escape")
+        expect(page.locator("#preferences-button")).to_be_focused()
+        expect(page.locator("html")).to_have_attribute("data-dock", edge)
+        panel = page.locator(".canvas-panel").bounding_box()
+        dock = page.locator(".inspector").bounding_box()
+        if edge == "right":
+            assert dock["x"] >= panel["x"] + panel["width"] - 1
+        else:
+            assert dock["y"] >= panel["y"] + panel["height"] - 1
+
     def get(path):
         response = page.request.get(url + path)
         assert response.ok, (path, response.status)
@@ -100,6 +113,12 @@ def exercise(page, url, out, results, root):
         return job
 
     page.goto(url, wait_until="networkidle")
+    logo = page.locator(".brand-icon")
+    expect(logo).to_be_visible()
+    # CSS reserves the icon box before the bitmap is decoded.
+    expect(logo).to_have_js_property("naturalWidth", 96)
+    expect(logo).to_have_js_property("naturalHeight", 96)
+    expect(page.locator('link[rel="icon"]')).to_have_attribute("href", "/assets/robot.ico")
     page.locator('[data-mode="video"]').click()
     fixture = Path(__file__).parent / "fixtures/video-compare.mp4"
     with page.expect_response(lambda res: res.url == url + "/api/upload") as upload:
@@ -139,6 +158,8 @@ def exercise(page, url, out, results, root):
     page.wait_for_function("videoPlayer.source.currentTime > 0.35")
     page.locator('[data-view="compare"]').click()
     page.wait_for_function("videoPlayer.view==='compare' && !videoPlayer.result.hidden")
+    switch_dock("bottom")
+    expect(page.locator("#paired-view")).to_have_attribute("aria-pressed", "true")
     page.wait_for_timeout(1300)
     playback = page.evaluate("""() => {
         const s=videoPlayer.source,r=videoPlayer.result;
@@ -151,6 +172,44 @@ def exercise(page, url, out, results, root):
     assert abs(playback["source"] - playback["result"]) < .12 and playback["seeks"] <= 2, playback
     page.wait_for_function("!videoPlayer.source.seeking && !videoPlayer.result.seeking")
     page.screenshot(path=out / "gpu-video.png", animations="disabled")
+    # No duplicate videos or settings are created when changing the dock.
+    assert page.locator("video").count() == 2
+    assert page.locator("#settings-form").count() == 1
+    before = page.evaluate("[state.asset.id,state.output.id,videoPlayer.source.currentTime,settings()]")
+    page.locator("#more-button").click()
+    expect(page.locator(".advanced summary")).to_be_focused()
+    page.locator(".advanced summary").click()
+    page.locator("#settings-dialog .done").click()
+    expect(page.locator("#more-button")).to_be_focused()
+    switch_dock("right")
+    expect(page.locator("#video-compare-slider")).to_be_visible()
+    assert page.evaluate("[state.asset.id,state.output.id,videoPlayer.source.currentTime,settings()]") == before
+    page.locator("#next-frame").click()
+    page.wait_for_function("t=>videoPlayer.source.currentTime>t&&!videoPlayer.source.seeking", arg=before[2])
+    page.locator("#test-frame").click()
+    page.wait_for_function("state.framePreview && !state.busy && videoPlayer.canCompare()", timeout=90000)
+    expect(page.locator("#download-label")).to_have_text("下载此帧")
+    switch_dock("bottom")
+    expect(page.locator("#video-frame-result")).to_be_visible()
+    # Exercise the same error handlers as a failed media decode. A failed
+    # preview must never label the source as the enhanced result.
+    page.locator("#video-frame-result").dispatch_event("error")
+    expect(page.locator("#notice")).to_be_visible()
+    expect(page.locator("#notice-text")).to_contain_text("单帧预览加载失败")
+    page.locator("#previous-frame").click()
+    page.wait_for_function("!state.framePreview && !videoPlayer.source.seeking")
+    page.wait_for_function("videoPlayer.canCompare()")
+    page.locator("#paired-view").click()
+    download = page.locator("#download").get_attribute("href")
+    assert download
+    page.locator("#video-result").dispatch_event("error")
+    expect(page.locator("#video-source-label")).to_be_visible()
+    expect(page.locator("#video-result-label")).to_be_hidden()
+    for selector in ("#paired-view", "[data-view=compare]", "[data-view=result]", "#difference-view"):
+        expect(page.locator(selector)).to_be_disabled()
+    expect(page.locator("#download")).to_have_attribute("href", download)
+    results["failed_preview_fallback"] = True
+    results["video_layouts"] = True
     # A shorter range cannot reuse the complete output. It should hit the v3 neural cache.
     settings = dict(first["settings"], job_kind="clip", clip_start=0., clip_duration=1., request_id=None)
     result = page.request.post(url + "/api/jobs", data=settings)
@@ -181,6 +240,54 @@ def exercise(page, url, out, results, root):
         page.locator("#size-preset").select_option(index=0)
         run_job()
     assert results["jobs"][-1]["sha256"] != results["jobs"][-2]["sha256"]
+    page.locator("#paired-view").click()
+    page.locator("#zoom-native").click()
+    page.wait_for_function("document.querySelector('#result-image').naturalWidth>0")
+    assert page.evaluate("""() => {
+        const a=document.querySelector('#source-image').getBoundingClientRect();
+        const b=document.querySelector('#result-image').getBoundingClientRect();
+        return a.width===b.width&&a.x<b.x&&Math.abs(b.width-document.querySelector('#result-image').naturalWidth)<1
+    }""")
+    # The compact drawer must not be trapped behind a fullscreen preview.
+    page.set_viewport_size({"width": 660, "height": 410})
+    page.locator("#fullscreen").click()
+    page.wait_for_function("!!document.fullscreenElement")
+    page.locator(".mobile-settings").click()
+    page.wait_for_function("!document.fullscreenElement")
+    expect(page.locator(".inspector-close")).to_be_focused()
+    page.locator(".inspector-close").click()
+    expect(page.locator(".mobile-settings")).to_be_focused()
+    assert page.evaluate("!document.querySelector('.canvas-panel').inert")
+    results["compact_fullscreen"] = True
+    page.set_viewport_size({"width": 1440, "height": 960})
+    page.locator('[data-theme="light"][type=button]').click()
+    page.reload(wait_until="networkidle")
+    expect(page.locator("html")).to_have_attribute("data-dock", "bottom")
+    expect(page.locator("html")).to_have_attribute("data-theme", "light")
+    switch_dock("right")
+    expect(page.locator("html")).to_have_attribute("data-theme", "light")
+    results["image_layouts"] = results["preferences_restored"] = True
+    # Desktop scaling can leave just 660 × 410 CSS pixels for the preferences.
+    page.set_viewport_size({"width": 660, "height": 410})
+    page.add_init_script("""window.__DLSS_DESKTOP__=true;
+        window.chrome=window.chrome||{};
+        window.chrome.webview={postMessage(){},addEventListener(){}};""")
+    page.reload(wait_until="networkidle")
+    page.locator("#preferences-button").click()
+    dialog = page.locator("#preferences-dialog")
+    expect(dialog.locator(".theme-switch")).to_be_visible()
+    assert dialog.evaluate("el => el.scrollHeight <= el.clientHeight + 1")
+    dialog.locator('[data-theme="dark"]').click()
+    if page.locator("html").get_attribute("data-glass") != "on":
+        dialog.locator("#glass-toggle").click()
+    for edge in ("bottom", "right"):
+        dialog.locator(f'[name="dock"][value="{edge}"]').check()
+        expect(page.locator(".workspace")).to_have_css("background-color", "rgba(0, 0, 0, 0)")
+    dialog.locator(".done").click()
+    expect(page.locator("html")).to_have_attribute("data-theme", "dark")
+    page.set_viewport_size({"width": 1440, "height": 960})
+    expect(page.locator(".appearance-controls .theme-switch")).to_be_visible()
+    results["compact_preferences"] = True
     assert not results["errors"], results["errors"]
 
 

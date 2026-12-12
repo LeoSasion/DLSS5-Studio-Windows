@@ -131,6 +131,7 @@ internal sealed class DesktopShell : Form {
         smoke=test;activateMessage=messageId;
         service.LogName="desktop-server.log";service.InstanceFile="desktop-instance.json";
         Text="DLSS Studio";FormBorderStyle=FormBorderStyle.None;
+        Icon=System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         StartPosition=FormStartPosition.CenterScreen;Size=new Size(1320,820);MinimumSize=new Size(980,700);
         BackColor=Color.FromArgb(1,2,3);Padding=new Padding(4);
         Font=new Font("Microsoft YaHei UI",10);AutoScaleMode=AutoScaleMode.Dpi;
@@ -338,7 +339,7 @@ internal sealed class DesktopShell : Form {
             if(!transparentHost || !await Check("getComputedStyle(document.documentElement).backgroundColor==='rgba(0, 0, 0, 0)' && getComputedStyle(document.body).backgroundColor==='rgba(0, 0, 0, 0)'",3))throw new Exception("Desktop background is not transparent");
             var normalSize=Size;Size=MinimumSize;await Task.Delay(250);
             if(!await Check("document.documentElement.scrollWidth<=innerWidth && document.documentElement.scrollHeight<=innerHeight && document.querySelector('.window-close').getBoundingClientRect().right<=innerWidth && document.querySelector('.inspector').scrollHeight<=document.querySelector('.inspector').clientHeight && document.querySelector('.open-browser')",3))throw new Exception("Compact window overflow");
-            if(!await Check("document.querySelector('#glass-toggle').getBoundingClientRect().right<document.querySelector('.theme-switch').getBoundingClientRect().left && document.querySelector('.mode-tabs').getBoundingClientRect().right+6<document.querySelector('.desktop-actions').getBoundingClientRect().left && document.querySelector('.engine-status').getBoundingClientRect().right+6<document.querySelector('.mode-tabs').getBoundingClientRect().left",3))throw new Exception("Compact appearance controls overlap navigation");
+            if(!await Check("document.querySelector('#preferences-button').getBoundingClientRect().left>=document.querySelector('.theme-switch').getBoundingClientRect().right && document.querySelector('#preferences-dialog #glass-toggle') && document.querySelector('.mode-tabs').getBoundingClientRect().right+6<document.querySelector('.desktop-actions').getBoundingClientRect().left && document.querySelector('.engine-status').getBoundingClientRect().right+6<document.querySelector('.mode-tabs').getBoundingClientRect().left",3))throw new Exception("Compact appearance controls overlap navigation");
             await core.ExecuteScriptAsync("document.querySelector('[data-mode=video]').click();document.querySelector('#video-settings details:last-child summary').click()");
             if(!await Check("document.querySelector('#settings-dialog').open && document.querySelector('#settings-dialog').scrollHeight<=document.querySelector('#settings-dialog').clientHeight && document.querySelector('#settings-form').elements.codec",3))throw new Exception("Video settings dialog overflow or form association lost");
             await core.ExecuteScriptAsync("document.querySelector('#settings-dialog .done').click()");
@@ -396,7 +397,7 @@ internal sealed class DesktopShell : Form {
             using(var file=File.Create(Path.Combine(service.Root,"desktop-video-"+phase+".png")))await core.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png,file);
             if(phase=="compare"){
                 var previous=Size;Size=MinimumSize;await Task.Delay(250);
-                if(!await Check("document.documentElement.scrollWidth<=innerWidth && document.querySelector('#video-stage').scrollWidth<=document.querySelector('#video-stage').clientWidth && ['#trim-start','#trim-end'].every(s=>{const r=document.querySelector(s).getBoundingClientRect(),c=document.querySelector('#canvas').getBoundingClientRect();return r.left>=c.left&&r.right<=c.right}) && !document.querySelector('#frame-test-button')",3))throw new Exception("Compact video transport overflow");
+                if(!await Check("document.documentElement.scrollWidth<=innerWidth && document.querySelector('#video-stage').scrollWidth<=document.querySelector('#video-stage').clientWidth && ['#trim-start','#trim-end'].every(s=>{const r=document.querySelector(s).getBoundingClientRect(),c=document.querySelector('#canvas').getBoundingClientRect();return r.left>=c.left&&r.right<=c.right}) && document.querySelector('#test-frame').getBoundingClientRect().width>0",3))throw new Exception("Compact video transport overflow");
                 using(var file=File.Create(Path.Combine(service.Root,"desktop-video-compact.png")))await core.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png,file);
                 Size=previous;
             }
@@ -460,10 +461,12 @@ internal sealed class DesktopShell : Form {
     async Task VerifyPanelComposition(string name,bool translucent){
         var core=web.CoreWebView2;
         if(!transparentHost || web.DefaultBackgroundColor.A!=0 || !await Check("getComputedStyle(document.documentElement).backgroundColor==='rgba(0, 0, 0, 0)' && getComputedStyle(document.body).backgroundColor==='rgba(0, 0, 0, 0)' && !document.querySelector('#glass-toggle').disabled",3))throw new Exception("Opaque desktop host: "+name);
-        var json=await core.ExecuteScriptAsync("(()=>{const r=s=>document.querySelector(s).getBoundingClientRect(),c=r('.canvas-panel'),i=r('.inspector'),h=r('.topbar'),o=r('.output-bar');return [[(c.right+i.left)/2,c.top+c.height/2],[c.left+50,(h.bottom+c.top)/2],[c.left+50,(c.bottom+o.top)/2],[c.left+30,c.bottom-30]].map(([x,y])=>[Math.round(x*devicePixelRatio),Math.round(y*devicePixelRatio)])})()");
+        // The docks meet at a hairline. Sample clear space along the outer
+        // perimeter and the two real dividers, independent of the panel fill.
+        var json=await core.ExecuteScriptAsync("(()=>{const c=document.querySelector('.canvas-panel').getBoundingClientRect();return [[2,c.top+c.height/2],[c.left+50,2],[c.left+50,innerHeight-2],[c.left+30,c.bottom-30]].map(([x,y])=>[Math.round(x*devicePixelRatio),Math.round(y*devicePixelRatio)])})()");
         var coords=new JavaScriptSerializer().Deserialize<int[][]>(json);
         var points=Array.ConvertAll(coords,p=>new Point(p[0]+web.Left,p[1]+web.Top));
-        var borderJson=await core.ExecuteScriptAsync("[...document.querySelectorAll('.glass')].map(e=>{const r=e.getBoundingClientRect();return [Math.round((r.left+r.width*.4)*devicePixelRatio),Math.round((r.top+(document.documentElement.dataset.theme==='dark'?1:0))*devicePixelRatio)]})");
+        var borderJson=await core.ExecuteScriptAsync("(()=>{const r=s=>document.querySelector(s).getBoundingClientRect(),h=r('.topbar'),i=r('.inspector'),d=devicePixelRatio;return [[Math.round(h.width*.4*d),Math.round(h.bottom*d)-1],[Math.round(i.left*d),Math.round((i.top+i.height*.4)*d)]]})()");
         var borderPoints=new JavaScriptSerializer().Deserialize<int[][]>(borderJson);
         using(var backdrop=new Form{FormBorderStyle=FormBorderStyle.None,ShowInTaskbar=false,TopMost=true,StartPosition=FormStartPosition.Manual,Bounds=Bounds}){
             bool inverted=false,solid=false;
