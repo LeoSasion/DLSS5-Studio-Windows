@@ -19,13 +19,18 @@ struct NrPostSettings {
     std::array<float, 4> protect{{0, 0, 0, 0}};
     float protectSkin = 0.0f;
     float protectHighlights = 0.0f;
+    bool edgeAware = false;
+    bool protectSubtitles = false;
     float renderScale = 1.0f;
     float fps = 30.0f;
     std::string cacheDir;
     std::string cacheKey;
     uint32_t cacheFrames = 0;
+    bool Guided(int w,int h,int dw,int dh) const {
+        return edgeAware && transfer=="sdr" && (dw<w || dh<h);
+    }
     bool Enabled() const {
-        return pixelFormat != "rgba" || transfer != "sdr" || stability > 0 ||
+        return pixelFormat != "rgba" || transfer != "sdr" || stability > 0 || protectSubtitles ||
                protect[2] > 0 || protectSkin > 0 || protectHighlights > 0 || renderScale < 1 ||
                (!cacheDir.empty() && cacheFrames>0);
     }
@@ -227,17 +232,59 @@ inline std::vector<float> Correction(const std::vector<float>& proxy,const std::
         delta[i+c]=SrgbDecode(Clamp01(nrEncoded[i+c]))-proxy[i+c];
     return delta;
 }
+// Pack three bounded log gains and one encoded-luma guide per model pixel.
+// Reconstruct from the linear stage cache too, so a change of reconstruction
+// never needs another network evaluation or an incompatible cache format.
+inline void PrepareGain(std::vector<float>& low,const std::vector<float>& delta) {
+    for(size_t i=0;i<low.size();i+=4) {
+        Rgb encoded{};
+        for(int c=0;c<3;++c) {
+            const float base=low[i+c];
+            encoded[c]=SrgbEncode(Clamp01(base));
+            const float target=SrgbEncode(Clamp01(base+delta[i+c]));
+            low[i+c]=std::log2(std::clamp((target+.015f)/(encoded[c]+.015f),.4f,2.5f));
+        }
+        low[i+3]=Luma(encoded);
+    }
+}
+inline Rgb GuidedCorrection(const std::vector<float>& gain,int w,int h,float x,float y,const Rgb& original) {
+    Rgb encoded{},sum{};
+    for(int c=0;c<3;++c)encoded[c]=SrgbEncode(Clamp01(original[c]));
+    const float guide=Luma(encoded);
+    const int left=static_cast<int>(std::floor(x)),top=static_cast<int>(std::floor(y));
+    float total=0;
+    for(int j=top-1;j<=top+2;++j)for(int i=left-1;i<=left+2;++i) {
+        const size_t k=(static_cast<size_t>(std::clamp(j,0,h-1))*w+std::clamp(i,0,w-1))*4;
+        const float dx=x-i,dy=y-j,diff=(guide-gain[k+3])/.08f;
+        const float weight=std::exp(-.5f*((dx*dx+dy*dy)/(.75f*.75f)+diff*diff));
+        total+=weight;
+        for(int c=0;c<3;++c)sum[c]+=gain[k+c]*weight;
+    }
+    // A thin line absent from the proxy has no trustworthy correction.
+    if(total<=1e-5f)return {};
+    for(int c=0;c<3;++c) {
+        const float target=(encoded[c]+.015f)*std::exp2(sum[c]/total)-.015f;
+        sum[c]=sum[c]==0?0:SrgbDecode(Clamp01(target))-original[c];
+    }
+    return sum;
+}
 inline std::vector<float> Compose(const std::vector<float>& anchor,int w,int h,
                                   const std::vector<float>& delta,int dw,int dh,float detail,float colour,
                                   const NrPostSettings& s) {
-    std::vector<float> result(anchor.size());
+    if(detail==0)return anchor;
+    std::vector<float> result(anchor.size()),gain;
+    if(s.Guided(w,h,dw,dh)) {
+        gain=Resize(anchor,w,h,dw,dh);
+        PrepareGain(gain,delta);
+    }
     const bool hdr=s.transfer!="sdr";
     const bool wide=hdr&&s.primaries!="bt709";
     for(int y=0;y<h;++y)for(int x=0;x<w;++x) {
         const size_t i=(static_cast<size_t>(y)*w+x)*4;
         const Rgb original{{anchor[i],anchor[i+1],anchor[i+2]}};
         const float rx=(x+.5f)*dw/w-.5f,ry=(y+.5f)*dh/h-.5f;
-        Rgb d{{Sample(delta,dw,dh,4,rx,ry,0),Sample(delta,dw,dh,4,rx,ry,1),Sample(delta,dw,dh,4,rx,ry,2)}};
+        Rgb d=gain.empty()?Rgb{{Sample(delta,dw,dh,4,rx,ry,0),Sample(delta,dw,dh,4,rx,ry,1),Sample(delta,dw,dh,4,rx,ry,2)}}
+                          :GuidedCorrection(gain,dw,dh,rx,ry,original);
         if(hdr) {
             if(s.primaries=="smpte432")d=ToP3(d);else if(wide)d=To2020(d);
             // Bounded local gain restores correction amplitude without inverse-tone-map poles.

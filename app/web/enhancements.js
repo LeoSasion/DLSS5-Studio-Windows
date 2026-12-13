@@ -148,6 +148,7 @@
       $('#video-time').title=`原片 ${StudioVideoPlayer.formatTime(chosen.source_time)} · 结果 ${StudioVideoPlayer.formatTime(chosen.result_time)} · 第 ${chosen.index+1} 帧`;
     }catch(error){if(error.status!==404&&current())$('#video-time').title='使用媒体时间对齐；当前帧映射暂不可用'}
   }
+  videoPlayer.alignPaused=alignPaused;
   videoPlayer.source.addEventListener('play',()=>{alignRevision++;stepRevision++});
   videoPlayer.source.addEventListener('seeking',()=>{videoPlayer.exactMapping=null;alignRevision++});
   for(const name of ['pause','seeked'])videoPlayer.source.addEventListener(name,alignPaused);
@@ -253,7 +254,7 @@
     }catch(error){showNotice(error.message,true)}finally{refresh()}
   };
   $('#copy-diagnostics').onclick=async()=>{
-    try{const info=await apiRequest('/api/diagnostics');await navigator.clipboard.writeText(JSON.stringify(info,null,2));$('#diagnostic-status').textContent='诊断已复制，包含组件身份、运行结果与性能记录。'}
+    try{const info=await apiRequest('/api/diagnostics');info.playback=videoPlayer.playbackStats();await navigator.clipboard.writeText(JSON.stringify(info,null,2));$('#diagnostic-status').textContent='诊断已复制，包含组件身份、运行结果与性能记录。'}
     catch(error){$('#diagnostic-status').textContent=`无法复制诊断：${error.message}`}
   };
   $('#continuous-self-test').onclick=async()=>{

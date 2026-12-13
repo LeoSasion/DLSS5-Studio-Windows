@@ -18,7 +18,7 @@ ENCODING_FIELDS = {"codec", "container", "cq", "bitrate", "bitrate_mode", "bit_d
                    "enc_preset", "audio", "prores_profile", "preserve_media", "frame_interpolation"}
 IMAGE_FIELDS = {"size", "style", "preset", "intensity", "local_structure", "local_tone", "skin",
                 "global_tone", "detail", "color", "ui_correction", "auto_mask", "hdr",
-                "protect_region", "protect_skin", "protect_highlights", "render_scale"}
+                "protect_region", "protect_skin", "protect_highlights", "render_scale", "edge_aware"}
 _timeline_cache = {}
 
 
@@ -72,10 +72,14 @@ def canonical_settings(settings, item, *, neural=False):
     values = settings.model_dump() if hasattr(settings, "model_dump") else dict(settings)
     for key in ("asset_id", "request_id", "source_asset_id", "frame_time", "diagnostic"):
         values.pop(key, None)
+    if not values.get("edge_aware") or values.get("render_scale", 1) >= 1:
+        values.pop("edge_aware", None)
+    if not values.get("protect_subtitles"):
+        values.pop("protect_subtitles", None)
     if item["kind"] == "image":
         values = {key: value for key, value in values.items() if key in IMAGE_FIELDS}
         if neural:
-            for key in ("detail", "color", "protect_region", "protect_skin", "protect_highlights"):
+            for key in ("detail", "color", "protect_region", "protect_skin", "protect_highlights", "edge_aware", "protect_subtitles"):
                 values.pop(key, None)
     else:
         values.pop("hdr", None)  # Video transfer is detected from the source.
@@ -138,7 +142,7 @@ def model_stage_key(settings, item, runtime):
         values.pop("clip_duration", None)
         values.pop("frames", None)
         values["clip_start"] = float(values["clip_start"])
-    for key in ("detail", "color", "stability", "protect_region", "protect_skin", "protect_highlights"):
+    for key in ("detail", "color", "stability", "protect_region", "protect_skin", "protect_highlights", "edge_aware", "protect_subtitles"):
         values.pop(key, None)
     value = {"schema": CACHE_SCHEMA, "source": source_fingerprint(item), "kind": item["kind"],
              "runtime": runtime, "settings": values}

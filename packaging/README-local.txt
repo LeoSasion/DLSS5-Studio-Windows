@@ -1,4 +1,4 @@
-DLSS Studio · Windows x64 · v1.5.0-preview.7 · 双布局本地构建
+DLSS Studio · Windows x64 · v1.5.0-preview.8 · 双布局本地构建
 
 使用可写的独立文件夹，保留整个目录。双击 DLSS Studio.exe 打开工作台。窗口右上角可以在浏览器打开同一工作台。桌面窗口需要 Microsoft WebView2。本目录使用独立的历史和缓存，原来的安装与在途任务应保留在原目录。
 
@@ -14,4 +14,4 @@ DLSS Studio · Windows x64 · v1.5.0-preview.7 · 双布局本地构建
 
 本地构建包含工作台、内置 Python、FFmpeg、原生引擎及按显卡选用的 NR 组件。需要兼容的 NVIDIA 显卡与驱动。可选 Maxine 与 FRUC 运行库未随此包分发，相关功能依本机可用组件而定。第三方说明见 licenses 和 THIRD-PARTY-NOTICES.md。根目录 manifest.json 供文件完整性核对使用。
 
-本目录为本地完整构建。公开更新包及校验文件见 https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.7
+本目录为本地完整构建。公开更新包及校验文件见 https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.8

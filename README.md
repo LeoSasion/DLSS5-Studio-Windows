@@ -2,7 +2,7 @@
 
 面向 Windows 的本地 DLSS 图片与视频增强工作台，提供中文界面、深浅主题和无边框独立窗口。
 
-**[v1.5.0-preview.7 Windows x64 更新包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.7)** · [正式版 v1.4.0](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.4.0)
+**[v1.5.0-preview.8 Windows x64 更新包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.8)** · [正式版 v1.4.0](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.4.0)
 
 ## 快速使用
 
@@ -10,14 +10,14 @@
 2. 双击 `DLSS Studio.exe`。包内提供 Python、依赖、FFmpeg 和处理引擎。Windows 10/11 x64 需要兼容的 NVIDIA 显卡和驱动。独立窗口使用 Microsoft WebView2，缺少时可通过包内引导程序安装。
 3. 选取图片或视频，设置输出分辨率、画面风格和增强强度。处理完成后选择分割或并排查看结果，点击“下载结果”保存。
 
-**本次预览版**支持在右上角齿轮的“偏好设置”里将功能区放在右方或下方。切换布局时保留当前素材、参数和播放位置。NR 运行库保持 **310.9.16.0**。
+**本次预览版**新增暂停调参预览、双路播放诊断、低分辨率边缘重建、烧录字幕保护与 PNG 序列导出。支持在右上角齿轮的“偏好设置”里将功能区放在右方或下方。切换布局时保留当前素材、参数和播放位置。NR 运行库保持 **310.9.16.0**。
 
 [右方布局实测](docs/desktop.png) · [下方布局实测](docs/desktop-light.png) · [界面验收记录](design-qa.md)
 
 ### 安装 Windows 预览版
 
 1. 将 [v1.4.0 Windows x64 完整包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.4.0/DLSS-Studio-Windows-x64.zip) 解压到一个新的可写目录。已有预览版的用户也请从新的 v1.4.0 副本开始，保留原目录。
-2. 在 [预览版发布页](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.7) 下载 `DLSS-Studio-v1.5.0-preview.7-Update.zip`，校验 SHA-256 后解压到刚准备的新目录，使 `apply-preview.py` 与 `DLSS Studio.exe` 同级。
+2. 在 [预览版发布页](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.8) 下载 `DLSS-Studio-v1.5.0-preview.8-Update.zip`，校验 SHA-256 后解压到刚准备的新目录，使 `apply-preview.py` 与 `DLSS Studio.exe` 同级。
 3. 先关闭工作台，在该目录打开 PowerShell，运行以下命令。更新程序会先下载并校验固定版本的 FFmpeg，再应用预览文件。安装完成后，双击 `DLSS Studio.exe`。
 
    ```powershell
@@ -57,6 +57,15 @@
 | RTX 30 | Maxine VSR High 路径；尚未实机验证 | FRUC 开发预览，需另取官方 Optical Flow SDK 5.0.7 构建；**尚未用官方 SDK 构建或在 RTX 30 实机验证**。不支持把 VFG 当作 RTX 30 的备用方案 |
 
 HDR 和可变帧率没有纳入本轮补帧预览。RTX 30 的 FRUC 开发配置见[本地构建说明](packaging/README-nvidia-video.md)。
+
+### v1.5.0-preview.8 流畅对比与边缘重建
+
+- 双视频对比会记录两路帧间隔、缓冲和丢帧。持续卡顿且结果尺寸超过 720p 时，可在本机生成较小的播放副本。暂停后恢复原结果预览。偏好设置可关闭自动切换。
+- 在已完成的 SDR 结果上暂停，调整效果融合、色彩融合、肤色及高光保护，即可查看当前画面的近似效果。重新处理后才会更新下载文件。预览使用显示图像，已被遮挡或压缩的细节可能无法恢复。
+- 高级设置新增可选的低分辨率边缘重建，适用于 50% 和 75% SDR 推理。运动与时序新增烧录字幕保护，主要面向画面下方的浅色高对比字幕。默认关闭，独立字幕轨不受影响。
+- 点击复制按钮或按 Ctrl+Shift+C，可复制原画、已生成结果、分割或并排对比。复制的是显示用画面，HDR 母版请使用下载结果。
+- 视频导出设置支持从已完成的成片生成 PNG 序列 ZIP，含逐帧时间戳清单。可取消、校验并补写。SDR 可用 8 位或 16 位，PQ/HLG 使用 16 位。序列不包含音频。
+- “我的设置”增加人像、电影、动画配方。高级设置按显卡和处理阶段估算显存，提示只作参考。
 
 ### v1.5.0-preview.7 双布局工作台
 

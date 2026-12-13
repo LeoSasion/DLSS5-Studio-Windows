@@ -1,6 +1,7 @@
 // Included by nr.cpp: access to the same NGX shim, SR cache and bounded queues.
 #include "nr_video_cache.h"
 #include "nr_video_passthrough.h"
+#include "nr_subtitles.h"
 namespace {
 int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned inH,
                     const NrModelParams& model,float detail,float colour,bool hdr,float scale,
@@ -250,6 +251,7 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
                 bytes=gpuPost.Process(anchor.px,output,motion,frame.reset,detail,colour,batchNr);
                 if(batchNr)gpuNrMs+=gpu.LastGpuMs();
                 gpuPostMs+=gpuPost.LastGpuMs();
+                if(post.protectSubtitles&&detail!=0)NrPost::RestoreSubtitles(anchor.px,tW,tH,post,bytes);
             }
             composeMs+=elapsed(t);
             OutputFrame packet;

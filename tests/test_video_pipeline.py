@@ -734,6 +734,29 @@ class VideoPipelineTests(unittest.TestCase):
         self.assertTrue(all(update["phase"]=="preview" and 0<=update["progress"]<=99 for update in updates))
         self.assertGreater(updates[-1]["preview_frame"],0)
 
+    def test_playback_copy_is_muted_downsized_and_preserves_variable_frame_times(self):
+        import studio_previews
+        source=self.root/"result.mkv"
+        self.command(["-f","lavfi","-i","testsrc2=s=1600x900:r=24:d=0.5","-f","lavfi","-i","sine=duration=0.5",
+                      "-vf","select='not(eq(mod(n,3),1))'","-fps_mode","passthrough",
+                      "-c:v","ffv1","-c:a","pcm_s16le",source])
+        before=digest(source)
+        times=source_timeline(self.ffprobe,source,nr_video.probe(self.ffprobe,str(source)))
+        target=self.root/"playback.mp4"
+        group=ProcessGroup()
+        try:
+            self.assertTrue(studio_previews.playback(source,target,group,False))
+            info=nr_video.probe(self.ffprobe,str(target))
+            self.assertEqual((info["w"],info["h"],info["video_codec"]),(1280,720,"h264"))
+            self.assertFalse(info.get("audio_streams"))
+            after=source_timeline(self.ffprobe,target,info)
+            np.testing.assert_allclose(times["pts"],after["pts"],atol=.000001)
+            self.assertFalse(studio_previews.playback(target,self.root/"redundant.mp4",group,False))
+            self.assertEqual(before,digest(source))
+            self.assertFalse(list(self.root.glob("*.partial.mp4")))
+        finally:
+            group.close()
+
     def test_timeline_cache_invalidates_source_tool_and_payload_changes(self):
         path=self.root/"source.timeline.json"
         timeline={"pts":[0,.05,.15],"end":.2,"origin":0}

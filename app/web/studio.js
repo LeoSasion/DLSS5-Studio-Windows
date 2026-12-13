@@ -5,7 +5,7 @@ const state = {epoch:0, restoring:false, mode:'image', asset:null, output:null, 
 const sessions = {image:null,video:null};
 let options = {containers:{hevc_nvenc:['mp4','mkv','mov']}};
 let dragDepth=0, pollTimer=0, polling=false;
-const videoFields=new Set(["motion_engine","motion","motion_vis","codec","container","bit_depth","cq","bitrate","bitrate_mode","audio","enc_preset","prores_profile","frames","stability","preserve_media","timing_mode","frame_interpolation"]);
+const videoFields=new Set(["protect_subtitles","motion_engine","motion","motion_vis","codec","container","bit_depth","cq","bitrate","bitrate_mode","audio","enc_preset","prores_profile","frames","stability","preserve_media","timing_mode","frame_interpolation"]);
 const showNotice = (text,error=false) => {$('#notice-text').textContent=text;$('#notice').hidden=false;$('#notice').classList.toggle('error',error)};
 const videoPlayer = new StudioVideoPlayer({onChange:refreshVideoControls,onFrameCleared(){
   state.framePreview=null;
@@ -14,7 +14,7 @@ const videoPlayer = new StudioVideoPlayer({onChange:refreshVideoControls,onFrame
 const previewZoom = new StudioZoom(()=>{
   if(!state.asset)return null;
   if(state.mode==='image')return {stage:$('#image-stage'),area:$('#canvas'),width:state.view==='original'?state.sourceWidth:$('#result-image').naturalWidth||state.sourceWidth};
-  return {stage:$('#video-viewport'),area:$('#video-picture'),width:state.framePreview&&state.view!=='original'?$('#video-frame-result').naturalWidth||state.sourceWidth:state.view==='original'?videoPlayer.source.videoWidth||state.sourceWidth:videoPlayer.result.videoWidth||state.sourceWidth};
+  return {stage:$('#video-viewport'),area:$('#video-picture'),width:state.framePreview&&state.view!=='original'?$('#video-frame-result').naturalWidth||state.sourceWidth:state.view==='original'?videoPlayer.source.videoWidth||state.sourceWidth:videoPlayer.resultDisplayWidth()||state.sourceWidth};
 });
 videoPlayer.onGeometry=()=>previewZoom.fit();
 function currentOutput(){
@@ -84,7 +84,7 @@ function paintComparison(){
 function setComparisonLayout(side){
   paired=side;
   paintComparison();
-  fitStage();
+  fitStage();window.StudioQuick?.update();
 }
 function view(value){
   if(value!=='original'&&!hasPreview())return;
@@ -99,7 +99,7 @@ function view(value){
     videoPlayer.setView(value);
     if(changed)window.StudioEnhancements?.viewChanged();
   }else fitStage();
-  previewZoom.reset();saveSession();
+  previewZoom.reset();saveSession();window.StudioQuick?.update();
 }
 $$('.view-switch button').forEach(button=>button.addEventListener('click',()=>{
   const value=button.dataset.view||'compare';
@@ -386,7 +386,7 @@ $('#start-button').addEventListener('click',async()=>{
   view('original');refreshControls();$('#notice').hidden=true;showProgress({message:'准备处理…'});
   try{await submitJob(payload)}catch(e){state.busy=false;showNotice(e.message,true);status('无法开始','error');refreshControls();saveSession()}
 });
-const frameFields=['size','style','intensity','local_structure','local_tone','skin','global_tone','detail','color','ui_correction','auto_mask','hdr','protect_region','protect_skin','protect_highlights','render_scale'];
+const frameFields=['size','style','intensity','local_structure','local_tone','skin','global_tone','detail','color','ui_correction','auto_mask','hdr','protect_region','protect_skin','protect_highlights','render_scale','edge_aware'];
 $('#test-frame').addEventListener('click',renderFrame);
 async function renderFrame(){
   if(state.mode!=='video'||$('#test-frame').disabled||!videoPlayer.canCapture())return;

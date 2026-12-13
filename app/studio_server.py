@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Literal, get_args
 
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ConfigDict, model_validator
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -31,6 +31,8 @@ import studio_cache
 import studio_diagnostics
 import image_normalization
 import studio_previews
+import studio_sequence
+import studio_vram
 from gpu_runtime import GpuRuntime
 from process_runner import ProcessGroup, RenderCancelled
 from runtime_identity import pending_ota_only
@@ -66,13 +68,15 @@ async def lifespan(_api):
             event.set()
         for event in source_preview_cancellation.values():
             event.set()
-        owned = list(runners.values()) + list(source_preview_runners.values())
+        owned = list(runners.values()) + list(source_preview_runners.values()) + list(playback_runners.values())
+        owned.extend(sequence_runners.values())
     for group in owned:
         group.cancel()
     # The shell waits for the service to exit before closing the Windows job.
     # Queued callbacks can be dropped here: their records remain queued on disk.
     worker.shutdown(wait=True, cancel_futures=True)
     preview_worker.shutdown(wait=True, cancel_futures=True)
+    sequence_worker.shutdown(wait=True)
     with mutex:
         if any(job.get("storage_warning") for job in jobs.values()):
             try:
@@ -100,6 +104,9 @@ uploading_ids = set()
 cache_leases = set()
 transition_pending = threading.Event()
 source_preview_queued, source_preview_runners, source_preview_cancellation = set(), {}, {}
+playback_runners = {}
+sequence_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="png-export")
+sequences, sequence_runners, sequence_downloads = {}, {}, set()
 ACTIVE = studio_storage.ACTIVE
 RETAINED = studio_storage.RETAINED
 assets, jobs, storage_warning = studio_storage.open_history(STATE_FILE, ROOT)
@@ -327,7 +334,8 @@ def health():
     # checks and slow history readers must not delay the desktop close guard.
     states = [j.get("status") for j in jobs.copy().values()]
     return {"app": "dlss-studio", "instance": hashlib.sha256(str(ROOT).lower().encode()).hexdigest(),
-            "busy": transition_pending.is_set() or any(status in ACTIVE for status in states) or bool(uploading_ids) or bool(source_preview_queued),
+            "busy": (transition_pending.is_set() or any(status in ACTIVE for status in states)
+                     or bool(uploading_ids or source_preview_queued or sequence_runners or sequence_downloads)),
             "queued": states.count("queued"), "paused": states.count("paused"),
             "storage_warning": storage_warning}
 
@@ -362,6 +370,8 @@ class Settings(BaseModel):
     protect_skin: float = Field(0, ge=0, le=1)
     protect_highlights: float = Field(0, ge=0, le=1)
     render_scale: float = Field(1, ge=.5, le=1)
+    edge_aware: bool = False
+    protect_subtitles: bool = False
     motion: bool = True
     motion_vis: bool = False
     motion_engine: str = "auto"
@@ -418,6 +428,10 @@ def model_args(s, for_video=False, selection=None):
         args[args.index("--nr-preset") + 1] = str(selection.nr_preset)
     args += ["--nr-stability", str(s.stability), "--nr-protect-skin", str(s.protect_skin),
              "--nr-protect-highlights", str(s.protect_highlights), "--nr-render-scale", str(s.render_scale)]
+    if s.edge_aware and s.render_scale < 1:
+        args += ["--nr-edge-aware", "1"]
+    if for_video and s.protect_subtitles:
+        args += ["--nr-protect-subtitles", "1"]
     if s.protect_region:
         args += ["--nr-protect", ",".join(str(value) for value in s.protect_region)]
     return args
@@ -1603,6 +1617,177 @@ def job_timeline(jid: str, time: float = 0, count: int = 5):
         return {"frames": [], "exact": False}
 
 
+def playback_files(jid):
+    job = jobs.get(jid)
+    if not job or job["status"] != "done" or not job.get("resume_supported") or not job.get("preview_path"):
+        raise HTTPException(404, "没有可用的视频结果。")
+    try:
+        source = studio_cache.owned_path(OUTPUTS, Path(job["preview_path"]).relative_to(OUTPUTS))
+        target = studio_cache.owned_path(OUTPUTS, jid + "/playback-720.mp4")
+    except (OSError, ValueError):
+        raise HTTPException(404, "预览不可用。")
+    if not source.is_file() or not target.parent.is_dir():
+        raise HTTPException(404, "预览已失效。")
+    return source, target
+
+
+@api.post("/api/jobs/{jid}/playback")
+def prepare_playback(jid: str):
+    # Triggered only after repeated stalls. A duplicate request can keep playing
+    # the normal result instead of occupying a second encoder.
+    with mutex:
+        source, target = playback_files(jid)
+        if target.is_file():
+            return {"url": f"/api/jobs/{jid}/playback/preview"}
+        if playback_runners or shutdown_requested.is_set():
+            return {"url": None}
+        group = ProcessGroup(priority=0x4000 if os.name == "nt" else 0)
+        playback_runners[jid] = group
+    try:
+        if studio_previews.playback(source, target, group, NVENC_AVAILABLE):
+            return {"url": f"/api/jobs/{jid}/playback/preview"}
+    except (RenderCancelled, RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+        logging.info("Comparison proxy unavailable", exc_info=True)
+    finally:
+        group.close()
+        with mutex:
+            playback_runners.pop(jid, None)
+    return {"url": None}
+
+
+@api.get("/api/jobs/{jid}/playback/preview")
+def playback_preview(jid: str):
+    with mutex:
+        _, path = playback_files(jid)
+        if not path.is_file():
+            raise HTTPException(404, "流畅预览尚未准备好。")
+    return FileResponse(path, media_type="video/mp4")
+
+
+@api.post("/api/vram")
+def estimate_vram(s: Settings):
+    with mutex:
+        item = assets.get(s.asset_id)
+        if not item:
+            raise HTTPException(404, "素材不存在。")
+    return studio_vram.estimate(item, s, GPU)
+
+
+def sequence_master(jid):
+    job = jobs.get(jid)
+    if not job or job.get("status") != "done" or not job.get("resume_supported") or not job.get("result_path"):
+        raise HTTPException(404, "请先完成视频处理。")
+    try:
+        path = studio_cache.owned_path(OUTPUTS, Path(job["result_path"]).relative_to(OUTPUTS))
+        if path.parent == OUTPUTS / jid and path.is_file():
+            return path
+    except (OSError, ValueError):
+        pass
+    raise HTTPException(404, "成片已失效，无法导出序列。")
+
+
+def sequence_view(jid):
+    state = sequences.get(jid, {})
+    return {key: state.get(key, value) for key, value in dict(
+        status="idle", frames=0, total=0, reused=0, bit_depth=None, transfer=None,
+        message="", download=None).items()}
+
+
+def run_sequence(jid, source, digest, depth, group):
+    def update(**values):
+        with mutex:
+            if not group.cancelled.is_set():
+                sequences[jid].update(values)
+
+    result = dict(status="error", message="PNG 导出失败，请检查磁盘空间和视频文件后重试。")
+    try:
+        folder = studio_sequence.export(source, digest, depth, group, update)
+        result = dict(status="done", folder=folder, message="PNG 序列已就绪。",
+                      download=f"/api/jobs/{jid}/sequence/download")
+    except studio_sequence.SequenceError as exc:
+        result["message"] = str(exc)
+    except RenderCancelled:
+        pass
+    except Exception:
+        logging.exception("PNG export failed")
+    finally:
+        group.close()
+        with mutex:
+            sequence_runners.pop(jid, None)
+            if group.cancelled.is_set():
+                result = dict(status="cancelled", message="已取消，重新导出时将校验并复用完整帧。")
+            sequences[jid].update(result)
+
+
+@api.post("/api/jobs/{jid}/sequence")
+def start_sequence(jid: str, depth: Literal["auto", "8", "16"] = "auto"):
+    with mutex:
+        source = sequence_master(jid)
+        if jid in sequence_runners:
+            return sequence_view(jid)
+        if sequence_runners or jid in sequence_downloads or shutdown_requested.is_set():
+            raise HTTPException(409, "请等待当前序列导出或下载完成。")
+        group = ProcessGroup(priority=0x4000 if os.name == "nt" else 0)
+        sequence_runners[jid] = group
+        sequences[jid] = dict(status="running", message="正在校验成片…")
+        try:
+            sequence_worker.submit(run_sequence, jid, source, jobs[jid].get("result_sha256"), depth, group)
+        except RuntimeError as exc:
+            sequence_runners.pop(jid)
+            sequences.pop(jid)
+            group.close()
+            raise HTTPException(503, "服务正在退出。") from exc
+        return sequence_view(jid)
+
+
+@api.get("/api/jobs/{jid}/sequence")
+def sequence_status(jid: str):
+    with mutex:
+        sequence_master(jid)
+        return sequence_view(jid)
+
+
+@api.post("/api/jobs/{jid}/sequence/cancel")
+def cancel_sequence(jid: str):
+    with mutex:
+        sequence_master(jid)
+        group = sequence_runners.get(jid)
+        if group:
+            sequences[jid].update(status="cancelling", message="正在取消序列导出…")
+            group.cancel()
+        return sequence_view(jid)
+
+
+@api.get("/api/jobs/{jid}/sequence/download")
+def download_sequence(jid: str):
+    class Archive(StreamingResponse):
+        # BackgroundTask is not guaranteed to run on a disconnected client.
+        async def __call__(self, scope, receive, send):
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                with mutex:
+                    sequence_downloads.discard(jid)
+
+    with mutex:
+        source = sequence_master(jid)
+        state = sequences.get(jid, {})
+        if state.get("status") != "done" or jid in sequence_downloads:
+            raise HTTPException(409, "序列尚未就绪或正在下载。")
+        try:
+            folder = studio_cache.owned_path(source.parent, state["folder"].name)
+            manifest = studio_cache.owned_path(folder, "manifest.json")
+            if not manifest.is_file():
+                raise ValueError()
+        except (ValueError, OSError) as exc:
+            raise HTTPException(404, "序列已失效，请重新导出。") from exc
+        response = Archive(studio_sequence.archive(folder, state["total"]), media_type="application/zip",
+                           headers={"Content-Disposition": f'attachment; filename="sequence-{jid[:8]}.zip"',
+                                    "Cache-Control": "no-store"})
+        sequence_downloads.add(jid)
+        return response
+
+
 @api.get("/api/jobs/{jid}/{action}")
 def result_file(jid: str, action: str):
     with mutex:
@@ -1640,7 +1825,8 @@ def cache_stats():
 
 
 def cleanup_scope(request):
-    return studio_cleanup.scope(request, jobs, assets, cache_leases | set(runners),
+    leases = cache_leases | set(runners) | set(playback_runners) | set(sequence_runners) | sequence_downloads
+    return studio_cleanup.scope(request, jobs, assets, leases,
                                 uploading_ids | source_preview_queued, time.time())
 
 
@@ -1681,6 +1867,9 @@ def cleanup_cache(request: Cleanup):
             for entry, _, records, record in pending:
                 records[entry["id"]] = record
             raise HTTPException(507, "记录未能保存，未清理文件。请检查磁盘空间。") from exc
+        for entry, _, _, _ in pending:
+            if entry["kind"] != "asset":
+                sequences.pop(entry["id"], None)
     removed, skipped, freed = 0, [], 0
     for entry, parent, records, record in pending:
         try:

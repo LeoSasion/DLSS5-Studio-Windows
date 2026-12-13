@@ -1,4 +1,4 @@
-DLSS Studio v1.5.0-preview.7 — 双布局工作台与同步预览（Windows x64）
+DLSS Studio v1.5.0-preview.8 — 流畅对比与边缘重建（Windows x64）
 
 先把正式版 v1.4.0 Windows x64 完整包解压到新目录，再将本更新包解压到同一目录。关闭工作台后，在该目录运行 .\runtime\python.exe .\apply-preview.py，安装成功后双击 DLSS Studio.exe。NR 运行库保持 310.9.16.0。NVENC 初始化失败可复用已完成的增强结果改用 CPU 编码。
 
@@ -8,7 +8,9 @@ DLSS Studio v1.5.0-preview.7 — 双布局工作台与同步预览（Windows x64
 
 图片和视频都可在“分割”和“并排”之间切换。拖动分隔线查看前后细节，点击当前缩放比例回到 100%。按 Alt 加左右方向键逐帧查看。用时间轴两端选择处理范围，点“单帧测试”检查效果，播放或拖动时间轴即可回到视频。
 
-浏览器预览不影响实际输出。增强视频预览加载失败时界面会回到原片，成片仍可下载。
+在“高级设置”中，50% 和 75% 推理可开启 SDR 边缘重建。选择“运动与时序”可启用浅色烧录字幕保护。“我的设置”提供人像、电影和动画配方。
+
+暂停后调整融合与保护可预览近似效果，需重新处理才能更新成片。Ctrl+Shift+C 复制当前预览中的原画、已生成结果或对比画面。“视频导出”可从成片生成带时间戳的 PNG 序列。预览副本不影响实际输出。增强视频预览加载失败时界面会回到原片，成片仍可下载。
 
 “最近结果”中的“打开素材”切换前台，“后台继续”保留正在查看的素材。清理前核对预览，活动、暂停和已标记满意的结果受到保护。若历史索引只读，先完整备份旧目录再恢复。
 
@@ -20,5 +22,5 @@ Maxine VSR/VFG 和 FRUC 不随本 ZIP 分发。启用 Maxine 时，请先退出�
 
 RTX 40/50 的补帧方案是 Maxine VFG；在 RTX PRO 6000 Blackwell 上验证了短样片，RTX 40 尚未实机验证；未进行长片压力测试。RTX 30 的 FRUC 仍是开发预览，需 NVIDIA Optical Flow SDK 5.0.7，尚未实机验证；不要将它视为已交付的补帧功能。
 
-发布页：https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.7
+发布页：https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.8
 准备方法：https://github.com/LeoSasion/DLSS5-Studio-Windows#使用-nvidia-超分和补帧

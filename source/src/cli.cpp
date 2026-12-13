@@ -58,6 +58,8 @@ void PrintUsage() {
         "  --nr-protect <rect>  Preserve original in normalized x,y,width,height region\n"
         "  --nr-protect-skin <f> Color-based skin protection, 0..1 (default 0)\n"
         "  --nr-protect-highlights <f> Highlight protection, 0..1 (default 0)\n"
+        "  --nr-protect-subtitles <0|1> Protect light burned-in subtitles in lower video (default 0)\n"
+        "  --nr-edge-aware <0|1> Guided log-gain reconstruction for reduced SDR inference (default 0)\n"
         "  --nr-render-scale <f> NR working scale, .5..1; output geometry is unchanged\n"
         "  --nr-fps <f>         Media rate for stability response (default 30)\n"
         "  --nr-cache-dir <dir> Save bounded image NR stages for later recomposition\n"
@@ -230,6 +232,11 @@ Options ParseArgs(int argc, char** argv, bool* wantHelp) {
             o.nrPost.protectSkin=toFloat(need(i,"--nr-protect-skin"),"--nr-protect-skin");
         } else if (a == "--nr-protect-highlights") {
             o.nrPost.protectHighlights=toFloat(need(i,"--nr-protect-highlights"),"--nr-protect-highlights");
+        } else if (a == "--nr-edge-aware" || a == "--nr-protect-subtitles") {
+            const auto flag=need(i,a.c_str());
+            if(flag!="0" && flag!="1")throw ToolError(a+" must be 0 or 1");
+            if(a=="--nr-edge-aware")o.nrPost.edgeAware=flag=="1";
+            else o.nrPost.protectSubtitles=flag=="1";
         } else if (a == "--nr-render-scale") {
             o.nrPost.renderScale=toFloat(need(i,"--nr-render-scale"),"--nr-render-scale");
         } else if (a == "--nr-fps") {
@@ -295,6 +302,8 @@ Options ParseArgs(int argc, char** argv, bool* wantHelp) {
     if(o.nrPost.renderScale<.5f || o.nrPost.renderScale>1)throw ToolError("--nr-render-scale must be .5..1");
     if(o.nrPost.fps<=0 || o.nrPost.fps>1000)throw ToolError("--nr-fps must be positive and <=1000");
     if(o.nrPost.cacheKey.size()>256)throw ToolError("--nr-cache-key is too long");
+    if(o.nrHdr)o.nrPost.edgeAware=false;
+    if(o.nrPost.protectSubtitles&&!o.nrVideo)throw ToolError("--nr-protect-subtitles requires --nr-video");
     if(o.nrVideo&&!o.nrPost.cacheDir.empty()&&(!o.nrPost.cacheFrames||o.nrPost.cacheKey.empty()))
         throw ToolError("video NR cache requires --nr-cache-frames and --nr-cache-key");
     if(o.nrPost.transfer!="sdr" && o.nrPost.pixelFormat!="rgba64le")throw ToolError("HDR requires --nr-pixel-format rgba64le");

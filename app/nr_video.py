@@ -454,6 +454,8 @@ def build_parser():
     g.add_argument("--nr-protect-skin", type=float, default=0, help="original skin protection (0-1)")
     g.add_argument("--nr-protect-highlights", type=float, default=0, help="original highlight protection (0-1)")
     g.add_argument("--nr-render-scale", type=float, default=1, help="NR work scale, output geometry remains unchanged (0.5-1)")
+    g.add_argument("--nr-edge-aware", type=int, choices=(0, 1), default=0, help="guided SDR reconstruction at reduced resolution")
+    g.add_argument("--nr-protect-subtitles", type=int, choices=(0, 1), default=0, help="protect high-contrast burnt-in captions")
     g.add_argument("--nr-cache-key", default="", help="runtime/model identity for bounded pre-composite NR frame reuse")
     g.add_argument("--nr-ui-correction", type=int, default=0, help="DLSSNR.UICorrection (0/1)")
     g.add_argument("--nr-auto-mask", action="store_true", help="enable DLSSNR.UseAutoMask")

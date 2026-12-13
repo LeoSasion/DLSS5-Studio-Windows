@@ -40,7 +40,11 @@ The P3-D65 matrices were derived by multiplying the linear RGB/XYZ rational matr
 - `--nr-protect x,y,width,height`: normalized original-image protection rectangle. `--nr-protect-region` is an alias. The inside is fully protected, with a narrow outer feather.
 - `--nr-protect-skin 0..1`: conservative color-based skin protection. This is not semantic face recognition or identity restoration.
 - `--nr-protect-highlights 0..1`: reduce enhancement corrections in source highlights.
+- `--nr-edge-aware 0|1` enables a luminance-guided 4×4 reconstruction of bounded per-channel log gains for reduced SDR inference. Full-size inference and HDR retain their original correction path. Off by default.
+- `--nr-protect-subtitles 0|1` restores high-contrast light strokes detected in the lower 40% of each video frame from the pre-NR anchor. The mask is rebuilt each frame with no temporal carry. Coloured, faint or unusually placed text may need manual protection. This step precedes external frame interpolation. Off by default.
 - `--nr-render-scale .5..1`: scale only the NR proxy and motion guides, then reconstruct corrections onto the full-resolution anchor. Output dimensions and original high-frequency texture are retained. Default 1 does not reduce inference resolution.
+
+Edge-aware reconstruction and subtitle protection change composition only. They may reuse the same raw model cache. A completed output or resumed composition must match both settings.
 
 The existing model controls keep their previous ranges, including 0–200% controls and 0–100% color blending. `--nr-detail` and `--nr-color` are output composition controls; they do not change the model identity.
 

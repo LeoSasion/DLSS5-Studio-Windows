@@ -7,7 +7,7 @@ cbuffer Settings:register(b0) {
     float Detail;float Colour;float Stability;float HistoryWeight;
     uint Reset;uint Transfer;uint Gamut;uint Sixteen;
     float4 Protect;
-    float Skin;float Highlights;float2 Padding;
+    float Skin;float Highlights;uint Guided;uint Padding;
 };
 Texture2D<float4> A:register(t0);
 Texture2D<float4> B:register(t1);
@@ -72,7 +72,15 @@ float3 history(float2 p) {
 }
 [numthreads(8,8,1)]void Correction(uint3 id:SV_DispatchThreadID) {
     if(any(id.xy>=ModelSize))return;
-    FloatOut[id.xy]=float4(dec(saturate(A.Load(int3(id.xy,0)).rgb))-B.Load(int3(id.xy,0)).rgb,0);
+    float3 value=A.Load(int3(id.xy,0)).rgb,base=B.Load(int3(id.xy,0)).rgb;
+    [branch]if(Guided!=0) {
+        // With stabilization A is the linear correction. Otherwise A is
+        // the raw sRGB prediction. Compute nonlinear gain only once per tap.
+        float3 src=enc(saturate(base));
+        float3 target=Stability>0?enc(saturate(base+value)):saturate(value);
+        float3 gain=clamp((target+.015)/(src+.015),.4,2.5);
+        FloatOut[id.xy]=float4(log2(gain),luma(src));
+    } else FloatOut[id.xy]=float4(dec(saturate(value))-base,0);
 }
 [numthreads(8,8,1)]void Stabilize(uint3 id:SV_DispatchThreadID) {
     if(any(id.xy>=ModelSize))return;
@@ -110,12 +118,33 @@ float3 encodeSignal(float3 v) {
     }
     return saturate(enc(v));
 }
+float3 guidedDelta(float2 at,float3 original) {
+    float3 src=enc(saturate(original));
+    float guide=luma(src);
+    int2 origin=int2(floor(at)),hi=int2(ModelSize)-1;
+    float3 sum=0;
+    float total=0;
+    [unroll]for(int y=-1;y<=2;++y)[unroll]for(int x=-1;x<=2;++x) {
+        int2 q=origin+int2(x,y);
+        float4 packed=B.Load(int3(clamp(q,0,hi),0));
+        float2 offset=at-float2(q);
+        float diff=(guide-packed.w)/.08;
+        float weight=exp(-.5*(dot(offset,offset)/(.75*.75)+diff*diff));
+        total+=weight;
+        sum+=weight*packed.rgb;
+    }
+    if(total<=1e-5)return 0;
+    float3 target=(src+.015)*exp2(sum/total)-.015;
+    return dec(saturate(target))-original;
+}
 [numthreads(8,8,1)]void Compose(uint3 id:SV_DispatchThreadID) {
     if(any(id.xy>=Size))return;
     float4 original=A.Load(int3(id.xy,0));float3 result=original.rgb;
     if(Detail!=0) {
         float2 at=(float2(id.xy)+.5)*float2(ModelSize)/float2(Size)-.5;
-        float3 delta=bilinear(B,at,int2(ModelSize)).rgb;
+        float3 delta;
+        [branch]if(Guided!=0)delta=guidedDelta(at,original.rgb);
+        else delta=bilinear(B,at,int2(ModelSize)).rgb;
         if(Transfer!=0)delta=from709(delta)*min(4,1+max(0,sourceLuma(original.rgb)));
         float protect=0;
         if(Protect.z>0&&Protect.w>0) {

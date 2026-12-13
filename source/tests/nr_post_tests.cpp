@@ -1,4 +1,5 @@
 #include "nr_post.h"
+#include "nr_subtitles.h"
 #include <cstdio>
 #include <stdexcept>
 
@@ -65,6 +66,60 @@ static void TestProtection(){
     s.protect={{0,0,0,0}};s.protectHighlights=1;
     Near(NrPost::ProtectWeight({{1,1,1}},0,0,1,1,s),1,0,"highlight white protection");
 }
+static void TestGuidedReconstruction(){
+    std::vector<float> anchor(8*4,.25f),delta(4*4,.20f);
+    NrPostSettings s;
+    for(int x=0;x<8;++x) {
+        for(int c=0;c<3;++c)anchor[4*x+c]=x<4?.02f:.7f;
+        anchor[4*x+3]=.5f;
+    }
+    for(int i=8;i<16;++i)delta[i]=-.2f;
+    const auto baseline=NrPost::Compose(anchor,8,1,delta,4,1,1,1,s);
+    s.edgeAware=true;
+    const auto guided=NrPost::Compose(anchor,8,1,delta,4,1,1,1,s);
+    Require(guided[12]>baseline[12]&&guided[16]<baseline[16],"no opposite-side gain bleed");
+    Near(guided[16],.5f,1e-5f,"bright edge correction");
+    Near(guided[19],.5f,0,"guided alpha");
+    Require(NrPost::Compose(anchor,8,1,std::vector<float>(16),4,1,1,1,s)==anchor,"zero gain identity");
+    Require(NrPost::Compose(anchor,8,1,delta,4,1,0,1,s)==anchor,"zero detail identity");
+    s.protect={{.25f,0,.5f,1}};
+    const auto region=NrPost::Compose(anchor,8,1,delta,4,1,1,1,s);
+    Near(region[12],anchor[12],0,"manual protection after guided reconstruction");
+    Near(region[16],anchor[16],0,"manual protection covers both edge sides");
+    Require(!s.Guided(8,1,8,1),"native size bypasses gain");
+    for(const std::string tr:{"pq","hlg"}) {
+        s.transfer=tr;
+        Require(!s.Guided(8,1,4,1),"HDR uses linear residuals");
+    }
+}
+static void TestCaptionMask(){
+    constexpr int w=160,h=120;
+    std::vector<float> anchor(w*h*4,.01f);
+    auto stroke=[&](int x,int y,int width,int height){
+        for(int j=y;j<y+height;++j)for(int i=x;i<x+width;++i)
+            for(int c=0;c<3;++c)anchor[4*(w*j+i)+c]=.85f;
+    };
+    stroke(9,88,3,7);
+    stroke(45,102,75,8);
+    Require(NrPost::SubtitleMask(anchor,w,h).empty(),"lamp and isolated highlight unprotected");
+    for(int x=50;x<90;x+=5)stroke(x,84,2,10);
+    const size_t core=4*(w*86+56),empty=4*(w*86+100);
+    NrPostSettings s;
+    for(const std::string tr:{"sdr","hlg","pq"}) {
+        s.transfer=tr;s.pixelFormat=tr=="sdr"?"rgba":"rgba64le";
+        const auto source=NrPost::Pack(anchor,s);
+        std::vector<uint8_t> bytes(source.size(),0);
+        NrPost::RestoreSubtitles(anchor,w,h,s,bytes);
+        const int step=tr=="sdr"?1:2;
+        for(int i=0;i<3*step;++i) {
+            Require(bytes[core*step+i]==source[core*step+i],"source glyph retained");
+            Require(bytes[empty*step+i]==0,"unchanged background");
+        }
+        Require(bytes[step*(core+3)]==0,"subtitle mask does not touch alpha");
+    }
+    std::fill(anchor.begin(),anchor.end(),0.0f);
+    Require(NrPost::SubtitleMask(anchor,w,h).empty(),"caption disappearance clears mask");
+}
 static void TestTemporalMotionAndRejection(){
     constexpr int w=8,h=2;
     std::vector<float> guide(w*h*4,.2f),delta(w*h*4,.1f),flow(w*h*2,0);
@@ -95,7 +150,8 @@ static void TestTemporalMotionAndRejection(){
     Near(delta[4*2],0,1e-6f,"motion compensation does not leave source ghost");
 }
 int main(){
-    try{TestTransferReference();TestPrecisionAndIdentity();TestProtection();TestTemporalMotionAndRejection();}
+    try{TestTransferReference();TestPrecisionAndIdentity();TestProtection();TestTemporalMotionAndRejection();
+        TestGuidedReconstruction();TestCaptionMask();}
     catch(const std::exception& e){std::fprintf(stderr,"FAIL: %s\n",e.what());return 1;}
     std::printf("PASS: %d numerical checks (HDR reference, precision, texture, alpha, protection, temporal motion)\n",checks);
     return 0;

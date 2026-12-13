@@ -112,7 +112,8 @@ def exercise(page, url, out, results, root):
         print("download", len(data), sha, flush=True)
         return job
 
-    page.goto(url, wait_until="networkidle")
+    page.goto(url, wait_until="load")
+    page.wait_for_function("window.StudioFinish && window.StudioQuick && document.querySelector('.brand-icon').naturalWidth")
     logo = page.locator(".brand-icon")
     expect(logo).to_be_visible()
     # CSS reserves the icon box before the bitmap is decoded.
@@ -167,6 +168,7 @@ def exercise(page, url, out, results, root):
         videoPlayer.pause();
         return report;
     }""")
+    results["playback_diagnostics"] = page.evaluate("videoPlayer.playbackStats()")
     results["compare_playback"] = playback
     assert playback["playing"] and playback["source"] > 1.2 and playback["pauses"] <= 1, playback
     assert abs(playback["source"] - playback["result"]) < .12 and playback["seeks"] <= 2, playback
@@ -276,6 +278,8 @@ def exercise(page, url, out, results, root):
     page.locator("#preferences-button").click()
     dialog = page.locator("#preferences-dialog")
     expect(dialog.locator(".theme-switch")).to_be_visible()
+    expect(dialog.locator("#smooth-playback")).to_be_checked()
+    expect(dialog.locator("#quick-enabled")).to_be_checked()
     assert dialog.evaluate("el => el.scrollHeight <= el.clientHeight + 1")
     dialog.locator('[data-theme="dark"]').click()
     if page.locator("html").get_attribute("data-glass") != "on":

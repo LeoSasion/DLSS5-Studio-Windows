@@ -57,6 +57,7 @@
     items = [...content.children];
     content.querySelectorAll('input,select,textarea').forEach(el => el.setAttribute('form', form.id));
     page = 0;
+    dialog.classList.toggle('tune-preview',details.classList.contains('advanced')&&hasPreview()&&state.view!=='original');
     dialog.showModal(); paginate();
     dialog.querySelector('.dialog-heading button').focus();
   }
@@ -106,6 +107,7 @@
     requestAnimationFrame(paginate);
   });
   window.addEventListener('resize', paginate);
+  dialog.addEventListener('studio-resize',()=>{if(dialog.open)requestAnimationFrame(paginate)});
   document.addEventListener('invalid', event => {
     if (dialog.contains(event.target)) {
       page = pages.findIndex(p => p.contains(event.target)); render();

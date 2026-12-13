@@ -126,7 +126,7 @@ BROWSER_PLAYABLE = {("mp4", "h264_nvenc"), ("mp4", "h264_cpu"), ("mp4", "av1_nve
                     ("webm", "av1_nvenc"), ("webm", "av1_svt")}
 
 
-def make_preview(out, runner=None, nvenc=True, progress=None, destination=None):
+def make_preview(out, runner=None, nvenc=True, progress=None, destination=None, *, playback=False):
     """An explicitly SDR H.264 display proxy; the high-precision master is untouched."""
     ffmpeg = find_tool("ffmpeg")
     if not ffmpeg:
@@ -138,11 +138,16 @@ def make_preview(out, runner=None, nvenc=True, progress=None, destination=None):
     tone_map = sdr_proxy_filter(info, rgb_input=info.get("matrix") == "gbr")
     matrix, primaries, transfer = colour_tags(info)
     conversion = tone_map or f"zscale=pin={primaries}:tin={transfer}:min={'gbr' if info.get('matrix') == 'gbr' else matrix}:rin={'full' if info.get('range') == 'pc' else 'limited'}:p=bt709:t=bt709:m=bt709:r=limited"
-    filters = [conversion, "scale='min(1920,iw)':'min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bicubic", "format=yuv420p", "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"]
-    common = [ffmpeg, "-y", "-v", "error", "-i", out, "-map", f"0:v:{info.get('video_ordinal',0)}", "-map", "0:a:0?",
+    width, height = (1280, 720) if playback else (1920, 1080)
+    filters = [conversion, f"scale='min({width},iw)':'min({height},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bicubic", "format=yuv420p", "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"]
+    # The comparison result is always muted. Preserve every frame timestamp.
+    strict = ["-xerror"] if playback else []
+    audio_map = ["-an"] if playback else ["-map", "0:a:0?"]
+    common = [ffmpeg, "-y", "-v", "error", *strict, "-i", out, "-map", f"0:v:{info.get('video_ordinal',0)}", *audio_map,
               "-vf", ",".join(filters), "-fps_mode", "passthrough", "-enc_time_base", "1/1000000",
               "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
-    tail = ["-c:a", "aac", "-b:a", "128k", "-video_track_timescale", "1000000", "-movflags", "+faststart", prev]
+    audio = [] if playback else ["-c:a", "aac", "-b:a", "128k"]
+    tail = [*audio, "-video_track_timescale", "1000000", "-movflags", "+faststart", prev]
     encoders = ([["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "24", "-b:v", "0"]] if nvenc else [])
     encoders.append(["-c:v", "libopenh264", "-b:v", "8M", "-allow_skip_frames", "0"])
     for venc in encoders:

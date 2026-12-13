@@ -16,6 +16,7 @@
 #include "gpu.h"
 #include "image.h"
 #include "nr_video_cache.h"
+#include "nr_gpu_post.h"
 #include "pipeline.h"
 
 #include <algorithm>
@@ -424,6 +425,12 @@ static void Test_NrProtocol() {
     EXPECT_NEAR(o.nrPost.fps,29.97,1e-4);
     EXPECT_TRUE(o.nrPost.Enabled());
     EXPECT_FALSE(ParseCli({"--nr-video"}).nrPost.Enabled());
+    EXPECT_FALSE(ParseCli({"--nr-video"}).nrPost.edgeAware);
+    EXPECT_TRUE(ParseCli({"--nr-video","--nr-protect-subtitles","1"}).nrPost.Enabled());
+    EXPECT_TRUE(ParseCli({"--nr-recompose","stage.nrstage","--nr-edge-aware","1"}).nrPost.edgeAware);
+    EXPECT_THROWS(ParseCli({"--nr-video","--nr-edge-aware","2"}));
+    EXPECT_THROWS(ParseCli({"--nr-video","--nr-protect-subtitles","true"}));
+    EXPECT_THROWS(ParseCli({"--nr-recompose","stage.nrstage","--nr-protect-subtitles","1"}));
     EXPECT_NO_THROW(ParseCli({"--nr-capabilities"}));
     EXPECT_NO_THROW(ParseCli({"--nr-recompose","stage.nrstage"}));
     EXPECT_THROWS(ParseCli({"--nr-video","--nr-transfer","pq"}));
@@ -608,6 +615,39 @@ struct GpuFixture {
     }
 };
 static GpuFixture g_fix;
+
+static void Test_GuidedPost() {
+    constexpr int w=67,h=35,dw=39,dh=24;
+    std::vector<float> original(w*h*4),raw(dw*dh*4);
+    for(int i=0;i<w*h;++i) {
+        for(int c=0;c<3;++c)original[i*4+c]=((i%w<33)?0.05f:0.65f)+.04f*c+.02f*(i%4);
+        original[i*4+3]=(i%3)*.5f;
+    }
+    for(int i=0;i<dw*dh;++i)for(int c=0;c<3;++c)raw[4*i+c]=.25f+.0625f*(i%8+c);
+    auto& gpu=g_fix.gpu;
+    auto nr=gpu.CreateTexture(dw,dh,DXGI_FORMAT_R16G16B16A16_FLOAT,false,L"guidedPostPrediction");
+    auto motion=gpu.CreateTexture(dw,dh,DXGI_FORMAT_R16G16_FLOAT,true,L"guidedPostFlow");
+    gpu.UploadRgbaFloat(nr,raw);
+    gpu.Begin();gpu.RecordClearUav(motion);gpu.EndAndWait();
+    const auto delta=NrPost::Correction(NrPost::Resize(original,w,h,dw,dh),raw);
+    NrPostSettings settings;
+    settings.edgeAware=true;
+    settings.protect={{.1f,.2f,.2f,.5f}};
+    for(float strength:{0.f,.55f}) {
+        settings.stability=strength;
+        NrGpuPost pass(gpu,w,h,dw,dh,settings);
+        const auto reference=NrPost::Pack(NrPost::Compose(original,w,h,delta,dw,dh,.85f,.75f,settings),settings);
+        for(int i=0;i<3;++i) {
+            pass.Prepare(original,nullptr);
+            const auto pixels=pass.Process(original,nr,motion,i==0,.85f,.75f,false);
+            EXPECT_EQ(pixels.size(),reference.size());
+            int maximum=0;
+            for(size_t j=0;j<pixels.size();++j)
+                maximum=std::max(maximum,std::abs(int(pixels[j])-int(reference[j])));
+            EXPECT_TRUE(maximum<=1);
+        }
+    }
+}
 
 // Uploads an RGBA float image into a fresh source texture.
 static GpuTexture MakeSourceTexture(const ImageF& img) {
@@ -1017,6 +1057,7 @@ int main(int argc, char** argv) {
         {"DiffImage", Test_DiffImage, false},
 
         {"GpuDevice", Test_GpuDevice, true},
+        {"GuidedPost", Test_GuidedPost, true},
         {"HalfRoundTrip", Test_HalfRoundTrip, true},
         {"TransferReuseAndClear",Test_TransferReuseAndClear,true},
         {"DownsampleIdentity", Test_DownsampleIdentity, true},

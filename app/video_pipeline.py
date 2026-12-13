@@ -372,6 +372,9 @@ def engine_command(args, src, dimensions, pixel_format, transfer):
                  "detail", "color", "ui_correction", "motion", "motion_engine", "sr_preset",
                  "stability", "protect_skin", "protect_highlights", "render_scale"):
         command += ["--nr-" + name.replace("_", "-"), str(getattr(args, "nr_" + name))]
+    for flag in ("edge_aware", "protect_subtitles"):
+        if getattr(args, "nr_" + flag, 0):
+            command += ["--nr-" + flag.replace("_", "-"), "1"]
     if args.nr_protect:
         command += ["--nr-protect", args.nr_protect]
     if args.nr_auto_mask:
@@ -1171,7 +1174,7 @@ def run_pipeline(args):
                      "engine_sha256": digest(args.exe)}
         if args._vsr:
             signature["upscale"] = [digest(path) for path in nvidia_video.effect_files("vsr")]
-        post_fields={"nr_detail","nr_color","nr_stability","nr_protect","nr_protect_skin","nr_protect_highlights","nr_hdr","nr_cache_key"}
+        post_fields={"nr_detail","nr_color","nr_stability","nr_protect","nr_protect_skin","nr_protect_highlights","nr_edge_aware","nr_protect_subtitles","nr_hdr","nr_cache_key"}
         model_controls={key:value for key,value in vars(args).items() if key.startswith("nr_") and key not in post_fields}
         if args.nr_cache_key and args.render_key:
             # Studio has verified the selected DLL, GPU and runtime separately.

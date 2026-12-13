@@ -8,7 +8,7 @@
 namespace {
 struct Constants {
     uint32_t size[2],model[2];float detail,colour,stability,weight;
-    uint32_t reset,transfer,gamut,sixteen;float protect[4],skin,highlights,padding[2];
+    uint32_t reset,transfer,gamut,sixteen;float protect[4],skin,highlights;uint32_t guided,padding;
 };
 static_assert(sizeof(Constants)==80,"HLSL settings layout");
 }
@@ -113,6 +113,7 @@ std::vector<uint8_t> NrGpuPost::Process(const std::vector<float>& anchor,
     c.reset=reset||!hasHistory_;c.transfer=settings_.transfer=="pq"?1:settings_.transfer=="hlg"?2:0;
     c.gamut=c.transfer?(settings_.primaries=="smpte432"?2:settings_.primaries=="bt709"?0:1):0;
     c.sixteen=settings_.pixelFormat=="rgba64le";
+    c.guided=settings_.Guided(anchor_.w,anchor_.h,Proxy().w,Proxy().h);
     std::copy(settings_.protect.begin(),settings_.protect.end(),c.protect);c.skin=settings_.protectSkin;c.highlights=settings_.protectHighlights;
     std::vector<uint32_t> words(sizeof(c)/4);memcpy(words.data(),&c,sizeof(c));
     descriptorNext_=0;
@@ -123,6 +124,12 @@ std::vector<uint8_t> NrGpuPost::Process(const std::vector<float>& anchor,
     if(settings_.stability>0) {
         Dispatch(stabilize_.Get(),{&neural,&Proxy(),&previousProxy_,&history_[current_^1],&motion},history_[current_],words);
         correction=&history_[current_];
+        if(c.guided) {
+            // Previous proxy has just had its last read. Reuse it for packed
+            // gains before the normal proxy swap, keeping history linear.
+            Dispatch(correction_.Get(),{correction,&Proxy()},previousProxy_,words);
+            correction=&previousProxy_;
+        }
     } else Dispatch(correction_.Get(),{&neural,&Proxy()},delta_,words);
     Dispatch(compose_.Get(),{&anchor_,correction},packed_,words);
     gpu_.RecordTimestampEnd(timestampSlot);
