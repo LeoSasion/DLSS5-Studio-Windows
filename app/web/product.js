@@ -25,12 +25,12 @@ function resultDirty(desired){
     if(clip===range.full||clip&&(Math.abs(range.start-output.settings.clip_start)>.000001||Math.abs(range.duration-output.settings.clip_duration)>.000001))return true;
   }
   if(state.mode==='video'&&output.job_kind!=='frame'){
-    keys.push('protect_subtitles','motion','motion_vis','motion_engine','codec','container','audio','stability','timing_mode','preserve_media','frame_interpolation');
+    keys.push('protect_subtitles','motion','motion_vis','motion_engine','codec','container','audio','stability','timing_mode','preserve_media','frame_interpolation','checkpoint_mode');
     const codec=desired.codec;
     if(codec==='prores')keys.push('prores_profile');
     else if(codec!=='ffv1'){keys.push('cq','bitrate');if(!codec.startsWith('h264_'))keys.push('bit_depth');if(codec.endsWith('_nvenc'))keys.push('enc_preset')}
   }
-  const defaults={protect_region:[],edge_aware:false,protect_subtitles:false,protect_skin:0,protect_highlights:0,stability:0,render_scale:1,timing_mode:'preserve',preserve_media:true,frame_interpolation:false};
+  const defaults={protect_region:[],edge_aware:false,protect_subtitles:false,protect_skin:0,protect_highlights:0,stability:0,render_scale:1,timing_mode:'preserve',checkpoint_mode:'auto',preserve_media:true,frame_interpolation:false};
   return keys.some(key=>{
     if(key==='edge_aware'&&desired.render_scale>=1)return false;
     const actual=output.settings[key]??defaults[key];

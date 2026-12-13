@@ -13,7 +13,7 @@ sys.path.insert(0,str(ROOT/'app'))
 import render_engine as engine
 import nr_video
 import video_pipeline
-from studio_server import Settings, build_command, check_nvenc
+from studio_server import Settings, build_command, check_nvenc, validate_media, HTTPException
 
 
 class VideoExportTests(unittest.TestCase):
@@ -56,6 +56,18 @@ class VideoExportTests(unittest.TestCase):
             self.assertEqual(int(command[command.index('--bitrate')+1]),expected)
         self.assertEqual(Settings(asset_id='fixture',bitrate=0).bitrate_mode,'manual')
         self.assertEqual(Settings(asset_id='fixture').bitrate_mode,'auto')
+
+    def test_checkpoint_mode_roundtrip_and_hdr_compatibility(self):
+        source = dict(kind="video", path="fixture.mp4", width=3840, height=2160, transfer="smpte2084")
+        settings = Settings(asset_id="fixture", codec="hevc_nvenc", container="mp4", checkpoint_mode="stream")
+        validate_media(settings, source)
+        command = build_command(settings, source, Path("output"), SimpleNamespace(args=lambda: []))
+        self.assertEqual(command[command.index("--checkpoint-mode") + 1], "stream")
+        for change in (dict(codec="h264_nvenc"), dict(frame_interpolation=True), dict(timing_mode="cfr")):
+            with self.subTest(change=change), self.assertRaises(HTTPException) as failure:
+                validate_media(settings.model_copy(update=change), source)
+            self.assertEqual(failure.exception.status_code, 400)
+            validate_media(settings.model_copy(update=dict(change, checkpoint_mode="auto")), source)
 
     def test_nvenc_failure_reencodes_the_same_segments(self):
         for hw,container,sw in [('h264_nvenc','mp4','h264_cpu'),('hevc_nvenc','mov','prores'),

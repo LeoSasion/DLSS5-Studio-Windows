@@ -98,6 +98,217 @@ class VideoPipelineTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             return run_pipeline(args)
 
+    def rolling_fixture(self, *extra):
+        source = self.root / "source.mkv"
+        self.command(["-f", "lavfi", "-i", "testsrc2=s=160x96:r=8:d=3.5",
+                      "-f", "lavfi", "-i", "sine=frequency=370:duration=3.5",
+                      "-c:v", "ffv1", "-c:a", "aac", source])
+        # Exercise real FFmpeg H.264 encoding and muxing on CPU-only CI.
+        # Hardware codec and HDR signalling are covered in the opt-in GPU suite.
+        real = nr_video.video_args
+        def cpu(codec, *rest):
+            return real("h264_cpu" if codec == "h264_nvenc" else codec, *rest)
+        mock = patch.object(nr_video, "video_args", side_effect=cpu)
+        mock.start()
+        self.addCleanup(mock.stop)
+        return self.args(source, self.root/"delivery.mp4", "--codec", "h264_nvenc", "--bit-depth", "8",
+                         "--checkpoint-mode", "stream", *extra)
+
+    def rolling_manifest(self):
+        return json.loads((self.root/"work/checkpoint.json").read_text(encoding="utf-8"))
+
+    def test_stream_pause_then_remux_has_one_live_tail_and_no_lossless_movie(self):
+        args = self.rolling_fixture()
+        pause = self.root / "pause"
+        args.pause_file = str(pause)
+        render = video_pipeline.render_segment
+        def stop(*a, **kw):
+            part = render(*a, **kw)
+            if part["index"] == 1:
+                pause.touch()
+            return part
+        with patch.object(video_pipeline, "render_segment", side_effect=stop):
+            self.assertEqual(self.run_video(args), PAUSED)
+        work = self.root/"work"
+        paused = self.rolling_manifest()
+        self.assertEqual(len(paused["segments"]), 2)
+        self.assertNotIn("raw_path", paused["segments"][0])
+        self.assertEqual([p.name for p in work.glob("*.nut")], ["tail-000001.nut"])
+        self.assertFalse(Path(args.out).exists())
+        pause.unlink()
+        with patch.object(video_pipeline, "encode_with_progress", wraps=video_pipeline.encode_with_progress) as mux:
+            self.assertEqual(self.run_video(args), 0)
+        command = mux.call_args.args[0]
+        self.assertEqual(command[command.index("-c:v")+1], "copy")
+        self.assertNotIn("-filter_complex", command)
+        complete = self.rolling_manifest()
+        self.assertEqual(complete["metrics"]["reused_frames"], 16)
+        self.assertEqual(complete["metrics"]["checkpoint_mode"], "stream")
+        self.assertEqual(len(self.calls.read_text()), 4)
+        self.assertFalse(list(work.glob("*.nut")))
+        self.assertFalse(list(work.glob("*.partial.*")))
+        self.assertFalse((work/"nr").exists())
+        self.assertEqual(len(list(work.glob("encoded-*.mp4"))), 4)
+        self.assertEqual([s["codec_name"] for s in self.info(args.out)["streams"]], ["h264", "aac"])
+        self.assertEqual(int(video_pipeline.probe_checkpoint(self.ffprobe, args.out)["nb_read_frames"]), 28)
+        self.assertFalse(clone_work(work, self.root/"mismatch", "fixture-render", allow_encoded=False))
+
+    def test_stream_out_of_space_preserves_last_commit_and_reclaims_interrupted_files(self):
+        args = self.rolling_fixture()
+        work = self.root / "work"
+        render = video_pipeline.render_segment
+        def full(*a, **kw):
+            if a[3]["index"] == 2:
+                raise RuntimeError("Error writing trailer: No space left on device")
+            return render(*a, **kw)
+        with patch.object(video_pipeline, "render_segment", side_effect=full), redirect_stdout(io.StringIO()) as log:
+            self.assertEqual(run_pipeline(args), PAUSED)
+            self.assertIn('"reason":"disk_space"', log.getvalue())
+        paused = self.rolling_manifest()
+        self.assertEqual(len(paused["segments"]), 2)
+        # Simulate a killed retry and a previous tail that couldn't be removed.
+        interrupted = [work/"encoded-000002.partial.mp4", work/"segment-000002-1.partial.nut", work/"tail-000000.nut"]
+        for path in interrupted:
+            path.write_bytes(b"partial")
+        paused["segments"][0]["raw_sha256"] = paused["segments"][1]["seam_source_sha256"] = digest(interrupted[-1])
+        atomic_json(work/"checkpoint.json", paused)
+        preflight = video_pipeline.require_render_space
+        def check_space(*a, **kw):
+            self.assertFalse(any(p.exists() for p in interrupted))
+            preflight(*a, **kw)
+        with patch.object(video_pipeline, "require_render_space", side_effect=check_space):
+            self.assertEqual(self.run_video(args), 0)
+        self.assertEqual(self.rolling_manifest()["metrics"]["reused_frames"], 16)
+        self.assertFalse(list(work.glob("*.nut")))
+
+    def test_stream_damage_recovers_only_one_retired_tail_and_damaged_picture(self):
+        args = self.rolling_fixture()
+        self.assertEqual(self.run_video(args), 0)
+        cp = self.rolling_manifest()
+        first = cp["segments"][0]
+        damaged = self.root/"work"/cp["segments"][2]["path"]
+        damaged.write_bytes(b"truncated")
+        self.assertEqual(self.run_video(args), 0)
+        after = self.rolling_manifest()
+        self.assertEqual(after["metrics"]["restored_tails"], 1)
+        self.assertEqual(after["metrics"]["engine_stage_ms"]["nr"], len(self.calls.read_text()) - len(cp["segments"]))
+        self.assertEqual(after["segments"][0]["sha256"], first["sha256"])
+        self.assertGreaterEqual(after["metrics"]["reused_frames"], 16)
+        self.assertEqual(digest(damaged), after["segments"][2]["sha256"])
+        self.assertFalse(list((self.root/"work").glob("*.nut")))
+        self.assertEqual(self.run_video(args), 0)
+        self.assertEqual(self.rolling_manifest()["metrics"]["reused_frames"], 28)
+
+    def test_stream_reuses_audio_changes_but_never_crosses_encoder_settings(self):
+        args = self.rolling_fixture()
+        self.assertEqual(self.run_video(args), 0)
+        args.audio = "none"
+        self.assertEqual(self.run_video(args), 0)
+        self.assertEqual(len(self.info(args.out)["streams"]), 1)
+        self.assertEqual(self.rolling_manifest()["metrics"]["reused_frames"], 28)
+        args.bitrate = 2200
+        self.assertEqual(self.run_video(args), 0)
+        self.assertEqual(self.rolling_manifest()["metrics"]["reused_frames"], 0)
+        self.assertEqual(len(self.calls.read_text()), 8)
+
+    def test_stream_mux_interruption_does_not_replace_old_output(self):
+        args = self.rolling_fixture()
+        target = Path(args.out)
+        target.write_bytes(b"existing export")
+        with patch.object(video_pipeline, "encode_with_progress", side_effect=video_pipeline.EncodePaused()):
+            self.assertEqual(self.run_video(args), PAUSED)
+        self.assertEqual(target.read_bytes(), b"existing export")
+        self.assertEqual(len(self.rolling_manifest()["segments"]), 4)
+        self.assertEqual(self.run_video(args), 0)
+        self.assertEqual(self.rolling_manifest()["metrics"]["reused_frames"], 28)
+        self.assertEqual(len(self.calls.read_text()), 4)
+
+    def test_stream_failed_validation_leaves_no_bad_segment(self):
+        args = self.rolling_fixture()
+        validate = video_pipeline.validate_stream
+        def fail_second(ffprobe, path, *argv, **kwargs):
+            if path.name.startswith("encoded-000001"):
+                raise RuntimeError("invalid packet")
+            return validate(ffprobe, path, *argv, **kwargs)
+        with patch.object(video_pipeline, "validate_stream", side_effect=fail_second):
+            with self.assertRaisesRegex(RuntimeError, "invalid packet"):
+                self.run_video(args)
+        work = self.root/"work"
+        self.assertEqual(len(self.rolling_manifest()["segments"]), 1)
+        self.assertTrue((work/"tail-000000.nut").exists())
+        self.assertFalse(list(work.glob("*.partial.*")))
+        self.assertFalse((work/"encoded-000001.mp4").exists())
+        self.assertFalse(Path(args.out).exists())
+        self.assertEqual(self.run_video(args), 0)
+        self.assertEqual(self.rolling_manifest()["metrics"]["reused_frames"], 8)
+
+    def test_stream_auto_fallback_is_sticky_and_keeps_color_validation(self):
+        args = self.rolling_fixture()
+        args.checkpoint_mode = "auto"
+        profile = video_pipeline.stream_profile
+        def force_profile(settings, *rest):
+            explicit = SimpleNamespace(**vars(settings))
+            explicit.checkpoint_mode = "stream"
+            return profile(explicit, *rest)
+        with patch.object(video_pipeline, "stream_profile", side_effect=force_profile), \
+                patch.object(video_pipeline, "validate_stream", side_effect=RuntimeError("incompatible signal")) as probe, \
+                patch("sys.stderr"):
+            self.assertEqual(self.run_video(args), 0)
+            self.assertNotIn("stream", self.rolling_manifest())
+            self.assertIn("stream_fallback_key", self.rolling_manifest())
+            self.assertEqual(self.run_video(args), 0)
+            self.assertEqual(self.rolling_manifest()["metrics"]["reused_frames"], 28)
+            self.assertEqual(probe.call_count, 1)
+
+    def test_stream_vfr_clip_retains_each_presentation_time(self):
+        args = self.rolling_fixture("--start", "0.2", "--duration", "2.5")
+        source = self.root / "vfr.mkv"
+        self.command(["-f","lavfi","-i","testsrc2=s=160x96:r=20:d=3","-vf","select='not(eq(mod(n,3),1))'",
+                      "-fps_mode","passthrough","-c:v","ffv1",source])
+        args.inp = str(source)
+        original = source_timeline(self.ffprobe, source, nr_video.probe(self.ffprobe,str(source)))
+        expected = [round(t-.25,6) for t in original["pts"] if .2 <= t < 2.7]
+        for ext in ("mp4", "mov", "mkv"):
+            with self.subTest(container=ext):
+                args.out = str(self.root/("vfr-result." + ext))
+                self.assertEqual(self.run_video(args), 0)
+                times = source_timeline(self.ffprobe, args.out, nr_video.probe(self.ffprobe,args.out))
+                self.assertEqual(times["pts"], expected)
+
+    def test_stream_rejects_missing_hdr_and_warns_before_decode(self):
+        profile = {"dimensions": [3840,2160], "pixel": "p010le", "codec": "hevc_nvenc", "hdr_options": ["-content_light","1000,400"]}
+        src = {"trc":"smpte2084","matrix":"bt2020nc","primaries":"bt2020","w":3840,"h":2160}
+        stream = dict(width=3840,height=2160,codec_name="hevc",pix_fmt="yuv420p10le",
+                      color_space="bt2020nc",color_primaries="bt2020",color_transfer="smpte2084",nb_read_frames="2")
+        probe = SimpleNamespace(stdout=json.dumps({"streams":[stream]}),stderr=b"")
+        with patch.object(video_pipeline, "checked", return_value=probe), \
+                patch.object(video_pipeline, "hdr_input_options", return_value=["-content_light","0,0"]):
+            with self.assertRaisesRegex(RuntimeError, "HDR"):
+                video_pipeline.validate_stream("ffprobe", self.root/"bad.mp4", profile, src, [0, .04], segment=True)
+        part=dict(first=0,render_stop=246,frames=240)
+        with patch.object(video_pipeline, "require_space") as disk:
+            for mode in (True,False):
+                video_pipeline.require_render_space(self.root,part,None,"rgba64le",(3840,2160),streaming=mode)
+            self.assertLess(disk.call_args_list[0].args[1],disk.call_args_list[1].args[1]/2)
+
+    def test_stream_eligibility_keeps_lossless_workflows_and_avoids_small_jobs(self):
+        ok = video_pipeline.stream_supported
+        for codec in ("hevc_nvenc", "av1_nvenc", "h264_nvenc"):
+            self.assertTrue(ok(codec,"mp4","preserve",False,"bt709"))
+        for codec, container, timing, interp, transfer in [
+            ("hevc_nvenc","mov","cfr",False,"bt709"), ("h264_nvenc","mp4","preserve",False,"arib-std-b67"),
+            ("av1_nvenc","webm","preserve",False,"bt709"), ("hevc_nvenc","mkv","preserve",True,"bt709"),
+            ("ffv1","mkv","preserve",False,"bt709"), ("prores","mov","preserve",False,"bt709")]:
+            self.assertFalse(ok(codec,container,timing,interp,transfer))
+        args = self.rolling_fixture()
+        args.checkpoint_mode = "auto"
+        self.assertIsNone(video_pipeline.stream_profile(args, {}, [{"first":0,"stop":8}], (3840,2160), (3840,2160), None))
+        plan = [{"first":0,"stop":300},{"first":300,"stop":600}]
+        src = {"trc":"bt709", "video_index":0,"w":3840,"h":2160,"matrix":"bt709","primaries":"bt709"}
+        self.assertIsNotNone(video_pipeline.stream_profile(args, src, plan, (3840,2160), (3840,2160), None))
+        args.checkpoint_mode = "lossless"
+        self.assertIsNone(video_pipeline.stream_profile(args, src, plan, (3840,2160), (3840,2160), None))
+
     def test_probe_shares_one_snapshot_but_not_mutable_metadata(self):
         source, replacement = self.root / "source.mkv", self.root / "replacement.mkv"
         self.command(["-f","lavfi","-i","testsrc2=s=128x72:r=8:d=1",

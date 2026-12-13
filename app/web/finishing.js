@@ -81,7 +81,9 @@
       else text+=' · 逐层处理，层间临时文件约 '+amount(stack.raw_mb);
       details.push('按平均帧率估算，每段最多约 '+stack.segment_frames+' 帧（含预热和重叠）。',
         '逐层处理显存峰值约 '+amount(stack.serial_mb)+'，GPU 常驻时约 '+amount(stack.resident_mb)+'。',
-        '额外模型缓存约 '+amount(stack.cache_mb)+'。临时文件估算不含分段检查点和成片。');
+        '额外模型缓存约 '+amount(stack.cache_mb)+'。临时文件估算不含分段检查点和成片。',
+        stack.checkpoint_mode==='stream'?'预计边增强边编码，请另外为编码片段、接缝帧和成片预留空间。':
+          '预计保留无损分段，请另外为整片无损画面和成片预留空间。');
       if(resident)details.push('显存不足或运行库不支持时，会改为逐层处理，需要预留层间临时空间。');
     }
     target.textContent=text+(v.warning?'　'+v.message:'');
@@ -97,7 +99,8 @@
       const clip=range&&!range.full?{job_kind:'clip',clip_start:range.start,clip_duration:range.duration}:null;
       const key=state.asset&&values?JSON.stringify([state.asset.id,values.size,values.layers,values.render_scale,
         values.stability>0,values.motion,values.frame_interpolation,values.codec,values.bit_depth,
-        values.motion_vis,values.protect_subtitles,values.frames,clip]):'';
+        values.motion_vis,values.protect_subtitles,values.frames,values.checkpoint_mode,values.container,
+        values.timing_mode,values.segment_seconds,values.warmup_frames,clip]):'';
       if(key===lastKey)return;
       lastKey=key;clearTimeout(timer);
       if(!key){target.hidden=true;return}
@@ -181,6 +184,12 @@
   function update(values,dirty){
     copy.hidden=!state.asset;
     for(const control of [$('#scene-apply'),$('#scene-recipe')])control.disabled=state.busy||state.uploading||state.restoring;
+    if(state.mode==='video'){
+      const control=$('#checkpoint-mode'),hint=StudioCore.checkpointHint(values,state.asset);
+      control.querySelector('[value="stream"]').disabled=!hint.enabled;
+      if(!hint.enabled&&control.value==='stream')control.value='auto';
+      $('#checkpoint-note').textContent=hint.text;
+    }
     memory(values);
     const output=currentOutput();
     desiredId=state.mode==='video'&&output?.download&&output.job_kind!=='frame'?output.id:null;

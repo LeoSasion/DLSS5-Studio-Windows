@@ -10,7 +10,7 @@ import video_pipeline
 MIB = 1024**2
 
 
-def _segment_groups(item, settings, serial_size=None):
+def _frame_range(item, settings):
     """Approximate the PTS plan from metadata, without decoding or seeking the asset."""
     fps = item.get("fps") or 25
     segment = max(1, math.ceil(settings.segment_seconds * fps))
@@ -23,6 +23,11 @@ def _segment_groups(item, settings, serial_size=None):
     frames = max(1, frames or settings.frames or segment)
     if settings.frames:
         frames = min(frames, settings.frames)
+    return fps, segment, start, frames
+
+
+def _segment_groups(item, settings, serial_size=None):
+    fps, segment, start, frames = _frame_range(item, settings)
     # Match the Studio CLI's default 0.25 s seam. Pre-roll may precede a trim.
     overlap = min(30, max(2, round(fps * .25)))
     if serial_size:
@@ -54,10 +59,15 @@ def _stack_plan(item, settings, render, output, profile):
     # Each stage writes RGBA16 until the next stage finishes. The model cache
     # has a separate, whole-job budget and only accepts complete stages.
     resident = mode == "resident"
+    streaming = video_pipeline.prefer_stream(
+        getattr(settings, "checkpoint_mode", "auto"), sum(n for _, n in groups), render, _frame_range(item, settings)[3]
+    ) and video_pipeline.stream_supported(
+        settings.codec, getattr(settings, "container", "mp4"), getattr(settings, "timing_mode", "preserve"),
+        settings.frame_interpolation, item.get("transfer"))
     largest = cached = 0
     for count, repeats in _segment_groups(item, settings, size):
         largest = max(largest, count)
-        if resident:
+        if resident or streaming:
             continue
         amounts = [video_pipeline.stack_cache_bytes(size, row["render_scale"], count) for row in rows]
         for _ in range(repeats):
@@ -70,6 +80,7 @@ def _stack_plan(item, settings, render, output, profile):
     scratch = math.ceil(math.prod(size) * 8 * largest * min(2, len(rows) - 1) / MIB)
     segment_frames = max(count for count, _ in groups) if resident else largest
     return size, {"mode": mode, "segment_frames": segment_frames, "cache_mb": math.ceil(cached / MIB),
+                  "checkpoint_mode": "stream" if streaming else "lossless",
                   "raw_mb": 0 if resident else scratch, "saved_raw_mb": scratch if resident else 0}
 
 

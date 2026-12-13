@@ -95,6 +95,8 @@ def canonical_settings(settings, item, *, neural=False):
                 values.pop(key, None)
     else:
         values.pop("hdr", None)  # Video transfer is detected from the source.
+        if values.get("checkpoint_mode") == "auto":
+            values.pop("checkpoint_mode", None)
         if not values.get("frame_interpolation"):
             values.pop("frame_interpolation", None)
         full = values.get("job_kind") != "clip"
@@ -148,6 +150,7 @@ def processing_key(settings, item, runtime):
 
 def model_stage_key(settings, item, runtime):
     values = canonical_settings(settings, item, neural=True)
+    values.pop("checkpoint_mode", None)
     if item["kind"] == "video":
         # The first decoded frame fixes the temporal history. The native cache
         # checks that a completed segment contains every requested frame.
@@ -370,7 +373,7 @@ def timeline_window(work, time, count=5):
             "exact": len(source) == len(result) and value.get("timing", "preserve") == "preserve"}
 
 
-def clone_work(source, target, render_key, check=None):
+def clone_work(source, target, render_key, check=None, *, allow_encoded=True):
     """Stage candidates only. The consumer validates their hashes before use."""
     source, target = Path(source).resolve(), Path(target).resolve()
     if source == target:
@@ -380,6 +383,8 @@ def clone_work(source, target, render_key, check=None):
     except (OSError, ValueError):
         return False
     if not isinstance(checkpoint, dict) or not isinstance(checkpoint.get("segments"), list):
+        return False
+    if checkpoint.get("stream") and not allow_encoded:
         return False
     if (checkpoint.get("application_render_key") or checkpoint.get("render_key")) != render_key:
         return False

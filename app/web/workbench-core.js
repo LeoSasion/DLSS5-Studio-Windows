@@ -14,6 +14,22 @@ const StudioCore = (() => {
     if (mode !== 'copy' || !copyable || !Array.isArray(tracks)) return true;
     return (preserve ? tracks : tracks.slice(0, 1)).every(codec => copyable.includes(codec));
   }
+  function checkpointHint(values, asset) {
+    const hdr = ['smpte2084', 'arib-std-b67'].includes(asset?.transfer);
+    const reason = values.frame_interpolation ? '补帧需要无损画面' :
+      values.timing_mode === 'cfr' ? '转换为恒定帧率需要无损画面' :
+      !['hevc_nvenc', 'h264_nvenc', 'av1_nvenc'].includes(values.codec) ? '当前编码不支持分段直出' :
+      !['mp4', 'mov', 'mkv'].includes(values.container) ? '当前文件格式不支持分段直出' :
+      hdr && values.codec === 'h264_nvenc' ? 'HDR 转 SDR 需要无损画面' : '';
+    if (values.checkpoint_mode === 'lossless') {
+      return {enabled: !reason, text: '保留每段的无损画面。占用较大，改码率或换编码时可复用。'};
+    }
+    if (reason) return {enabled: false, text: reason + '，将保留无损分段。'};
+    const text = values.checkpoint_mode === 'stream' ?
+      '每段编码后保存，可断点续作。改码率或换编码需要重新增强。' :
+      '长片按段编码，可断点续作。需要反复调整画质时，建议保留无损分段。';
+    return {enabled: true, text};
+  }
   const codecNames = {
     hevc_nvenc: 'HEVC / GPU', h264_nvenc: 'H.264 / GPU', h264_cpu: 'H.264 / CPU',
     av1_nvenc: 'AV1 / GPU', av1_svt: 'AV1 / CPU', prores: 'ProRes', ffv1: 'FFV1'
@@ -31,6 +47,7 @@ const StudioCore = (() => {
     }
     const hdr = { static_hdr: '静态 HDR', sdr_tonemapped: 'HDR 转 SDR', sdr: 'SDR' }[hdr_mode];
     if (hdr) parts.push(hdr);
+    if (profile.checkpoint_mode === 'stream') parts.push('分段编码');
     if (requested_codec && requested_codec !== codec) parts.push((codecNames[requested_codec] || requested_codec) + ' 编码失败，已切换编码');
     if (interpolation_note) parts.push(interpolation_note);
     return parts.join(' · ');
@@ -99,6 +116,6 @@ const StudioCore = (() => {
       return entry.promise;
     };
   }
-  return { owner, belongs, audioAllowed, outputSummary, sourceTimes, containsFrame, trimBoundary, adjustRegion, timelineWindow };
+  return { owner, belongs, audioAllowed, checkpointHint, outputSummary, sourceTimes, containsFrame, trimBoundary, adjustRegion, timelineWindow };
 })();
 if (typeof module !== 'undefined') module.exports = StudioCore;

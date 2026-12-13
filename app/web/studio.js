@@ -5,7 +5,7 @@ const state = {layers:[],epoch:0, restoring:false, mode:'image', asset:null, out
 const sessions = {image:null,video:null};
 let options = {containers:{hevc_nvenc:['mp4','mkv','mov']}};
 let dragDepth=0, pollTimer=0, polling=false;
-const videoFields=new Set(["protect_subtitles","motion_engine","motion","motion_vis","codec","container","bit_depth","cq","bitrate","bitrate_mode","audio","enc_preset","prores_profile","frames","stability","preserve_media","timing_mode","frame_interpolation"]);
+const videoFields=new Set(["protect_subtitles","motion_engine","motion","motion_vis","codec","container","bit_depth","cq","bitrate","bitrate_mode","audio","enc_preset","prores_profile","frames","stability","preserve_media","timing_mode","frame_interpolation","checkpoint_mode"]);
 const showNotice = (text,error=false) => {$('#notice-text').textContent=text;$('#notice').hidden=false;$('#notice').classList.toggle('error',error)};
 const videoPlayer = new StudioVideoPlayer({onChange:refreshVideoControls,onFrameCleared(){
   state.framePreview=null;

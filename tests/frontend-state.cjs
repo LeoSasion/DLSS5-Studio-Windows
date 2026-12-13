@@ -11,6 +11,18 @@ const vm = require('node:vm');
 const web = path.join(__dirname, '..', 'app', 'web');
 const read = name => fs.readFileSync(path.join(web, name), 'utf8').replace(/\r\n/g, '\n');
 const StudioCore = require(path.join(web, 'workbench-core.js'));
+
+test('checkpoint options explain which video settings allow direct encoding', () => {
+  const settings = {codec:'hevc_nvenc',container:'mp4',checkpoint_mode:'stream',timing_mode:'preserve'};
+  const hdr = {transfer:'smpte2084'};
+  assert.equal(StudioCore.checkpointHint(settings,hdr).enabled,true);
+  assert.match(StudioCore.checkpointHint(settings,hdr).text,/重新增强/);
+  for (const change of [{codec:'h264_nvenc'},{codec:'ffv1'},{frame_interpolation:true},{timing_mode:'cfr'},{container:'webm'}]) {
+    assert.equal(StudioCore.checkpointHint({...settings,...change},hdr).enabled,false);
+  }
+  assert.equal(StudioCore.checkpointHint({...settings,codec:'h264_nvenc'},{transfer:'bt709'}).enabled,true);
+  assert.match(StudioCore.checkpointHint({...settings,checkpoint_mode:'lossless'},hdr).text,/可复用/);
+});
 const history = read('history.js');
 const studio = read('studio.js');
 const enhancements = read('enhancements.js');

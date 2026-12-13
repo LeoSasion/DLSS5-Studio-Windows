@@ -70,6 +70,23 @@ class StackBudget(unittest.TestCase):
         self.settings.frames = 3
         self.assertEqual(self.budget()['stack']['segment_frames'], 19)
 
+    def test_streaming_budget_omits_model_cache_but_keeps_serial_scratch(self):
+        self.settings.job_kind = 'clip'
+        self.settings.clip_duration = .4
+        self.settings.layers = [layer(.5), layer(.5)]
+        self.settings.checkpoint_mode = 'stream'
+        stream = self.budget()['stack']
+        self.assertEqual((stream['checkpoint_mode'], stream['cache_mb']), ('stream', 0))
+        self.settings.checkpoint_mode = 'auto'
+        small = self.budget()['stack']
+        self.assertEqual(small['checkpoint_mode'], 'lossless')
+        self.assertGreater(small['cache_mb'], 0)
+        self.assertEqual(small['raw_mb'], stream['raw_mb'])
+        self.settings.job_kind = 'full'
+        self.assertEqual(self.budget()['stack']['checkpoint_mode'], 'stream')
+        self.settings.frame_interpolation = True
+        self.assertEqual(self.budget()['stack']['checkpoint_mode'], 'lossless')
+
     def test_auto_uses_entire_job_even_if_each_segment_fits(self):
         self.item.update(width=640, height=360, fps=24, frame_count=360)
         self.settings.layers = [layer(), layer()]

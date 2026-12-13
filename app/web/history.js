@@ -44,7 +44,7 @@ document.querySelector('.brand').addEventListener('click',event=>event.preventDe
 
 function applySettings(values){
   if(!values)return;
-  values={edge_aware:false,protect_subtitles:false,protect_region:[],protect_skin:0,protect_highlights:0,stability:0,render_scale:1,timing_mode:'preserve',preserve_media:true,frame_interpolation:false,...values};
+  values={edge_aware:false,protect_subtitles:false,protect_region:[],protect_skin:0,protect_highlights:0,stability:0,render_scale:1,timing_mode:'preserve',checkpoint_mode:'auto',preserve_media:true,frame_interpolation:false,...values};
   state.layers=values.layers?.length?StudioLayers.normalize(values.layers):[];
   if(state.layers.length)values={...values,...StudioLayers.first(state.layers)};
   // Change the codec first, then restore its dependent container/quality fields.

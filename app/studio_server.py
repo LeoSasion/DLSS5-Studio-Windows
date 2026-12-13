@@ -38,7 +38,7 @@ import studio_stack_image
 from gpu_runtime import GpuRuntime
 from process_runner import ProcessGroup, RenderCancelled
 from runtime_identity import pending_ota_only
-from video_pipeline import EXPORT_PARTIAL_PREFIX, source_timeline_window
+from video_pipeline import EXPORT_PARTIAL_PREFIX, source_timeline_window, stream_supported
 
 ROOT = Path(__file__).parent.resolve()
 UPLOADS, OUTPUTS = ROOT / "uploads", ROOT / "ui_out"
@@ -388,6 +388,7 @@ class Settings(BaseModel):
     audio: str = "auto"
     prores_profile: str = "hq"
     frames: int = Field(0, ge=0)
+    checkpoint_mode: Literal["auto", "stream", "lossless"] = "auto"
     segment_seconds: float = Field(10, ge=1, le=60)
     warmup_frames: int = Field(16, ge=0, le=120)
     preserve_media: bool = True
@@ -488,7 +489,7 @@ def build_command(s, item, folder, selection, render_key=None, stage_key=None):
     if s.job_kind == "clip":
         args += ["--start", str(s.clip_start), "--duration", str(s.clip_duration)]
     args += ["--work-dir", str(folder / "work"), "--resume", "--pause-file", str(folder / "pause.request"),
-             "--segment-seconds", str(s.segment_seconds), "--warmup-frames", str(s.warmup_frames),
+             "--checkpoint-mode", s.checkpoint_mode, "--segment-seconds", str(s.segment_seconds), "--warmup-frames", str(s.warmup_frames),
              "--preserve-media", "1" if s.preserve_media else "0", "--timing", s.timing_mode]
     if render_key:
         args += ["--render-key", render_key]
@@ -1047,7 +1048,12 @@ def render(jid, s, item, selection, post_only=False):
                         continue
                     cache_leases.add(previous["id"])
                 try:
-                    if studio_cache.clone_work(OUTPUTS / previous["id"] / "work", folder / "work", nr_key, check=check_cancelled):
+                    # An encoded checkpoint already contains the delivery codec and quality.
+                    same_video = all(previous.get("settings", {}).get(k) == getattr(s, k)
+                                     for k in ("codec", "bitrate", "bitrate_mode", "cq", "bit_depth",
+                                               "enc_preset", "frame_interpolation", "container"))
+                    if studio_cache.clone_work(OUTPUTS / previous["id"] / "work", folder / "work", nr_key,
+                                               check=check_cancelled, allow_encoded=same_video):
                         update_job(jid, reused_segments_from=previous["id"])
                         break
                 finally:
@@ -1274,6 +1280,9 @@ def existing_submission(s):
 
 def validate_media(s, item):
     if item["kind"] == "video":
+        if (s.job_kind != "frame" and s.checkpoint_mode == "stream"
+                and not stream_supported(s.codec, s.container, s.timing_mode, s.frame_interpolation, item.get("transfer"))):
+            raise HTTPException(400, "当前设置不支持边增强边编码，请选择自动断点或无损断点。")
         tracks = item.get("audio_codecs")
         if tracks is None and s.audio == "copy":
             # Earlier indexes did not store a per-track codec list.

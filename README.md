@@ -2,7 +2,7 @@
 
 面向 Windows 的本地 DLSS 图片与视频增强工作台，提供中文界面、深浅主题和无边框独立窗口。
 
-**[v1.5.0-preview.10 Windows x64 更新包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.10)** · [正式版 v1.4.0](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.4.0)
+**[v1.5.0-preview.11 Windows x64 更新包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.11)** · [正式版 v1.4.0](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.4.0)
 
 ## 快速使用
 
@@ -17,7 +17,7 @@
 ### 安装 Windows 预览版
 
 1. 将 [v1.4.0 Windows x64 完整包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.4.0/DLSS-Studio-Windows-x64.zip) 解压到一个新的可写目录。已有预览版的用户也请从新的 v1.4.0 副本开始，保留原目录。
-2. 在 [预览版发布页](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.10) 下载 `DLSS-Studio-v1.5.0-preview.10-Update.zip`，校验 SHA-256 后解压到刚准备的新目录，使 `apply-preview.py` 与 `DLSS Studio.exe` 同级。
+2. 在 [预览版发布页](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.11) 下载 `DLSS-Studio-v1.5.0-preview.11-Update.zip`，校验 SHA-256 后解压到刚准备的新目录，使 `apply-preview.py` 与 `DLSS Studio.exe` 同级。
 3. 先关闭工作台，在该目录打开 PowerShell，运行以下命令。更新程序会先下载并校验固定版本的 FFmpeg，再应用预览文件。安装完成后，双击 `DLSS Studio.exe`。
 
    ```powershell
@@ -58,9 +58,17 @@
 
 HDR 和可变帧率没有纳入本轮补帧预览。RTX 30 的 FRUC 开发配置见[本地构建说明](packaging/README-nvidia-video.md)。
 
+### v1.5.0-preview.11 边增强边编码
+
+在 **视频导出 → 断点保存** 中选择自动、边增强边编码或保留无损分段。自动模式优先为适合的长片节省空间。每段直接编码并校验，接缝融合只需保留上一段末尾的少量无损帧。暂停、意外退出或磁盘不足后，可从已提交的片段继续。最终合并直接复制视频流。
+
+同一段 60.06 秒的 4K HDR10 视频用五层配方处理，工作目录峰值从 33.99 GiB 降至 404.5 MiB，减少 98.8%。数据来自 RTX PRO 6000 Blackwell、HEVC NVENC、每段 10 秒的实测，不含输入与成片。片长、内容和码率都会影响占用。已编码片段需要保留到合并完成，合并时请另外预留成片空间。
+
+每段从关键帧开始，编码结果可能与整片一次编码略有差别。想用同一份增强画面反复试码率或编码器，开始前请选择 **保留无损分段**。
+
 ### v1.5.0-preview.10 多层视频显存直传
 
-原尺寸处理 2–5 层视频时，工作台会根据配方、缓存大小和可用显存选择处理方式。显存直传让各层共享 GPU 资源，每一层仍独立推理。层间保留 16 位精度，省去逐层写入和读回整段原始帧。断点续作的无损分段仍占磁盘，处理长片前请检查剩余空间。
+原尺寸处理 2–5 层视频时，工作台会根据配方、缓存大小和可用显存选择处理方式。显存直传让各层共享 GPU 资源，每一层仍独立推理。层间保留 16 位精度，省去逐层写入和读回整段原始帧。无损断点仍需要为各段画面预留磁盘空间。
 
 在 RTX PRO 6000 Blackwell 96 GB 上用 [FFmpeg 的 4K PQ 样片](https://samples.ffmpeg.org/4khdr/) PE2_Leopard_4K.mkv 测试五层混合尺度配方。101 帧完整导出从 123.17 秒降至 57.90 秒，工作目录峰值从 12.48 GiB 降至 3.09 GiB，整卡显存占用相对空闲时增加约 7.60 GiB，旧版增加约 2.36 GiB。两版成片 SHA-256 相同。结果仅供该设备、片段和设置参考。
 
@@ -211,7 +219,8 @@ RTX 50 文件从 [LoreanXavier 镜像](https://github.com/LoreanXavier/pt-dlss5-
 | 设置变化 | 可复用阶段 |
 | --- | --- |
 | 素材、范围、有效参数和环境相同 | 直接复用成片，不调用模型 |
-| 视频仅改编码、码率、容器等导出选项 | 已增强无损段，重做编码和封装 |
+| 保留无损分段后改编码、码率或容器 | 已增强无损段，重做编码和封装 |
+| 边增强边编码后修改编码或码率 | 重新增强和编码 |
 | 图片改细节、色彩或保护 | 预算内模型阶段，重新合成 |
 | 视频改细节、色彩、时序稳定或保护 | 预算内原始模型预测，重新合成与编码，仍可能解码和计算光流 |
 | 从同一起点缩短片段预览或减少测试帧数 | 已保存的模型预测覆盖所需帧时，逐帧校验并复用，按当前自定义设置合成 |
@@ -227,7 +236,7 @@ RTX 50 文件从 [LoreanXavier 镜像](https://github.com/LoreanXavier/pt-dlss5-
 
 ## 编码与 HDR 边界
 
-默认 MP4：Windows 10 选 H.264，Windows 11 选 AV1；程序启动时探测对应 NVENC，不可用则选 CPU。预览版中，实际导出遇到硬件编码器故障会自动重试并复用已增强片段：H.264 → CPU H.264，AV1 → CPU AV1，HEVC → MP4/MKV 内的 CPU AV1 或 MOV 内的 ProRes。任务详情会显示实际结果。推荐码率 1080p 及以下 6 Mbps、1440p 9 Mbps、4K 12 Mbps，保留恒定画质与自定义选项。
+默认 MP4：Windows 10 选 H.264，Windows 11 选 AV1；程序启动时探测对应 NVENC，不可用则选 CPU。使用无损断点时，实际导出遇到硬件编码器故障会自动重试并复用已增强片段：H.264 → CPU H.264，AV1 → CPU AV1，HEVC → MP4/MKV 内的 CPU AV1 或 MOV 内的 ProRes。任务详情会显示实际结果。推荐码率 1080p 及以下 6 Mbps、1440p 9 Mbps、4K 12 Mbps，保留恒定画质与自定义选项。
 
 PQ/HLG 视频自动使用 16 bit RGBA 原始帧，在浮点线性域构造模型代理并回加增强差值，不依赖旧“HDR 线性色彩”复选框。支持 BT.709、BT.2020、P3-D65；未知 HDR 色域明确记录按 BT.2020，其他未验证已知色域会提示。SDR 代理沿用现有 sRGB 近似，不宣称逐片母版校准。
 

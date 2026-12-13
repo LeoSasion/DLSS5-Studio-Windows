@@ -1,7 +1,7 @@
 """Timestamp-preserving, bounded video checkpoints shared by Studio and the CLI.
 
-Every completed segment is an independently validated lossless RGB file. The
-encoded delivery file is a separate stage, so changing bitrate does not run NR.
+Streamed segments are encoded during enhancement and remuxed without a second encode.
+Lossless RGB checkpoints remain available for interpolation and later re-encoding.
 Source PTS is restored before segment muxing instead of invented from a nominal
 frame rate. Checkpoints are committed only after frame-count/hash validation.
 """
@@ -456,6 +456,8 @@ def monitor_pipeline(commands, total, offset, warm, overall, args, interpolation
     message = "正在增强视频" + (f" · 第 {layer+1}/{layers} 层" if layers > 1 else "")
     if getattr(args, "_stack_mode", None) == "resident":
         message = f"正在增强视频 · {len(args.nr_layers)} 层常驻"
+    if getattr(args, "_stream", None):
+        message = message.replace("正在增强视频", "边增强边编码")
     if layers > 1:
         visible[0] = offset + total * layer // layers
         emit("NRJOB", {"frame": visible[0], "total_frames": overall, "phase": "render",
@@ -524,8 +526,9 @@ def monitor_pipeline(commands, total, offset, warm, overall, args, interpolation
             if failure is not None:
                 # An engine may exit before its final cache-mismatch line has
                 # reached the reader. Let that thread drain before retry logic.
-                if "engine" in names and processes[names.index("engine")].poll() is not None:
-                    threads[names.index("engine")].join(timeout=1)
+                for process, thread in zip(processes, threads):
+                    if process.poll() not in (None, 0):
+                        thread.join(timeout=1)
                 if unavailable.is_set():
                     raise RuntimeError("NRSTACK_UNAVAILABLE")
                 raise RuntimeError("视频处理阶段失败：\n" + "\n".join(logs)[-5000:])
@@ -665,7 +668,7 @@ def vfx_command(args, effect, raw_pixel, dimensions, target=(), source_fps=None)
             args._gpu_luid, *map(str, target)]
 
 
-def require_render_space(work, segment, previous, raw_pixel, dimensions, compact=None, *, layers=(), size=None):
+def require_render_space(work, segment, previous, raw_pixel, dimensions, compact=None, *, layers=(), size=None, streaming=False):
     stored = segment["render_stop"] - segment["first"]
     visible = segment["frames"]
     # The outgoing prediction is native. The incoming blend no longer needs a
@@ -673,6 +676,10 @@ def require_render_space(work, segment, previous, raw_pixel, dimensions, compact
     native_pixels = dimensions[0] * dimensions[1] * (stored - visible)
     width, height = compact or dimensions
     raw_bytes = (native_pixels + width * height * visible) * (8 if raw_pixel == "rgba64le" else 4)
+    if streaming:
+        # Only the short overlap is written losslessly. Allow ample encoded
+        # headroom per visible pixel without reserving a full raw segment.
+        raw_bytes = native_pixels * 8 + width * height * visible
     reserve = max(512 * 1024**2, min(shutil.disk_usage(work).total // 10, 2 * 1024**3))
     if len(layers) > 1:
         count = segment["render_stop"] - segment["warm_first"]
@@ -680,7 +687,8 @@ def require_render_space(work, segment, previous, raw_pixel, dimensions, compact
         # Final encoding reads one raw file, earlier transitions need at most two.
         raw_bytes = max(scratch + raw_bytes, min(2, len(layers)-1) * scratch)
         caches = (stack_cache_bytes(size, row["render_scale"], count) for row in layers)
-        raw_bytes += min(STACK_CACHE_BUDGET, sum(n for n in caches if n <= STACK_CACHE_BUDGET))
+        if not streaming:
+            raw_bytes += min(STACK_CACHE_BUDGET, sum(n for n in caches if n <= STACK_CACHE_BUDGET))
     require_space(work, raw_bytes + reserve, "写入下一段增强视频")
 
 
@@ -783,6 +791,8 @@ def resident_metrics(metrics, rows, count):
 
 def layer_cache(args, work, segment, index, size, count):
     """Keep a completed model stage only when the shared stack budget permits."""
+    if getattr(args, "_stream", None):
+        return None, 0, []
     rows = getattr(args, "nr_layers", [])
     identity = {"model": args._nr_model_key, "source_start": segment["warm_first"]}
     folder = f"segment-{segment['index']:06d}"
@@ -907,6 +917,132 @@ def process_layers(args, src, dimensions, raw_pixel, transfer, segment, work, de
             output.close()
 
 
+def hdr_input_options(ffprobe, path, index, src):
+    """Restore static HDR side data on raw input without decoding a second 4K stream."""
+    if src["trc"] not in {"smpte2084", "arib-std-b67"}:
+        return []
+    info = checked([ffprobe, "-v", "error", "-select_streams", str(index),
+                    "-read_intervals", "%+#16", "-show_frames", "-of", "json", str(path)])
+    frames = json.loads(info.stdout).get("frames", [])
+    if not frames:
+        raise RuntimeError("无法确认视频的静态 HDR 信息。")
+    options = []
+    for item in frames[0].get("side_data_list", []):
+        if item["side_data_type"] == "Mastering display metadata":
+            def scaled(key, units=50000):
+                return round(Fraction(item.get(key, "0")) * units)
+            spec = "".join(f"{label}({scaled(key + '_x')},{scaled(key + '_y')})"
+                           for label, key in (("G", "green"), ("B", "blue"), ("R", "red"), ("WP", "white_point")))
+            spec += f"L({scaled('max_luminance', 10000)},{scaled('min_luminance', 10000)})"
+            options += ["-mastering_display", spec]
+        elif item["side_data_type"] == "Content light level metadata":
+            options += ["-content_light", f"{item['max_content']},{item['max_average']}"]
+    return options
+
+
+def stream_supported(codec, container, timing, interpolation, transfer):
+    return (timing == "preserve" and not interpolation
+            and codec in {"hevc_nvenc", "av1_nvenc", "h264_nvenc"}
+            and not (codec == "h264_nvenc" and transfer in {"smpte2084", "arib-std-b67"})
+            and container in {"mp4", "mov", "mkv"})
+
+
+def prefer_stream(mode, segment_count, dimensions, frames):
+    return mode == "stream" or (mode == "auto" and segment_count >= 2
+                                and math.prod(dimensions) * frames * 8 >= 1024**3)
+
+
+def stream_profile(args, src, plan, dimensions, desired, ffprobe):
+    """Only split encodes that can be joined without scaling or resampling at mux time."""
+    mode = getattr(args, "checkpoint_mode", "auto")
+    if not prefer_stream(mode, len(plan), dimensions, plan[-1]["stop"] - plan[0]["first"]):
+        return None
+    codec = nv.resolve_codec(args.codec)
+    hdr = src["trc"] in {"smpte2084", "arib-std-b67"}
+    if not stream_supported(codec, Path(args.out).suffix.lower()[1:], args.timing,
+                            getattr(args, "frame_interpolation", False), src["trc"]):
+        if mode == "stream":
+            raise ValueError("边处理边编码需要 NVENC、保留原时间戳、关闭补帧，并选择 MP4、MOV 或 MKV。HDR 请选择 HEVC 或 AV1。")
+        return None
+    encoded = copy.copy(args)
+    if hdr:
+        encoded.bit_depth = 10
+    tags = nv.colour_tags(src)
+    flags, pixel = nv.video_args(codec, encoded, *desired, tags)
+    return {"version": 1, "codec": codec, "flags": flags, "pixel": pixel,
+            "hdr_options": hdr_input_options(ffprobe, args.inp, src["video_index"], src), "dimensions": list(desired)}
+
+
+def delivery_filters(src, tags, dimensions, desired, pixel):
+    filters = []
+    if tuple(dimensions) != tuple(desired):
+        filters.append(f"scale={desired[0]}:{desired[1]}:flags={nv.SWS}")
+    rgb = pixel in {"bgr0", "bgra", "rgba64le", "rgb48le", "gbrp16le"}
+    if not rgb:
+        filters.append(f"scale=out_color_matrix={tags[0]}:out_range=tv:flags={nv.SWS}")
+    if src.get("sample_aspect_ratio", "1:1") != "1:1":
+        filters.append("setdar=dar=" + src["display_aspect_ratio"].replace(":", "/") + ":max=65535")
+    filters += [f"format={pixel}", f"setparams=colorspace={'gbr' if rgb else tags[0]}:color_primaries={tags[1]}:color_trc={tags[2]}:range={'pc' if rgb else 'tv'}"]
+    return filters
+
+
+def validate_stream(ffprobe, path, profile, src, times, *, segment):
+    """Check packet cadence, closed segment start, decoded dimensions and video signalling."""
+    fields = "stream=width,height,codec_name,pix_fmt,color_transfer,color_primaries,color_space,nb_read_frames"
+    probe = checked([ffprobe, "-v", "error", "-threads", str(min(12, os.cpu_count() or 1)),
+                     "-select_streams", "v:0", *(["-count_frames"] if segment else []), "-show_entries", fields, "-of", "json", str(path)])
+    stream = json.loads(probe.stdout)["streams"][0]
+    if (probe.stderr or [stream["width"], stream["height"]] != profile["dimensions"]
+            or stream.get("codec_name") != profile["codec"].split("_")[0]
+            or segment and int(stream.get("nb_read_frames", 0)) != len(times)):
+        raise RuntimeError("编码片段的解码、尺寸或帧数校验失败。")
+    if profile["pixel"] == "p010le" and "10" not in stream.get("pix_fmt", ""):
+        raise RuntimeError("编码片段意外降为 8 位。")
+    if src["trc"] in {"smpte2084", "arib-std-b67"}:
+        tags = tuple(stream.get(k) for k in ("color_space", "color_primaries", "color_transfer"))
+        if tags != nv.colour_tags(src):
+            raise RuntimeError(f"HDR 色彩标记校验未通过，实际为 {tags}。")
+        if profile["hdr_options"] and hdr_input_options(ffprobe, path, "v:0", src) != profile["hdr_options"]:
+            raise RuntimeError("编码视频的 HDR 静态母版或亮度信息发生变化，未提交本段。")
+    packets = checked([ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                       "packet=pts_time,flags", "-of", "csv=p=0", str(path)])
+    rows = packets.stdout.splitlines()
+    if packets.stderr or not rows or b"K" not in rows[0]:
+        raise RuntimeError("编码片段未以可独立解码的关键帧开始。")
+    points = sorted(float(line.split(b",", 1)[0]) for line in rows if line and line[:1] in b"-0123456789")
+    tolerance = .00101 if path.suffix.lower() == ".mkv" else .000003
+    if len(points) != len(times) or any(abs(a - b) > tolerance for a, b in zip(points, times)):
+        raise RuntimeError("编码视频时间轴或帧数与源选区不一致，请改用无损断点。")
+    return stream["pix_fmt"]
+
+
+def stream_outputs(encode, profile, script, src, dimensions, segment, previous, timeline, raw_pixel,
+                   filters, fade, work, verified, partial, tail_partial, ffv1):
+    # Both inputs carry static metadata because blend inherits its first input.
+    graph = "[0:v]" + ",".join(filters)
+    if tail_partial:
+        graph += (",split[picture][tail];"
+                  f"[tail]trim=start_frame={segment['frames']},setpts=PTS-STARTPTS[native];"
+                  f"[picture]trim=end_frame={segment['frames']}")
+    if fade:
+        encode += [*profile["hdr_options"], "-i", str(prediction_path(work, previous, verified))]
+        graph += "[visible];" + seam_graph(segment, previous, timeline, raw_pixel, None, fade, "[visible]")
+        graph += ";[resolved]"
+    else:
+        graph += ","
+    graph += ",".join(delivery_filters(src, nv.colour_tags(src), dimensions, profile["dimensions"], profile["pixel"]))
+    script.write_text(graph + "[delivery]", encoding="utf-8")
+    flags = list(profile["flags"])
+    # NVENC may zero mastering/CLL metadata when the whole clip fits in lookahead.
+    if segment["frames"] < 40 and "-rc-lookahead" in flags:
+        flags[flags.index("-rc-lookahead") + 1] = "0"
+    encode += ["-/filter_complex", str(script), "-map", "[delivery]", "-fps_mode", "passthrough",
+               "-enc_time_base", "1/1000000", "-video_track_timescale", "1000000",
+               *flags, "-map_metadata", "-1", "-map_chapters", "-1", "-f", "mp4", str(partial)]
+    if tail_partial:
+        encode += ["-map", "[native]", *ffv1, "-f", "nut", str(tail_partial)]
+
+
 def render_segment(args, src, timeline, segment, work, ffmpeg, ffprobe, raw_pixel, transfer, dimensions, overall, previous=None, *, verified=digest, compact=None):
     warm = segment["first"] - segment["warm_first"]
     source_start = timeline["pts"][segment["warm_first"]]
@@ -941,12 +1077,19 @@ def render_segment(args, src, timeline, segment, work, ffmpeg, ffprobe, raw_pixe
     script = work / f"segment-{segment['index']:06d}.filter"
     # At the first segment there is no incoming seam. Write its visible frames
     # at delivery size and keep only the short outgoing prediction at native size.
-    encode = [ffmpeg, "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", raw_pixel,
+    stream = getattr(args, "_stream", None)
+    hdr_options = stream["hdr_options"] if stream else []
+    encode = [ffmpeg, "-y", "-v", "error", *hdr_options, "-f", "rawvideo", "-pix_fmt", raw_pixel,
               "-s", f"{dimensions[0]}x{dimensions[1]}", "-framerate", src["rate"], "-i", "-"]
     ffv1 = ["-fps_mode", "passthrough", "-enc_time_base", "1/1000000", "-c:v", "ffv1",
             "-level", "3", "-coder", "1", "-context", "1", "-g", "1", "-slicecrc", "1"]
     visible_size = compact or dimensions
-    if fade:
+    if stream:
+        target = work / f"encoded-{segment['index']:06d}.mp4"
+        partial = target.with_suffix(".partial.mp4")
+        stream_outputs(encode, stream, script, src, dimensions, segment, previous, timeline, raw_pixel,
+                       filters, fade, work, verified, partial, tail_partial, ffv1)
+    elif fade:
         # Blend the incoming predictions in the raw encode graph. Keep the
         # outgoing tail native and untouched for the following segment.
         target = work / f"resolved-{segment['index']:06d}.nut"
@@ -983,7 +1126,13 @@ def render_segment(args, src, timeline, segment, work, ffmpeg, ffprobe, raw_pixe
         metrics = process_layers(args, src, dimensions, raw_pixel, transfer, segment, work, decode, encode, overall, parts)
         if args.dry_run:
             return None
-        fmt = validate_segment(ffprobe, partial, segment["frames"], visible_size, raw_pixel)
+        if stream:
+            try:
+                fmt = validate_stream(ffprobe, partial, stream, src, local_times[:segment["frames"]], segment=True)
+            except RuntimeError as exc:
+                raise StreamValidationFailed(str(exc)) from exc
+        else:
+            fmt = validate_segment(ffprobe, partial, segment["frames"], visible_size, raw_pixel)
         if tail_partial is not None:
             validate_segment(ffprobe, tail_partial, lookahead, dimensions, raw_pixel)
         partial.replace(target)
@@ -991,6 +1140,8 @@ def render_segment(args, src, timeline, segment, work, ffmpeg, ffprobe, raw_pixe
                     "metrics": metrics, "pixel_format": fmt, "sha256": digest(target), "bytes": target.stat().st_size,
                     "seam_frames": fade, "seam_wall_ms": 0.0,
                     "seam_source_sha256": previous.get("raw_sha256", previous["sha256"]) if fade else None}
+        if stream:
+            resolved["checkpoint_mode"] = "stream"
         if fade:
             metrics["seam_in_checkpoint_encode"] = True
         if tail_partial is not None:
@@ -1002,6 +1153,38 @@ def render_segment(args, src, timeline, segment, work, ffmpeg, ffprobe, raw_pixe
     finally:
         for path, _ in parts:
             discard_video_partial(path)
+
+
+def commit_segment(path, checkpoint, completed):
+    """Retire the preceding overlap only after its successor is durable."""
+    retired = None
+    if checkpoint.get("stream") and len(completed) > 1:
+        previous = completed[-2]
+        name = previous.pop("raw_path", None)
+        if name == f"tail-{previous['index']:06d}.nut":
+            retired = path.parent / name
+    checkpoint["segments"] = completed
+    atomic_json(path, checkpoint)
+    if retired:
+        discard_video_partial(retired)
+
+
+def restore_stream_tail(args, src, timeline, previous, work, ffmpeg, ffprobe, raw_pixel, transfer,
+                        dimensions, plan, verified):
+    """Rebuild just the predecessor's overlap if a later encoded segment was damaged.
+
+    Only its unblended lookahead is needed. The verified visible output stays
+    untouched and no earlier overlap is required to generate this tail.
+    """
+    emit("NRINFO", {"message": "分段缺失，正在从原素材恢复前一段的接缝上下文。"})
+    part = plan[previous["index"]]
+    with tempfile.TemporaryDirectory(prefix="restore-", dir=work) as folder:
+        restored = render_segment(args, src, timeline, part, Path(folder), ffmpeg, ffprobe,
+                                  raw_pixel, transfer, dimensions, plan, verified=verified)
+        name = restored["raw_path"]
+        (Path(folder) / name).replace(work / name)
+    previous.update(raw_path=name, raw_sha256=restored["raw_sha256"], raw_start=0)
+    return restored["metrics"]
 
 
 def sdr_proxy_filter(src, rgb_input=True):
@@ -1082,6 +1265,10 @@ def write_chapters(src, start, duration, target):
     target.write_text("\n".join(lines)+"\n",encoding="utf-8")
 
 
+class StreamValidationFailed(RuntimeError):
+    pass
+
+
 class EncodeFailed(RuntimeError):
     pass
 
@@ -1093,6 +1280,9 @@ class EncodePaused(Exception):
 def check_encode_pause(pause_file):
     if pause_file and Path(pause_file).exists():
         raise EncodePaused
+
+
+DISK_FULL = re.compile(r"no space left on device|not enough space on the disk|the disk is full", re.I)
 
 
 def output_disk_full(folder):
@@ -1115,7 +1305,7 @@ def encode_with_progress(command, checkpoint, stall_timeout, pause_file=None):
                     emit("NRJOB", {"frame":checkpoint["total_frames"],"total_frames":checkpoint["total_frames"],
                          "encoded_frame":frame,"encoded_seconds":elapsed_us / 1000000,
                          "progress":min(99,95+int(4 * elapsed_us / 1000000 / duration)),"phase":"encoding",
-                         "message":"正在编码导出视频…"})
+                         "message":"正在合并已编码片段和音轨…" if checkpoint.get("stream") else "正在编码导出视频…"})
         reader=threading.Thread(target=read_progress,daemon=True)
         reader.start()
         try:
@@ -1142,7 +1332,9 @@ def concat_input(work, segments, filename="segments.ffconcat"):
     lines = ["ffconcat version 1.0"]
     for segment in segments:
         path = segment["path"].replace("'", "'\\''")
-        lines += [f"file '{path}'", f"duration {segment['end']-segment['start']:.6f}"]
+        # Round boundaries, not durations, to avoid cumulative drift in long concatenations.
+        duration = round(segment["end"] * 1000000) - round(segment["start"] * 1000000)
+        lines += [f"file '{path}'", f"duration {duration/1000000:.6f}"]
     concat.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return ["-f", "concat", "-safe", "0", "-i", str(concat)]
 
@@ -1253,7 +1445,7 @@ def export_video(args, src, checkpoint, work, ffmpeg, out_dimensions):
     except EncodeFailed as err:
         # FFmpeg labels encoder failures with the exact encoder; mux and I/O errors should surface unchanged.
         encoder_error = rf"\[(?:enc:)?{codec}\s+@|Unknown encoder '{codec}'"
-        if not fallback or not re.search(encoder_error, str(err), re.I):
+        if checkpoint.get("stream") or not fallback or not re.search(encoder_error, str(err), re.I):
             raise
         emit("NRINFO", {"message": f"{codec} 编码失败，正在使用 {fallback} 重新导出；已增强的片段无需重算。"})
         print(str(err), file=sys.stderr, flush=True)
@@ -1283,16 +1475,7 @@ def export_video_attempt(args, src, checkpoint, work, ffmpeg, out_dimensions, ex
     filters = [f"settb=1/({doubled})", "setpts=N"] if doubled else []
     if tone_map:
         filters.append(sdr_proxy_filter({**src,"primaries":checkpoint.get("working_primaries",src["primaries"])}))
-    if not doubled and checkpoint["dimensions"] != list(out_dimensions):
-        filters.append(f"scale={out_dimensions[0]}:{out_dimensions[1]}:flags={nv.SWS}")
-    rgb = pixel in {"bgr0", "bgra", "rgba64le", "rgb48le", "gbrp16le"}
-    if not rgb:
-        filters.append(f"scale=out_color_matrix={tags[0]}:out_range=tv:flags={nv.SWS}")
-    if src.get("sample_aspect_ratio", "1:1") != "1:1":
-        # Raw RGB has no pixel aspect metadata. Restore the rotated source's
-        # display aspect after all scaling, including rounded/even output sizes.
-        filters.append("setdar=dar=" + src["display_aspect_ratio"].replace(":", "/") + ":max=65535")
-    filters += [f"format={pixel}", f"setparams=colorspace={'gbr' if rgb else tags[0]}:color_primaries={tags[1]}:color_trc={tags[2]}:range={'pc' if rgb else 'tv'}"]
+    filters += delivery_filters(src, tags, out_dimensions if doubled else checkpoint["dimensions"], out_dimensions, pixel)
     duration = checkpoint["duration"]
     command = [ffmpeg, "-y", "-v", "error", *master,
                "-ss", f"{checkpoint['source_start']:.6f}", "-i", args.inp]
@@ -1300,7 +1483,11 @@ def export_video_attempt(args, src, checkpoint, work, ffmpeg, out_dimensions, ex
         chapters = work / "chapters.ffmetadata"
         write_chapters(src,checkpoint["source_start"],duration,chapters)
         command += ["-f","ffmetadata","-i",str(chapters)]
-    if hdr and not tone_map:
+    stream = checkpoint.get("stream")
+    if stream:
+        command += ["-map", "0:v:0"]
+        flags = ["-c:v", "copy"]
+    elif hdr and not tone_map:
         # FFmpeg blend copies AVFrame properties from its first input. Use the
         # original source as a metadata/timing donor and the enhanced lossless
         # pixels as the second input. Opacity zero copies those pixels without
@@ -1324,7 +1511,7 @@ def export_video_attempt(args, src, checkpoint, work, ffmpeg, out_dimensions, ex
         command += ["-r", checkpoint.get("interpolation_rate") or src["rate"]]
     elif ext in {".mp4", ".mov"}:
         command += ["-video_track_timescale", "1000000"]
-    if args.timing == "preserve":
+    if args.timing == "preserve" and not stream:
         command += ["-enc_time_base", "1/1000000"]
     command += flags + ["-t", f"{duration:.6f}"]
     if ext in {".mp4", ".mov"}:
@@ -1336,7 +1523,7 @@ def export_video_attempt(args, src, checkpoint, work, ffmpeg, out_dimensions, ex
         print("export: " + subprocess.list2cmdline(command))
         return
     emit("NRJOB", {"frame": checkpoint["total_frames"], "total_frames": checkpoint["total_frames"],
-                   "progress": 95, "phase": "encoding", "message": "增强片段已完成，正在封装导出…"})
+                   "progress": 95, "phase": "encoding", "message": "正在合并已编码片段和音轨…" if stream else "增强片段已完成，正在封装导出…"})
     try:
         check_encode_pause(args.pause_file)
         # Only reject a volume with no space here: final size is codec- and content-dependent.
@@ -1345,10 +1532,14 @@ def export_video_attempt(args, src, checkpoint, work, ffmpeg, out_dimensions, ex
         try:
             encode_with_progress(command, checkpoint, args.stall_timeout, args.pause_file)
         except EncodeFailed as exc:
-            if re.search(r"no space left on device|not enough space on the disk|the disk is full", str(exc), re.I):
+            if DISK_FULL.search(str(exc)):
                 raise output_disk_full(output.parent) from exc
             raise
         check_encode_pause(args.pause_file)
+        if stream:
+            times = json.loads((work/"frame-map.json").read_text(encoding="utf-8"))["result_times"]
+            validate_stream(nv.find_tool("ffprobe"), temporary, stream, src, times, segment=False)
+            check_encode_pause(args.pause_file)
         try:
             temporary.replace(output)
         except OSError as exc:
@@ -1500,6 +1691,10 @@ def run_pipeline(args):
         # FRUC converts 8-bit SDR sources to BGRA only after the last layer.
         can_interpolate = rate and backend and (backend != "fruc" or not high_precision(src))
         compact = desired if can_interpolate and backend == "vfg" and all(d < n for d, n in zip(desired, dimensions)) else None
+        args._stream = stream_profile(args, src, plan, dimensions, desired, ffprobe)
+        if args._stream:
+            signature["stream"] = args._stream
+            emit("NRINFO", {"message": "边增强边编码。每段校验后保存，最终合并时直接复制视频流。"})
         if compact:
             signature["visible_dimensions"] = compact
         render_key = hashlib.sha256(json.dumps(signature, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -1507,7 +1702,12 @@ def run_pipeline(args):
         if args.resume and checkpoint_path.exists():
             try:
                 candidate = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-                if candidate.get("render_key") == render_key:
+                if (candidate.get("stream_fallback_key") == render_key and args._stream
+                        and args.checkpoint_mode == "auto" and not candidate.get("stream")):
+                    args._stream = None
+                    signature.pop("stream")
+                    render_key = hashlib.sha256(json.dumps(signature, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+                if candidate.get("render_key") == render_key and candidate.get("stream") == args._stream:
                     checkpoint = candidate
             except (OSError, ValueError):
                 pass
@@ -1519,6 +1719,8 @@ def run_pipeline(args):
                           "pixel_format": raw_pixel, "transfer": transfer, "dimensions": list(compact or dimensions),
                           "working_primaries":working_primaries(src),
                           "segments": [], "metrics": {}}
+        if args._stream:
+            checkpoint["stream"] = args._stream
         if layers:
             checkpoint["nr_layers"] = layers
         if len(layers) > 1:
@@ -1541,6 +1743,7 @@ def run_pipeline(args):
         checkpoint.update(actual_start=checkpoint["source_start"], source_pts_origin=timeline["origin"], timeline_file="frame-map.json")
         existing = {segment["index"]: segment for segment in checkpoint["segments"]}
         completed, reused, render_ms, reused_indexes = [], 0, 0.0, set()
+        recovered = []
         verified = checkpoint_reader()
         while len(completed) < len(plan):
             segment = plan[len(completed)]
@@ -1552,6 +1755,11 @@ def run_pipeline(args):
                      and previous.get("metrics", {}).get("stack_mode", "serial") == args._stack_mode
                      and previous.get("source_start") == segment["source_start"]
                      and previous.get("source_end") == segment["source_end"])
+            if valid and args._stream:
+                valid = (previous.get("path") == f"encoded-{segment['index']:06d}.mp4"
+                         and previous.get("checkpoint_mode") == "stream"
+                         and previous.get("index") == segment["index"]
+                         and previous.get("raw_path") in (None, f"tail-{segment['index']:06d}.nut"))
             if valid:
                 path = work / previous["path"]
                 valid = path.is_file() and path.resolve().parent == work and verified(path) == previous.get("sha256")
@@ -1565,7 +1773,15 @@ def run_pipeline(args):
                     predecessor=completed[-1] if completed else None
                     valid=bool(predecessor and previous.get("seam_source_sha256")==predecessor.get("raw_sha256",predecessor.get("sha256")))
             if valid:
+                if args._stream and not previous.get("raw_path") and previous.get("raw_sha256"):
+                    # A force-quit can occur between manifest replacement and tail deletion.
+                    orphan = work / f"tail-{segment['index']:06d}.nut"
+                    if orphan.is_file() and verified(orphan) == previous["raw_sha256"]:
+                        discard_video_partial(orphan)
                 completed.append(previous)
+                # Repair can regenerate a tail before an otherwise valid cached successor.
+                if args._stream and len(completed) > 1 and completed[-2].get("raw_path"):
+                    commit_segment(checkpoint_path, checkpoint, completed)
                 reused += segment["frames"]
                 reused_indexes.add(segment["index"])
                 continue
@@ -1580,17 +1796,42 @@ def run_pipeline(args):
                 emit("NRSTATE", {"status": "paused", "completed_frames": sum(s["frames"] for s in completed)})
                 return PAUSED
             if not args.dry_run:
+                if args._stream:
+                    # Reclaim interrupted writes before checking free space for a retry.
+                    discard_video_partial(work / f"encoded-{segment['index']:06d}.partial.mp4")
+                    discard_video_partial(work / f"segment-{segment['index']:06d}-1.partial.nut")
                 require_render_space(work, segment, completed[-1] if completed else None, raw_pixel, dimensions, compact,
-                                     layers=layers if args._stack_mode == "serial" else (), size=size)
+                                     layers=layers if args._stack_mode == "serial" else (), size=size,
+                                     streaming=bool(args._stream))
                 if not completed and can_interpolate:
                     require_space(work, MIN_INTERPOLATION_FREE_BYTES, "补帧")
                 if len(completed) == 1 and not existing:
                     warn_remaining_space(work, completed[0], checkpoint["total_frames"] - completed[0]["frames"])
+                if args._stream and completed and prediction_frames(completed[-1]) and not completed[-1].get("raw_path"):
+                    recovery = restore_stream_tail(args, src, timeline, completed[-1], work, ffmpeg, ffprobe,
+                                                   raw_pixel, transfer, dimensions, plan, verified)
+                    render_ms += recovery["wall_ms"]
+                    recovered.append(recovery)
             attempt_started = time.monotonic()
             try:
                 value = render_segment(args, src, timeline, segment, work, ffmpeg, ffprobe, raw_pixel, transfer,
                                        dimensions, plan, completed[-1] if completed else None, verified=verified, compact=compact)
             except RuntimeError as exc:
+                if DISK_FULL.search(str(exc)):
+                    raise DiskSpacePaused("写入增强片段时磁盘空间不足。已保留完成片段，释放空间后可继续。") from exc
+                if args._stream and not completed and not existing and args.checkpoint_mode == "auto":
+                    encoder = re.escape(args._stream["codec"])
+                    if isinstance(exc, StreamValidationFailed) or re.search(
+                            rf"\[(?:enc:)?{encoder}\s+@|Unknown encoder '{encoder}'", str(exc), re.I):
+                        emit("NRINFO", {"message": "首段无法使用分段编码，切换至无损断点并重新检查磁盘空间。"})
+                        print(str(exc), file=sys.stderr, flush=True)
+                        render_ms += (time.monotonic() - attempt_started) * 1000
+                        args._stream = None
+                        checkpoint.pop("stream")
+                        checkpoint["stream_fallback_key"] = render_key
+                        signature.pop("stream")
+                        checkpoint["render_key"] = hashlib.sha256(json.dumps(signature, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+                        continue
                 if mode != "auto" or args._stack_mode != "resident" or "NRSTACK_UNAVAILABLE" not in str(exc):
                     raise
                 # Switching after a committed segment would mix two different
@@ -1612,11 +1853,10 @@ def run_pipeline(args):
                 value["metrics"]["stack_fallback"] = True
             completed.append(value)
             render_ms += value["metrics"]["wall_ms"]
-            checkpoint["segments"] = completed
             checkpoint["metrics"] = {"source_probe_ms": probe_ms, "timeline_probe_ms": timeline_ms,
                                      "render_wall_ms": render_ms, "reused_frames": reused,
                                      "frames": checkpoint["total_frames"]}
-            atomic_json(checkpoint_path, checkpoint)
+            commit_segment(checkpoint_path, checkpoint, completed)
         if args.pause_file and Path(args.pause_file).exists():
             emit("NRSTATE", {"status": "paused", "completed_frames": checkpoint["total_frames"]})
             return PAUSED
@@ -1651,10 +1891,8 @@ def run_pipeline(args):
         layer_totals = [dict(layer=index+1, preset=row["preset"], render_scale=row["render_scale"],
                              frames=0, nr_evaluated_frames=0, cached_nr_frames=0, bypassed_nr_frames=0,
                              reset_count=0, initialization_ms=0, wall_ms=0) for index, row in enumerate(layers)]
-        for segment in completed:
-            if segment["index"] in reused_indexes:
-                continue
-            stats = segment.get("metrics", {})
+        run_metrics = [s.get("metrics", {}) for s in completed if s["index"] not in reused_indexes] + recovered
+        for stats in run_metrics:
             for index, engine_metrics in enumerate(stats.get("layers") or [stats.get("engine", {})]):
                 if layers:
                     layer = layer_totals[index]
@@ -1678,7 +1916,7 @@ def run_pipeline(args):
             modes = {part["metrics"].get("stack_mode", "serial") for part in completed}
             checkpoint["metrics"]["stack_mode"] = modes.pop() if len(modes) == 1 else "mixed"
             checkpoint["metrics"]["stack_temp_bytes"] = max(
-                (part["metrics"].get("stack_temp_bytes", 0) for part in completed if part["index"] not in reused_indexes),
+                (m.get("stack_temp_bytes", 0) for m in run_metrics),
                 default=0)
             checkpoint["metrics"]["stack_fallback"] = any(part["metrics"].get("stack_fallback") for part in completed)
             checkpoint["metrics"]["layers"] = len(layers)
@@ -1691,7 +1929,12 @@ def run_pipeline(args):
                     "NR cache writes may overlap frame work; cached-frame readback includes GPU wait. "
                     "Counts include pre-roll. Reused final segments do not count as this-run NR work."))
         checkpoint["metrics"]["total_wall_ms"] = (time.monotonic() - started) * 1000
+        if args._stream:
+            checkpoint["metrics"].update(checkpoint_mode="stream", restored_tails=len(recovered),
+                                         encoded_segment_bytes=sum(s["bytes"] for s in completed))
         checkpoint["output"] = {"codec": actual_codec, "timing": args.timing, "bytes": Path(args.out).stat().st_size}
+        if args._stream:
+            checkpoint["output"]["checkpoint_mode"] = "stream"
         if args._vsr:
             checkpoint["output"]["upscaler"] = "maxine_vsr_high"
         if requested:
@@ -1721,12 +1964,19 @@ def run_pipeline(args):
         return PAUSED
     except EncodePaused:
         emit("NRSTATE", {"status": "paused", "reason": "paused",
-                         "message": "最终编码已暂停；继续后会重新编码成片，已完成的增强和补帧片段会复用。"})
+                         "message": ("封装已暂停，继续后将直接合并已编码的片段。" if args._stream else
+                                     "最终编码已暂停，继续后会复用已完成的增强和补帧片段。")})
         return PAUSED
-    except DiskSpacePaused as exc:
+    except OSError as exc:
         if temporary is not None:
             raise
-        emit("NRSTATE", {"status": "paused", "reason": "disk_space", "message": str(exc)})
+        if isinstance(exc, DiskSpacePaused):
+            message = str(exc)
+        elif exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) in (39, 112):
+            message = "磁盘空间不足。请释放空间后继续，系统会重新检查已保存的片段。"
+        else:
+            raise
+        emit("NRSTATE", {"status": "paused", "reason": "disk_space", "message": message})
         return PAUSED
     finally:
         if temporary:
