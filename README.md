@@ -2,7 +2,7 @@
 
 面向 Windows 的本地 DLSS 图片与视频增强工作台，提供中文界面、深浅主题和无边框独立窗口。
 
-**[v1.5.0-preview.9 Windows x64 更新包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.9)** · [正式版 v1.4.0](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.4.0)
+**[v1.5.0-preview.10 Windows x64 更新包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.10)** · [正式版 v1.4.0](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.4.0)
 
 ## 快速使用
 
@@ -17,7 +17,7 @@
 ### 安装 Windows 预览版
 
 1. 将 [v1.4.0 Windows x64 完整包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.4.0/DLSS-Studio-Windows-x64.zip) 解压到一个新的可写目录。已有预览版的用户也请从新的 v1.4.0 副本开始，保留原目录。
-2. 在 [预览版发布页](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.9) 下载 `DLSS-Studio-v1.5.0-preview.9-Update.zip`，校验 SHA-256 后解压到刚准备的新目录，使 `apply-preview.py` 与 `DLSS Studio.exe` 同级。
+2. 在 [预览版发布页](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.10) 下载 `DLSS-Studio-v1.5.0-preview.10-Update.zip`，校验 SHA-256 后解压到刚准备的新目录，使 `apply-preview.py` 与 `DLSS Studio.exe` 同级。
 3. 先关闭工作台，在该目录打开 PowerShell，运行以下命令。更新程序会先下载并校验固定版本的 FFmpeg，再应用预览文件。安装完成后，双击 `DLSS Studio.exe`。
 
    ```powershell
@@ -57,6 +57,12 @@
 | RTX 30 | Maxine VSR High 路径；尚未实机验证 | FRUC 开发预览，需另取官方 Optical Flow SDK 5.0.7 构建；**尚未用官方 SDK 构建或在 RTX 30 实机验证**。不支持把 VFG 当作 RTX 30 的备用方案 |
 
 HDR 和可变帧率没有纳入本轮补帧预览。RTX 30 的 FRUC 开发配置见[本地构建说明](packaging/README-nvidia-video.md)。
+
+### v1.5.0-preview.10 多层视频显存直传
+
+原尺寸处理 2–5 层视频时，工作台会根据配方、缓存大小和可用显存选择处理方式。显存直传让各层共享 GPU 资源，每一层仍独立推理。层间保留 16 位精度，省去逐层写入和读回整段原始帧。断点续作的无损分段仍占磁盘，处理长片前请检查剩余空间。
+
+在 RTX PRO 6000 Blackwell 96 GB 上用 [FFmpeg 的 4K PQ 样片](https://samples.ffmpeg.org/4khdr/) PE2_Leopard_4K.mkv 测试五层混合尺度配方。101 帧完整导出从 123.17 秒降至 57.90 秒，工作目录峰值从 12.48 GiB 降至 3.09 GiB，整卡显存占用相对空闲时增加约 7.60 GiB，旧版增加约 2.36 GiB。两版成片 SHA-256 相同。结果仅供该设备、片段和设置参考。
 
 ### v1.5.0-preview.9 多层配方
 

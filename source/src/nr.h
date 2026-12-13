@@ -144,4 +144,5 @@ int RunNeuralRenderingVideo(const std::string& dllDir, int adapter, unsigned inW
                             const NrModelParams& model, float detail, float colour, bool hdr,
                             float scale, unsigned outWReq, unsigned outHReq, bool motionOn,
                             bool motionVis, int motionEngine, unsigned srPreset, bool verbose,
-                            const NrPostSettings& post = {});
+                            const NrPostSettings& post = {},
+                            const std::vector<NrImageLayer>& layers = {});

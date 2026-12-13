@@ -1,6 +1,6 @@
-DLSS Studio v1.5.0-preview.9 — 1–5 层串联与可编辑配方（Windows x64）
+DLSS Studio v1.5.0-preview.10 — 4K 与 HDR 多层显存直传（Windows x64）
 
-在“画面风格”旁打开“多层配方”，直接套用或逐层调整。可为每层独立选择模型、推理比例、风格、色调与融合。命名后应用即可保存到“我的设置”。模型为运行库偏好，B 和 C 可能输出相同画面。多层视频会增加耗时和临时磁盘用量，建议先试单帧与短片。串联时光流可视化及暂停近似预览不可用。
+在“画面风格”旁打开“多层配方”，直接套用或逐层调整。可为每层独立选择模型、推理比例、风格、色调与融合。命名后应用即可保存到“我的设置”。模型为运行库偏好，B 和 C 可能输出相同画面。原尺寸多层视频可自动在显存中传递，减少临时文件。短片可复用逐层缓存，显存不足、改变输出尺寸或开启字幕保护等情况会改用逐层处理。长片仍需为无损断点分段和导出文件预留磁盘空间，建议先试一个选区。串联时光流可视化及暂停近似预览不可用。
 
 先把正式版 v1.4.0 Windows x64 完整包解压到新目录，再将本更新包解压到同一目录。关闭工作台后，在该目录运行 .\runtime\python.exe .\apply-preview.py，安装成功后双击 DLSS Studio.exe。NR 运行库保持 310.9.16.0。NVENC 初始化失败可复用已完成的增强结果改用 CPU 编码。
 
@@ -24,5 +24,5 @@ Maxine VSR/VFG 和 FRUC 不随本 ZIP 分发。启用 Maxine 时，请先退出�
 
 RTX 40/50 的补帧方案是 Maxine VFG；在 RTX PRO 6000 Blackwell 上验证了短样片，RTX 40 尚未实机验证；未进行长片压力测试。RTX 30 的 FRUC 仍是开发预览，需 NVIDIA Optical Flow SDK 5.0.7，尚未实机验证；不要将它视为已交付的补帧功能。
 
-发布页：https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.9
+发布页：https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.10
 准备方法：https://github.com/LeoSasion/DLSS5-Studio-Windows#使用-nvidia-超分和补帧

@@ -6,18 +6,30 @@
 // Caches retain raw model output, so post settings can still change without NR.
 class NrGpuPost {
 public:
-    NrGpuPost(GpuContext& gpu,int w,int h,int nw,int nh,const NrPostSettings& settings);
+    // Intermediate passes write directly to the next pass and own no packed frame.
+    NrGpuPost(GpuContext& gpu,int w,int h,int nw,int nh,const NrPostSettings& settings,
+              bool intermediate=false);
     void Prepare(const std::vector<float>& anchor,GpuTexture* modelInput);
+    void PreparePacked(const std::vector<uint8_t>& pixels,GpuTexture* modelInput);
+    void PrepareResident(GpuTexture* modelInput);
+    std::vector<float> SceneGray() const;
     GpuTexture& Proxy() {return aliasProxy_?anchor_:proxy_;}
     double LastGpuMs() const {return lastGpuMs_;}
     std::vector<uint8_t> Process(const std::vector<float>& anchor,
         GpuTexture& neural,GpuTexture& motion,bool reset,float detail,float colour,bool batchNr);
+    void ProcessTo(NrGpuPost& next,GpuTexture& neural,GpuTexture& motion,
+                   bool reset,float detail,float colour,bool batchNr);
 private:
+    void PrepareInput(GpuTexture* modelInput,bool sampleScene,ID3D12Resource* packedInput=nullptr);
+    std::vector<uint8_t> Compose(GpuTexture* nextAnchor,GpuTexture& neural,GpuTexture& motion,
+                                 bool reset,float detail,float colour,bool batchNr);
     void Dispatch(ID3D12PipelineState* pso,const std::vector<GpuTexture*>& inputs,GpuTexture& output,
-                  const std::vector<uint32_t>& constants);
+                  const std::vector<uint32_t>& constants,ID3D12Resource* packedInput=nullptr);
     GpuContext& gpu_;
     NrPostSettings settings_;
-    GpuTexture anchor_,proxy_,previousProxy_,delta_,history_[2],packed_;
+    GpuTexture anchor_,proxy_,previousProxy_,delta_,history_[2],packed_,decodeLut_;
+    GpuTexture sceneGrid_;
+    std::vector<float> sceneRgb_;
     ComPtr<ID3D12RootSignature> signature_;
     ComPtr<ID3D12DescriptorHeap> heap_;
     ComPtr<ID3D12PipelineState> prepare_,correction_,stabilize_,compose_;

@@ -54,6 +54,7 @@ void PrintUsage() {
         "  --nr-image-layer <csv>  --nr-run only, repeat 1..5 times in processing order\n"
         "                       preset,style,intensity,local_structure,local_tone,global_tone,\n"
         "                       skin,detail,color,render_scale,protect_skin,protect_highlights,edge_aware\n"
+        "  --nr-video-layer <csv>  --nr-video only, repeat 2..5 times. As above plus stability\n"
         "  --nr-pixel-format <s> rgba (default) or rgba64le; same raw video input/output\n"
         "  --nr-transfer <s>    sdr (default), pq, hlg; HDR uses a fixed SDR NR proxy\n"
         "  --nr-primaries <s>   auto (HDR BT.2020), bt709, bt2020 or smpte432 (P3-D65)\n"
@@ -193,22 +194,25 @@ Options ParseArgs(int argc, char** argv, bool* wantHelp) {
             o.probeSl = true;
         } else if (a == "--nr-run") {
             o.nrRun = true;
-        } else if (a == "--nr-image-layer") {
-            constexpr auto flag = "--nr-image-layer";
-            if (o.nrImageLayers.size() >= 5) throw ToolError("at most five NR image layers");
+        } else if (a == "--nr-image-layer" || a == "--nr-video-layer") {
+            const bool video = a == "--nr-video-layer";
+            const auto flag = video ? "--nr-video-layer" : "--nr-image-layer";
+            auto& target = video ? o.nrVideoLayers : o.nrImageLayers;
+            if (target.size() >= 5) throw ToolError("at most five NR layers");
             const auto csv = need(i, flag);
             const auto fields = SplitList(csv);
-            if (fields.size() != 13 || std::count(csv.begin(), csv.end(), ',') != 12 ||
+            const int count = video ? 14 : 13;
+            if (fields.size() != count || std::count(csv.begin(), csv.end(), ',') != count - 1 ||
                 csv.find(';') != std::string::npos)
-                throw ToolError("--nr-image-layer requires 13 comma-separated values");
+                throw ToolError(a + " requires " + std::to_string(count) + " comma-separated values");
             auto integer = [&](int k, int minValue, int maxValue) {
                 const int v = toInt(fields[k], flag);
-                if (v < minValue || v > maxValue) throw ToolError("invalid NR image preset, style or edge flag");
+                if (v < minValue || v > maxValue) throw ToolError("invalid NR preset, style or edge flag");
                 return static_cast<unsigned>(v);
             };
             auto number = [&](int k, float low, float high) {
                 const float v = toFloat(fields[k], flag);
-                if (v < low || v > high) throw ToolError("--nr-image-layer field " +
+                if (v < low || v > high) throw ToolError(a + " field " +
                                                         std::to_string(k + 1) + " out of range");
                 return v;
             };
@@ -226,7 +230,8 @@ Options ParseArgs(int argc, char** argv, bool* wantHelp) {
             layer.post.protectSkin = number(10, 0, 1);
             layer.post.protectHighlights = number(11, 0, 1);
             layer.post.edgeAware = integer(12, 0, 1) != 0;
-            o.nrImageLayers.push_back(layer);
+            if (video) layer.post.stability = number(13, 0, 1);
+            target.push_back(layer);
         } else if (a == "--nr-video") {
             o.nrVideo = true;
         } else if (a == "--nr-capabilities") {
@@ -343,7 +348,15 @@ Options ParseArgs(int argc, char** argv, bool* wantHelp) {
     if (!o.nrImageLayers.empty() && (!o.nrRun || o.probeNr || o.probeSl || o.nrVideo ||
                                       o.nrCapabilities || !o.nrRecompose.empty()))
         throw ToolError("--nr-image-layer requires --nr-run");
-    for (auto& layer : o.nrImageLayers) {
+    if (!o.nrVideoLayers.empty() && (o.nrVideoLayers.size() < 2 || !o.nrVideo || o.nrRun ||
+        o.nrMotionVis || o.nrPost.protectSubtitles || !o.nrPost.cacheDir.empty() ||
+        o.nrPost.pixelFormat != "rgba64le" || !o.nrRecompose.empty() || o.probeNr || o.probeSl))
+        throw ToolError("resident NR needs 2-5 raw rgba64le video layers without cache, subtitles or visualization");
+    for (auto& layer : o.nrVideoLayers.empty() ? o.nrImageLayers : o.nrVideoLayers) {
+        if (!o.nrVideoLayers.empty() && layer.detail == 0)
+            throw ToolError("zero blend requires serial processing");
+        layer.post.pixelFormat = o.nrPost.pixelFormat;
+        layer.post.fps = o.nrPost.fps;
         layer.model.autoMask = o.nrAutoMask;
         layer.model.uiCorrection = o.nrUiCorrection;
         layer.post.protect = o.nrPost.protect;

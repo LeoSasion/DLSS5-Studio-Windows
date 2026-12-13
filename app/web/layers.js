@@ -122,6 +122,7 @@
     statusText.textContent='';
     $('.layers-body').scrollTop=0;
     if(edit)selectLayer(index);
+    else StudioFinish.estimateDraft(null);
   }
   function addRecipe(recipe){
     const rows=normalize(recipe.layers);
@@ -190,6 +191,7 @@
       else input.value=value;
       if(input.type==='range')paint(input);
     }
+    StudioFinish.estimateDraft(draft);
   }
   function paint(input){
     paintRanges(input);
@@ -213,6 +215,7 @@
     if(input.type==='range')paint(input);
     button.firstChild.textContent=layerTitle(row,index);
     button.lastChild.textContent=layerDetail(row);
+    StudioFinish.estimateDraft(draft);
   };
   function move(delta){
     const target=index+delta;
@@ -227,6 +230,7 @@
   $('#layers-library').onclick=()=>showEditor(false);
   $('#layers-custom').onclick=()=>showEditor(true);
   $('#layers-close').onclick=()=>dialog.close();
+  dialog.addEventListener('close',()=>StudioFinish.estimateDraft(null));
   $('#layers-apply').onclick=()=>apply(draft,nameInput.value.trim());
   nameInput.oninput=()=>{statusText.textContent='';$('#layers-apply').textContent=nameInput.value.trim()?'保存并应用':'应用配方'};
   $('#layers-reset').onclick=()=>{

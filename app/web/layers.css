@@ -26,6 +26,8 @@
 #layers-dialog .layers-body{padding:16px var(--inset);overflow:auto;overscroll-behavior:contain;flex:1}
 #layers-dialog .layer-note,#layer-recipes h4,#layers-status{font-size:13px;color:var(--muted)}
 #layers-dialog .layer-note{margin:0 0 14px}
+#layers-dialog #layer-estimate{color:var(--active-text);margin-top:-8px}
+#layers-dialog #layer-estimate.warning{color:var(--text);font-weight:600}
 #layer-recipes h4{font-weight:500;margin:18px 0 0}
 #layer-recipes article{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:14px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
 #layer-recipes article:last-child{border:0}

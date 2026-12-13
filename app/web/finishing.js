@@ -68,29 +68,60 @@
     showNotice('已应用「'+scene.selectedOptions[0].textContent+'」，输出尺寸与格式保持不变。');
   };
 
-  let estimateKey='',estimateTimer;
-  const estimate=$('#memory-estimate');
-  function memory(values){
-    const key=JSON.stringify([state.asset?.id,values.size,values.layers,values.render_scale,values.stability>0,
-      values.motion,values.frame_interpolation,values.codec,values.bit_depth,values.motion_vis]);
-    if(key===estimateKey)return;
-    estimateKey=key;clearTimeout(estimateTimer);
-    if(!state.asset){estimate.hidden=true;return}
-    estimateTimer=setTimeout(async()=>{
-      try{
-        const v=await apiRequest('/api/vram',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(values)});
-        if(key!==estimateKey)return;
-        const gb=n=>(n/1024).toFixed(1)+' GB';
-        estimate.textContent='预计显存峰值 '+gb(v.estimated_mb)+(v.total_mb?' / '+gb(v.total_mb):'')+(v.warning?'　'+v.message:'');
-        estimate.title=[v.adapter,...v.stages.map(s=>s.name+' '+gb(s.mb)),v.message].filter(Boolean).join('\n');
-        estimate.classList.toggle('warning',v.warning);
-        estimate.hidden=false;
-        if(v.warning&&!state.busy)showNotice(v.message);
-        if(dialog.contains(estimate))dialog.dispatchEvent(new Event('studio-resize'));
-      }catch{if(key===estimateKey){estimate.hidden=true;estimateKey=''}}
-    },350);
+  const gib=mb=>(mb/1024).toFixed(1)+' GiB';
+  const amount=mb=>mb>=1024?gib(mb):mb+' MiB';
+  function displayBudget(target,v){
+    const stack=v.stack;
+    let text='预计显存峰值 '+gib(v.estimated_mb)+(v.total_mb?' / '+gib(v.total_mb):'');
+    const details=[v.adapter,...v.stages.map(s=>s.name+' '+amount(s.mb))];
+    if(stack){
+      const resident=stack.mode==='resident';
+      if(resident&&v.warning)text+=' · GPU 常驻可能改为逐层处理，需预留层间临时空间约 '+amount(stack.saved_raw_mb);
+      else if(resident)text+=' · GPU 常驻，层间临时文件可省约 '+amount(stack.saved_raw_mb);
+      else text+=' · 逐层处理，层间临时文件约 '+amount(stack.raw_mb);
+      details.push('按平均帧率估算，每段最多约 '+stack.segment_frames+' 帧（含预热和重叠）。',
+        '逐层处理显存峰值约 '+amount(stack.serial_mb)+'，GPU 常驻时约 '+amount(stack.resident_mb)+'。',
+        '额外模型缓存约 '+amount(stack.cache_mb)+'。临时文件估算不含分段检查点和成片。');
+      if(resident)details.push('显存不足或运行库不支持时，会改为逐层处理，需要预留层间临时空间。');
+    }
+    target.textContent=text+(v.warning?'　'+v.message:'');
+    target.title=details.concat(v.message).filter(Boolean).join('\n');
+    target.classList.toggle('warning',v.warning);
+    target.hidden=false;
   }
-
+  // An uncommitted layer draft must not overwrite the active job estimate.
+  function estimator(target,notify){
+    let lastKey='',timer;
+    return values=>{
+      const range=state.mode==='video'&&values?.layers?.length>1?videoPlayer.getSelection():null;
+      const clip=range&&!range.full?{job_kind:'clip',clip_start:range.start,clip_duration:range.duration}:null;
+      const key=state.asset&&values?JSON.stringify([state.asset.id,values.size,values.layers,values.render_scale,
+        values.stability>0,values.motion,values.frame_interpolation,values.codec,values.bit_depth,
+        values.motion_vis,values.protect_subtitles,values.frames,clip]):'';
+      if(key===lastKey)return;
+      lastKey=key;clearTimeout(timer);
+      if(!key){target.hidden=true;return}
+      if(!notify&&target.hidden){
+        target.hidden=false;target.textContent='正在估算显存和临时空间…';
+        target.title='';target.classList.remove('warning');
+      }
+      timer=setTimeout(async()=>{
+        try{
+          const v=await apiRequest('/api/vram',{method:'POST',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({...values,...clip})});
+          if(key!==lastKey)return;
+          displayBudget(target,v);
+          if(notify&&v.warning&&!state.busy)showNotice(v.message);
+          if(dialog.contains(target))dialog.dispatchEvent(new Event('studio-resize'));
+        }catch{if(key===lastKey){target.hidden=true;lastKey=''}}
+      },350);
+    };
+  }
+  const memory=estimator($('#memory-estimate'),true);
+  const draftMemory=estimator($('#layer-estimate'),false);
+  function estimateDraft(rows){
+    draftMemory(state.mode==='video'&&rows?.length>1?{...settings(),layers:rows,motion_vis:false}:null);
+  }
   const panel=$('#sequence-panel'),sequenceStart=$('#sequence-export'),sequenceStop=$('#sequence-stop');
   const depth=$('#sequence-depth'),save=$('#sequence-save'),progress=$('#sequence-state');
   let jobId,version=0,poll,running=false,desiredId,edited=false;
@@ -158,6 +189,6 @@
     else labelSequence();
     window.StudioQuick?.update(values,dirty);
   }
-  window.StudioFinish={update};
+  window.StudioFinish={update,estimateDraft};
   update(settings());
 })();

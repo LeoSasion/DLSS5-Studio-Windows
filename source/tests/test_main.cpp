@@ -445,6 +445,35 @@ static void Test_NrProtocol() {
     EXPECT_THROWS(ParseCli({"--nr-video","--nr-in","16384x16384"}));
 }
 
+static void Test_NrVideoLayers() {
+    constexpr auto flag = "--nr-video-layer";
+    constexpr auto row = "2,1,1,.5,0,1,.2,.65,.7,.5,.45,.95,1,.55";
+    std::vector<const char*> args{"--nr-video", "--nr-in", "3840x2160",
+        "--nr-transfer", "pq", "--nr-primaries", "bt2020", "--nr-pixel-format", "rgba64le",
+        "--nr-ui-correction", "0", "--nr-fps", "24", flag, row};
+    EXPECT_THROWS(ParseCli(args));
+    for (int i = 2; i <= 5; ++i) {
+        args.insert(args.end(), {flag, row});
+        auto opts = ParseCli(args);
+        EXPECT_EQ(opts.nrVideoLayers.size(), static_cast<size_t>(i));
+        const auto& layer = opts.nrVideoLayers.back();
+        EXPECT_TRUE(layer.post.transfer == "pq" && layer.post.primaries == "bt2020");
+        EXPECT_TRUE(layer.post.pixelFormat == "rgba64le");
+        EXPECT_EQ(layer.model.uiCorrection, 0u);
+        EXPECT_NEAR(layer.post.stability, .55, 1e-6);
+        EXPECT_NEAR(layer.post.fps, 24, 1e-6);
+        EXPECT_NEAR(layer.post.renderScale, .5, 1e-6);
+    }
+    auto incompatible = args;
+    incompatible.insert(incompatible.end(), {"--nr-protect-subtitles","1"});
+    EXPECT_THROWS(ParseCli(incompatible));
+    args.insert(args.end(), {flag,row});
+    EXPECT_THROWS(ParseCli(args));
+    for (auto invalid : {"1,2,1,1,1,1,0,1,1,1,0,0,0", "2,1,1,1,1,1,0,1,1,1,0,0,0,1.1",
+                         "2,1,1,1,1,1,0,0,1,1,0,0,0,0", "2,1,1,1,1,1,0,1,1,1,0,0,0,nan"})
+        EXPECT_THROWS(ParseCli({"--nr-video","--nr-pixel-format","rgba64le",flag,row,flag,invalid}));
+}
+
 static void Test_NrImageLayers() {
     constexpr auto flag = "--nr-image-layer";
     constexpr auto a = "1,2,.3,.4,.5,.6,.7,.8,.9,.5,.2,.1,1";
@@ -1094,6 +1123,7 @@ int main(int argc, char** argv) {
         {"ParseArgsErrors", Test_ParseArgsErrors, false},
         {"NrProtocol",Test_NrProtocol,false},
         {"NrImageLayers",Test_NrImageLayers,false},
+        {"NrVideoLayers",Test_NrVideoLayers,false},
         {"VideoCachePrefix", Test_VideoCachePrefix, false},
         {"MetricsIdentity", Test_MetricsIdentity, false},
         {"MetricsKnownError", Test_MetricsKnownError, false},

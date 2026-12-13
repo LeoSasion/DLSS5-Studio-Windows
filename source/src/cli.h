@@ -53,6 +53,7 @@ struct Options {
     bool nrHdr = false;              // feed linear (HDR) instead of sRGB-encoded colour
     NrPostSettings nrPost;
     std::vector<NrImageLayer> nrImageLayers;
+    std::vector<NrImageLayer> nrVideoLayers;
     std::string nrCacheDir;
     std::string nrRecompose;
     // Upscaling: NR super-resolves when the output is larger than the input.

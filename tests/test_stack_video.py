@@ -28,6 +28,10 @@ def option(key, default=None):
 
 w, h = map(int, option("in").split("x"))
 depth = 8 if option("pixel-format") == "rgba64le" else 4
+passes = [sys.argv[i+1].split(",") for i, arg in enumerate(sys.argv) if arg == "--nr-video-layer"]
+if passes and ((root / "unavailable").exists() or (root / "fail-second").exists() and (root / "calls").exists()):
+    print("NRSTACK_UNAVAILABLE: insufficient memory", file=sys.stderr)
+    sys.exit(1)
 raw = sys.stdin.buffer.read()
 assert len(raw) % (w*h*depth) == 0
 count = len(raw) // (w*h*depth)
@@ -41,7 +45,7 @@ if (w, h) != (out_w, out_h):
     output = bytearray(out_w*out_h*count*depth)
 for offset in range(0, len(output), out_w*out_h*depth):
     output[offset] ^= int(option("preset"))
-record = {"source":hashlib.sha256(raw).hexdigest(), "result":hashlib.sha256(output).hexdigest(),
+record = {"source":hashlib.sha256(raw).hexdigest(), "result":hashlib.sha256(output).hexdigest(), "passes":passes,
           "frames":count, "size":option("in"), "depth":depth, "width":option("width"),
           "model":int(option("preset")), "scale":float(option("render-scale")),
           "edge":option("edge-aware"), "cache":option("cache-key"), "dir":option("cache-dir")}
@@ -61,6 +65,16 @@ if (root / "pause-once").exists():
 if (root / "short").exists():
     del output[-1]
 sys.stdout.buffer.write(output)
+if passes:
+    details = [dict(layer=i+1, preset=int(p[0]), frames=count, nr_evaluated_frames=count,
+               cached_nr_frames=0, reset_count=1, wall_ms=2, gpu_stage_ms={"nr":.4},
+               nr_width=int(w*float(p[9])), nr_height=int(h*float(p[9]))) for i,p in enumerate(passes)]
+    if (root / "bad-layer").exists():
+        details[-1]["frames"] -= 1
+    print("NRMETRIC " + json.dumps(dict(frames=count, nr_evaluated_frames=count*len(passes), cached_nr_frames=0,
+          stack_mode="resident", initialization_ms=7, wall_ms=9, stage_ms={"nr":3}, gpu_stage_ms={"nr":2},
+          nr_layers=details)), file=sys.stderr)
+    sys.exit(0)
 if (root / "wrong-count").exists():
     count -= 1
 print("NRMETRIC " + json.dumps({"frames":count, "nr_evaluated_frames":count, "cached_nr_frames":0,
@@ -174,7 +188,7 @@ class StackVideoTests(unittest.TestCase):
 
     def test_budget_and_invalid_layers(self):
         with patch.object(vp, "STACK_CACHE_BUDGET", 32):
-            self.assertEqual(self.run_layers(self.layers[:3], "--frames", "3"), 0)
+            self.assertEqual(self.run_layers(self.layers[:3], "--frames", "3", "--nr-stack-mode", "serial"), 0)
             self.assertTrue(all(row["dir"] is None for row in self.calls()))
         for invalid in ([{}] * 6, [{"render_scale": .25}], [{"edge_aware": 1}], [{}, {"preset": 9}]):
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
@@ -190,7 +204,7 @@ class StackVideoTests(unittest.TestCase):
         # The mock writes 128 bytes of cache per layer. Allow only one more
         # full stage while fewer than 128 bytes have been committed.
         with patch.object(vp, "STACK_CACHE_BUDGET", vp.stack_cache_bytes((96, 64), 1, 3) + 64):
-            self.assertEqual(self.run_layers(rows, "--frames", "3"), 0)
+            self.assertEqual(self.run_layers(rows, "--frames", "3", "--nr-stack-mode", "serial"), 0)
         self.assertEqual([bool(row["dir"]) for row in self.calls()], [True, False, False])
 
     def test_vsr_runs_only_after_the_last_layer(self):
@@ -237,3 +251,98 @@ class StackVideoTests(unittest.TestCase):
             time.sleep(.02)
         self.assertFalse(list(self.work.glob("nr-layer-*")))
         self.assertFalse(self.out.exists())
+
+    def test_resident_one_invocation_and_exact_protocol(self):
+        self.layers[0].update(style=2, intensity=1.2, local_structure=.6, local_tone=.7, global_tone=.8,
+                              skin=.9, detail=1.1, color=.55, protect_skin=.35, protect_highlights=.4, stability=.65)
+        with patch.object(vp.tempfile, "TemporaryFile", wraps=tempfile.TemporaryFile) as scratch:
+            self.assertEqual(self.run_layers(self.layers, "--nr-stack-mode", "resident"), 0)
+        self.assertFalse(any(call.kwargs.get("prefix") == "nr-layer-" for call in scratch.call_args_list))
+        calls = self.calls()
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all(len(call["passes"]) == 5 and not call["cache"] for call in calls))
+        self.assertEqual(list(map(float, calls[0]["passes"][0])),
+                         [1, 2, 1.2, .6, .7, .8, .9, 1.1, .55, .5, .35, .4, 1, .65])
+        self.assertEqual([int(row[0]) for row in calls[1]["passes"]], [1, 2, 3, 2, 1])
+        metrics = self.checkpoint()["metrics"]
+        self.assertEqual((metrics["stack_mode"], metrics["stack_temp_bytes"]), ("resident", 0))
+        self.assertEqual(metrics["initialization_ms"], 14)
+        self.assertEqual(metrics["engine_gpu_stage_ms"]["nr"], 4)
+        self.assertEqual(metrics["nr_evaluated_frames"], 19 * 5)
+        self.assertEqual([row["frames"] for row in metrics["nr_layers"]], [19] * 5)
+        self.assertEqual([row["nr_width"] for row in metrics["nr_layers"]], [48, 72, 96, 72, 96])
+        self.assertEqual([row["gpu_stage_ms"]["nr"] for row in metrics["nr_layers"]], [.8] * 5)
+
+    def test_auto_uses_whole_job_and_keeps_tail_resident(self):
+        # Each individual segment fits this synthetic budget. Together they exceed it.
+        budget = sum(vp.stack_cache_bytes((96, 64), layer["render_scale"], 9) for layer in self.layers)
+        with patch.object(vp, "STACK_CACHE_BUDGET", budget):
+            self.assertEqual(self.run_layers(self.layers, "--frames", "10"), 0)
+        self.assertEqual([len(call["passes"]) for call in self.calls()], [5, 5])
+        self.assertEqual([call["frames"] for call in self.calls()], [9, 5])
+        self.assertEqual(self.checkpoint()["metrics"]["stack_mode"], "resident")
+
+    def test_auto_rechecks_serial_disk_and_preserves_the_decision_on_resume(self):
+        (self.root / "unavailable").touch()
+        rows = self.layers[:3]
+        with patch.object(vp, "STACK_CACHE_BUDGET", 1):
+            with patch.object(vp.shutil, "disk_usage", return_value=SimpleNamespace(
+                    total=1024**3, free=512*1024**2 + 96*64*8*4)):
+                self.assertEqual(self.run_layers(rows, "--frames", "3"), vp.PAUSED)
+                self.assertFalse((self.root / "calls").exists())
+            self.assertEqual(self.run_layers(rows, "--frames", "3"), 0)
+            metrics = self.checkpoint()["metrics"]
+            self.assertTrue(metrics["stack_fallback"])
+            self.assertEqual(metrics["stack_mode"], "serial")
+            self.assertEqual(metrics["stack_temp_bytes"], 96*64*8*3*2)
+            (self.root / "unavailable").unlink()
+            self.assertEqual(self.run_layers(rows, "--frames", "3"), 0)
+        self.assertEqual(len(self.calls()), 3)
+        self.assertEqual(self.checkpoint()["metrics"]["stack_temp_bytes"], 0)
+
+    def test_late_resource_exhaustion_pauses_without_mixing_modes(self):
+        marker = self.root / "fail-second"
+        marker.touch()
+        with patch.object(vp, "STACK_CACHE_BUDGET", 1):
+            self.assertEqual(self.run_layers(self.layers), vp.PAUSED)
+        self.assertEqual(len(self.checkpoint()["segments"]), 1)
+        marker.unlink()
+        # Even if auto now favors serial, the first committed segment fixes the mode.
+        self.assertEqual(self.run_layers(self.layers), 0)
+        self.assertEqual([len(call["passes"]) for call in self.calls()], [5, 5])
+        self.assertEqual(self.checkpoint()["metrics"]["reused_frames"], 7)
+
+    def test_resident_fails_closed_on_wrong_layer_counts_and_explicit_failure(self):
+        marker = self.root / "bad-layer"
+        marker.touch()
+        with self.assertRaisesRegex(RuntimeError, "第 5 层"):
+            self.run_layers(self.layers, "--nr-stack-mode", "resident")
+        marker.unlink()
+        (self.root / "unavailable").touch()
+        with self.assertRaisesRegex(RuntimeError, "NRSTACK_UNAVAILABLE"):
+            self.run_layers(self.layers, "--nr-stack-mode", "resident")
+        self.assertFalse(self.out.exists())
+
+    def test_serial_restrictions_and_large_clip_limit(self):
+        native = (96, 64)
+        rows = [dict(row, detail=1) for row in self.layers]
+        self.assertEqual(vp.choose_stack_mode(rows, native, (192, 128), [15], mode="resident"), "serial")
+        self.assertEqual(vp.choose_stack_mode(rows, native, native, [15], mode="resident",
+                                              protect_subtitles=True), "serial")
+        rows[1]["detail"] = 0
+        self.assertEqual(vp.choose_stack_mode(rows, native, native, [15], mode="resident"), "serial")
+        with patch.object(vp, "SERIAL_RAW_TARGET", 1):
+            self.assertEqual(self.run_layers(rows, "--segment-seconds", "10"), 0)
+            self.assertEqual(self.checkpoint()["stack_segment_limit"], 8)
+            self.assertEqual(len(self.checkpoint()["segments"]), 2)
+            self.assertEqual(self.run_layers(rows, "--segment-seconds", "10", "--nr-stack-mode", "serial"), 0)
+            self.assertEqual(len(self.checkpoint()["segments"]), 1)
+
+    def test_resuming_a_short_serial_clip_keeps_its_segmentation_and_cache(self):
+        self.assertEqual(self.run_layers(self.layers, "--segment-seconds", "10"), 0)
+        self.assertEqual(len(self.checkpoint()["segments"]), 1)
+        with patch.object(vp, "SERIAL_RAW_TARGET", 1), patch.object(vp, "STACK_CACHE_BUDGET", 1):
+            self.assertEqual(self.run_layers(self.layers, "--segment-seconds", "10"), 0)
+        self.assertEqual(len(self.calls()), 5)
+        self.assertEqual(self.checkpoint()["metrics"]["stack_mode"], "serial")
+        self.assertEqual(self.checkpoint()["metrics"]["reused_frames"], 15)

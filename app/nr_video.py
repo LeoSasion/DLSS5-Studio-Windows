@@ -451,6 +451,8 @@ def build_parser():
     g = ap.add_argument_group("neural rendering (same flags as video2dlssnr.exe)")
     g.add_argument("--nr-style", type=int, default=0, help="0 default / 1 natural / 2 cinematic")
     g.add_argument("--nr-preset", type=int, default=0)
+    g.add_argument("--nr-stack-mode", choices=("auto", "resident", "serial"), default="auto",
+                   help="NR stack execution: choose by cache size, keep layers resident, or run serial sessions")
     g.add_argument("--nr-layers", type=_parse_layers, default="[]", metavar="JSON",
                    help="ordered array of 1-5 NR layers, each with its own model and controls (default: [])")
     g.add_argument("--nr-intensity", type=float, default=1.0, help="DLSSNR.Intensity (0-2)")

@@ -7,15 +7,17 @@ cbuffer Settings:register(b0) {
     float Detail;float Colour;float Stability;float HistoryWeight;
     uint Reset;uint Transfer;uint Gamut;uint Sixteen;
     float4 Protect;
-    float Skin;float Highlights;uint Guided;uint Padding;
+    float Skin;float Highlights;uint Guided;uint Resident;
 };
 Texture2D<float4> A:register(t0);
 Texture2D<float4> B:register(t1);
 Texture2D<float4> C:register(t2);
 Texture2D<float4> D:register(t3);
 Texture2D<float2> Motion:register(t4);
+Buffer<uint4> PackedInput:register(t5);
 RWTexture2D<float4> FloatOut:register(u0);
 RWTexture2D<uint4> PackedOut:register(u1);
+RWTexture2D<float> SceneOut:register(u2);
 float3 dec(float3 v) {return lerp(pow(max((v+.055)/1.055,0),2.4),v/12.92,step(v,.04045));}
 float3 enc(float3 v) {v=max(v,0);return lerp(1.055*pow(v,1.0/2.4)-.055,12.92*v,step(v,.0031308));}
 float luma(float3 v) {return dot(v,float3(.2126,.7152,.0722));}
@@ -54,8 +56,32 @@ float3 history(float2 p) {
     }
     return clamp(sum,low,high);
 }
+// Both raw input and intermediate passes use the same 16-bit codes and
+// transfer table. Channel G contains the unmodified linear alpha values.
+float2 unpack16(uint code) {
+    return C.Load(int3(code & 255u,code >> 8,0)).rg;
+}
+float4 decodeRgba16(uint4 codes) {
+    return float4(unpack16(codes.r).x,unpack16(codes.g).x,
+                  unpack16(codes.b).x,unpack16(codes.a).y);
+}
 [numthreads(8,8,1)]void Prepare(uint3 id:SV_DispatchThreadID) {
+    [branch]if(Sixteen!=0) {
+        if(any(id.xy>=Size))return;
+        FloatOut[id.xy]=decodeRgba16(PackedInput.Load(id.y*Size.x+id.x));
+        return;
+    }
     if(any(id.xy>=ModelSize))return;
+    [branch]if(Resident!=0) {
+        // Match the reader's integer sampling locations, before proxy mapping
+        // or downscaling. Store FP32 RGB triples for the common CPU scene test.
+        uint2 pos=id.xy*Size/ModelSize;
+        float3 rgb=A.Load(int3(pos,0)).rgb;
+        SceneOut[uint2(3*id.x,id.y)]=rgb.r;
+        SceneOut[uint2(3*id.x+1,id.y)]=rgb.g;
+        SceneOut[uint2(3*id.x+2,id.y)]=rgb.b;
+        return;
+    }
     float2 scale=float2(Size)/float2(ModelSize);
     if(all(Size==ModelSize)) {
         float4 v=A.Load(int3(id.xy,0));FloatOut[id.xy]=float4(proxy(v.rgb),v.a);return;
@@ -158,6 +184,9 @@ float3 guidedDelta(float2 at,float3 original) {
         result=max(0,original.rgb+Detail*(1-saturate(protect))*lerp(original.rgb*dy/oy,delta,Colour));
     }
     float4 encoded=float4(encodeSignal(result),saturate(original.a));
-    PackedOut[id.xy]=uint4(floor(encoded*(Sixteen!=0?65535.0:255.0)+.5));
+    uint4 codes=uint4(floor(encoded*(Sixteen!=0?65535.0:255.0)+.5));
+    [branch]if(Resident!=0) {
+        FloatOut[id.xy]=decodeRgba16(codes);
+    } else PackedOut[id.xy]=codes;
 }
 )NRQ";

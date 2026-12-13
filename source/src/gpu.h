@@ -49,6 +49,9 @@ public:
     // Uploads linear RGBA float data, converting to the texture's half format.
     void UploadRgbaFloat(GpuTexture& tex, const std::vector<float>& rgba);
     void UploadRgbaHalf(GpuTexture& tex,const std::vector<uint16_t>& rgba);
+    // A tightly packed RGBA64LE shader input. Complete the consuming submission
+    // before reusing this context's upload buffer for another transfer.
+    ComPtr<ID3D12Resource> StagePackedRgba16(const std::vector<uint8_t>& pixels);
     std::vector<uint16_t> ReadbackRgbaHalf(GpuTexture& tex);
     // Reads a half-float RGBA texture back as linear RGBA float.
     std::vector<float> ReadbackRgbaFloat(GpuTexture& tex);

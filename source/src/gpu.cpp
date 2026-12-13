@@ -684,8 +684,8 @@ void GpuContext::RecordTimestampEnd(unsigned slot) {
 }
 
 ComPtr<ID3D12Resource> GpuContext::TransferBuffer(UINT64 bytes,bool readback) {
-    // Every transfer completes its fence before returning. A buffer can therefore
-    // be reused without advancing the allocator or descriptor lifetime early.
+    // Upload and readback have separate storage. Each submission completes its
+    // fence before the next transfer can reuse the same buffer.
     auto& buffer=readback?m_readbackBuffer:m_uploadBuffer;
     auto& capacity=readback?m_readbackCapacity:m_uploadCapacity;
     if(buffer&&capacity>=bytes)return buffer;
@@ -701,6 +701,20 @@ ComPtr<ID3D12Resource> GpuContext::TransferBuffer(UINT64 bytes,bool readback) {
     buffer=next;capacity=bytes;
     if(readback)++m_readbackAllocations;else ++m_uploadAllocations;
     return buffer;
+}
+
+ComPtr<ID3D12Resource> GpuContext::StagePackedRgba16(const std::vector<uint8_t>& pixels) {
+    CHECK(!m_listOpen && !pixels.empty() && pixels.size() % 8 == 0);
+    // A typed buffer SRV reads the upload heap directly in GENERIC_READ.
+    // The shader touches each pixel once, without a padded texture or copy pass.
+    auto staging = TransferBuffer(pixels.size(), false);
+    void* dst = nullptr;
+    const D3D12_RANGE noRead{0, 0};
+    CHECK_HR(staging->Map(0, &noRead, &dst));
+    memcpy(dst, pixels.data(), pixels.size());
+    const D3D12_RANGE written{0, pixels.size()};
+    staging->Unmap(0, &written);
+    return staging;
 }
 
 void GpuContext::UploadRgbaFloat(GpuTexture& tex, const std::vector<float>& rgba) {

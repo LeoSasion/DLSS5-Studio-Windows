@@ -149,7 +149,7 @@ static int Run(int argc, char** argv) {
         return RunNeuralRenderingVideo(o.dllDir, o.adapter, o.nrInW, o.nrInH, vm, o.nrDetail,
                                        o.nrColour, o.nrHdr, o.nrScale, o.nrTargetW, o.nrTargetH,
                                        o.nrMotion, o.nrMotionVis, o.nrMotionEngine, o.nrSrPreset,
-                                       o.verbose, o.nrPost);
+                                       o.verbose, o.nrPost, o.nrVideoLayers);
     }
 
     if (o.nrRun) {
