@@ -315,11 +315,30 @@ def checkpoint_coverage(work):
         # to query its attributes. Nested paths from old checkpoints still need
         # the full ownership check (including ancestor junctions).
         siblings = _flat_segments(work) if segments else set()
+        # An append job owns exactly one file. After publication the same
+        # file lives at the fixed Studio result path outside the work dir.
+        extent = None
+        if (value.get("stream") or {}).get("append") and segments:
+            name = segments[0]["path"]
+            target = owned_path(work, name)
+            if name not in siblings and value.get("sealed"):
+                target = owned_path(work.parent, "result.mp4")
+                if target.stat().st_size != value["sealed"]["bytes"]:
+                    return {"ranges": []}
+            if not target.is_file() or not regular(target):
+                return {"ranges": []}
+            extent = target.stat().st_size
+            cursor = 0
         for segment in segments:
             if not segment.get("completed"):
                 continue
             name = segment["path"]
-            if name not in siblings:
+            if extent is not None:
+                if (name != segments[0]["path"] or segment.get("offset") != cursor
+                        or segment["bytes"] <= 0 or cursor + segment["bytes"] > extent):
+                    break
+                cursor += segment["bytes"]
+            elif name not in siblings:
                 # Older indexes can contain nested names. A fresh ownership
                 # check also covers Windows case variations.
                 try:
@@ -384,7 +403,10 @@ def clone_work(source, target, render_key, check=None, *, allow_encoded=True):
         return False
     if not isinstance(checkpoint, dict) or not isinstance(checkpoint.get("segments"), list):
         return False
-    if checkpoint.get("stream") and not allow_encoded:
+    # Never hard-link a mutable append target into another job. Finished
+    # exports can still be reused through the immutable result cache.
+    stream = checkpoint.get("stream")
+    if stream and (not allow_encoded or not isinstance(stream, dict) or stream.get("append")):
         return False
     if (checkpoint.get("application_render_key") or checkpoint.get("render_key")) != render_key:
         return False

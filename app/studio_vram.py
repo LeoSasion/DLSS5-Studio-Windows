@@ -64,6 +64,8 @@ def _stack_plan(item, settings, render, output, profile):
     ) and video_pipeline.stream_supported(
         settings.codec, getattr(settings, "container", "mp4"), getattr(settings, "timing_mode", "preserve"),
         settings.frame_interpolation, item.get("transfer"))
+    direct = (getattr(settings, "checkpoint_mode", "auto") in ("append", "auto")
+              and getattr(settings, "container", "mp4") == "mp4")
     largest = cached = 0
     for count, repeats in _segment_groups(item, settings, size):
         largest = max(largest, count)
@@ -80,7 +82,7 @@ def _stack_plan(item, settings, render, output, profile):
     scratch = math.ceil(math.prod(size) * 8 * largest * min(2, len(rows) - 1) / MIB)
     segment_frames = max(count for count, _ in groups) if resident else largest
     return size, {"mode": mode, "segment_frames": segment_frames, "cache_mb": math.ceil(cached / MIB),
-                  "checkpoint_mode": "stream" if streaming else "lossless",
+                  "checkpoint_mode": ("append" if direct else "stream") if streaming else "lossless",
                   "raw_mb": 0 if resident else scratch, "saved_raw_mb": scratch if resident else 0}
 
 

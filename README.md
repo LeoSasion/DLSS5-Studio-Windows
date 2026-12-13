@@ -2,7 +2,7 @@
 
 面向 Windows 的本地 DLSS 图片与视频增强工作台，提供中文界面、深浅主题和无边框独立窗口。
 
-**[v1.5.0-preview.11 Windows x64 更新包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.11)** · [正式版 v1.4.0](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.4.0)
+**[v1.5.0-preview.12 Windows x64 更新包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.12)** · [正式版 v1.4.0](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.4.0)
 
 ## 快速使用
 
@@ -17,7 +17,7 @@
 ### 安装 Windows 预览版
 
 1. 将 [v1.4.0 Windows x64 完整包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.4.0/DLSS-Studio-Windows-x64.zip) 解压到一个新的可写目录。已有预览版的用户也请从新的 v1.4.0 副本开始，保留原目录。
-2. 在 [预览版发布页](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.11) 下载 `DLSS-Studio-v1.5.0-preview.11-Update.zip`，校验 SHA-256 后解压到刚准备的新目录，使 `apply-preview.py` 与 `DLSS Studio.exe` 同级。
+2. 在 [预览版发布页](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.12) 下载 `DLSS-Studio-v1.5.0-preview.12-Update.zip`，校验 SHA-256 后解压到刚准备的新目录，使 `apply-preview.py` 与 `DLSS Studio.exe` 同级。
 3. 先关闭工作台，在该目录打开 PowerShell，运行以下命令。更新程序会先下载并校验固定版本的 FFmpeg，再应用预览文件。安装完成后，双击 `DLSS Studio.exe`。
 
    ```powershell
@@ -58,9 +58,19 @@
 
 HDR 和可变帧率没有纳入本轮补帧预览。RTX 30 的 FRUC 开发配置见[本地构建说明](packaging/README-nvidia-video.md)。
 
+### v1.5.0-preview.12 直接追加 MP4
+
+打开 **视频导出 → 断点保存**。默认的“自动”会优先为适合的 MP4 长片启用直接追加，也可手动选择 **直接追加 MP4**。
+
+- 每段先独立编码和校验，再追加到同一个待交付文件。写入持久化后才更新断点。最后补写索引，检查时间轴和 HDR 标记，再将该文件改名为成片。已有成片会保留到新文件通过校验。
+- 正常暂停后继续处理下一段。异常退出后逐段核对字节范围和 SHA-256，截掉未提交的尾部。若某段损坏，保留此前连续完整的片段，从损坏处重新处理。
+- 不再需要为最终合并额外留一整份视频空间。仍需预留单段编码、接缝帧和索引的空间，逐层处理还可能产生层间临时文件。音轨和章节等在首段写入，改动音频或编码设置需重新处理。
+
+此模式适用于同一磁盘上的 MP4、保留源时间戳、NVENC 编码且关闭补帧的任务。索引在文件末尾，需完成后才能播放。要在导出完成后复用编码分段、改用其他容器或反复调画质，请参阅[断点保存选项](使用说明.md#长片怎么保存断点)。
+
 ### v1.5.0-preview.11 边增强边编码
 
-在 **视频导出 → 断点保存** 中选择自动、边增强边编码或保留无损分段。自动模式优先为适合的长片节省空间。每段直接编码并校验，接缝融合只需保留上一段末尾的少量无损帧。暂停、意外退出或磁盘不足后，可从已提交的片段继续。最终合并直接复制视频流。
+选择 **边增强边编码 · 独立分段** 可沿用此版本的保存方式。每段直接编码并校验，接缝融合只需保留上一段末尾的少量无损帧。暂停、意外退出或磁盘不足后，可从已提交的片段继续。最终合并直接复制视频流。
 
 同一段 60.06 秒的 4K HDR10 视频用五层配方处理，工作目录峰值从 33.99 GiB 降至 404.5 MiB，减少 98.8%。数据来自 RTX PRO 6000 Blackwell、HEVC NVENC、每段 10 秒的实测，不含输入与成片。片长、内容和码率都会影响占用。已编码片段需要保留到合并完成，合并时请另外预留成片空间。
 

@@ -82,6 +82,7 @@
       details.push('按平均帧率估算，每段最多约 '+stack.segment_frames+' 帧（含预热和重叠）。',
         '逐层处理显存峰值约 '+amount(stack.serial_mb)+'，GPU 常驻时约 '+amount(stack.resident_mb)+'。',
         '额外模型缓存约 '+amount(stack.cache_mb)+'。临时文件估算不含分段检查点和成片。',
+        stack.checkpoint_mode==='append'?'预计直接追加 MP4，请为成片、单段编码和接缝帧预留空间。':
         stack.checkpoint_mode==='stream'?'预计边增强边编码，请另外为编码片段、接缝帧和成片预留空间。':
           '预计保留无损分段，请另外为整片无损画面和成片预留空间。');
       if(resident)details.push('显存不足或运行库不支持时，会改为逐层处理，需要预留层间临时空间。');
@@ -187,7 +188,9 @@
     if(state.mode==='video'){
       const control=$('#checkpoint-mode'),hint=StudioCore.checkpointHint(values,state.asset);
       control.querySelector('[value="stream"]').disabled=!hint.enabled;
-      if(!hint.enabled&&control.value==='stream')control.value='auto';
+      const append=control.querySelector('[value="append"]');
+      append.disabled=!hint.enabled||values.container!=='mp4';
+      if(control.selectedOptions[0]?.disabled)control.value='auto';
       $('#checkpoint-note').textContent=hint.text;
     }
     memory(values);

@@ -260,6 +260,157 @@ class VideoPipelineTests(unittest.TestCase):
             self.assertEqual(self.rolling_manifest()["metrics"]["reused_frames"], 28)
             self.assertEqual(probe.call_count, 1)
 
+    def append_fixture(self, *extra):
+        args = self.rolling_fixture(*extra)
+        args.checkpoint_mode = "append"
+        args.out = str(self.root/"result.mp4")
+        return args
+
+    def pause_append(self, args, index):
+        pause = self.root/"pause"
+        args.pause_file = str(pause)
+        commit = video_pipeline.commit_segment
+        def done(*a):
+            commit(*a)
+            if len(a[2]) == index:
+                pause.touch()
+        with patch.object(video_pipeline, "commit_segment", side_effect=done):
+            self.assertEqual(self.run_video(args), PAUSED)
+        pause.unlink()
+        cp = self.rolling_manifest()
+        self.assertEqual(len(cp["segments"]), index)
+        stage = self.root/"work"/cp["segments"][0]["path"]
+        self.assertEqual(stage.stat().st_size, sum(s["bytes"] for s in cp["segments"]))
+        return stage
+
+    def test_append_preserves_file_identity_audio_and_coverage_after_restart(self):
+        args = self.append_fixture()
+        work = self.root/"work"
+        old = Path(args.out)
+        old.write_bytes(b"old export")
+        stage = self.pause_append(args, 2)
+        self.assertEqual(old.read_bytes(), b"old export")
+        self.assertEqual(len(studio_cache.checkpoint_coverage(work)["ranges"]), 2)
+        self.assertFalse(clone_work(work, self.root/"another", "fixture-render"))
+        inode = stage.stat().st_ino
+        with stage.open("ab") as f:
+            f.write(b"uncommitted MP4 payload" * 1000)
+        orphan = work / "tail-000002.nut"
+        orphan.write_bytes(b"uncommitted seam")
+        preflight = video_pipeline.require_render_space
+        def verify(*a, **kw):
+            if a[1]["index"] == 2:
+                self.assertFalse(orphan.exists())
+                self.assertTrue((work / "tail-000001.nut").is_file())
+            preflight(*a, **kw)
+        with patch.object(video_pipeline, "export_video", side_effect=AssertionError("no full remux")), \
+                patch.object(video_pipeline, "require_render_space", side_effect=verify):
+            self.assertEqual(self.run_video(args), 0)
+        cp = self.rolling_manifest()
+        self.assertEqual(cp["metrics"]["reused_frames"], 16)
+        self.assertEqual(cp["sealed"]["sha256"], digest(old))
+        self.assertEqual(old.stat().st_ino, inode)
+        self.assertEqual(len(studio_cache.checkpoint_coverage(work)["ranges"]), 4)
+        self.assertFalse(list(work.glob("*.mp4")) + list(work.glob("*.nut")))
+        self.assertEqual([s["codec_name"] for s in self.info(old)["streams"]], ["h264", "aac"])
+        self.assertEqual(int(video_pipeline.probe_checkpoint(self.ffprobe, old)["nb_read_frames"]), 28)
+        with patch.object(video_pipeline, "render_segment", side_effect=AssertionError("already sealed")):
+            self.assertEqual(self.run_video(args), 0)
+        self.assertEqual(len(self.calls.read_text()), 4)
+
+    def test_append_truncated_part_recovers_prefix_and_missing_seam(self):
+        args = self.append_fixture()
+        stage = self.pause_append(args, 3)
+        with stage.open("r+b") as f:
+            f.truncate(stage.stat().st_size - 26)
+        self.assertEqual(len(studio_cache.checkpoint_coverage(stage.parent)["ranges"]), 2)
+        self.assertEqual(self.run_video(args), 0)
+        cp = self.rolling_manifest()
+        self.assertEqual(cp["metrics"]["reused_frames"], 16)
+        self.assertEqual(cp["metrics"]["restored_tails"], 1)
+        self.assertFalse(list(stage.parent.glob("*.nut")))
+        self.assertEqual(digest(Path(args.out)), cp["sealed"]["sha256"])
+
+    def test_append_interrupted_index_is_replaced_without_reencoding(self):
+        args = self.append_fixture()
+        Path(args.out).write_bytes(b"previous")
+        real = video_pipeline.finish_append
+        def interrupt(*a, **kw):
+            real(*a, **kw)
+            raise video_pipeline.EncodePaused
+        with patch.object(video_pipeline, "finish_append", side_effect=interrupt):
+            self.assertEqual(self.run_video(args), PAUSED)
+        self.assertEqual(Path(args.out).read_bytes(), b"previous")
+        with patch.object(video_pipeline, "render_segment", side_effect=AssertionError("no re-encode")):
+            self.assertEqual(self.run_video(args), 0)
+        self.assertEqual(self.rolling_manifest()["metrics"]["reused_frames"], 28)
+
+    def test_append_index_uses_64_bit_offsets_and_duration_without_giant_fixtures(self):
+        import mp4_append as mp4
+        path = self.root / "tiny.mp4"
+        self.command(["-f", "lavfi", "-i", "testsrc2=s=160x96:r=10:d=1", "-c:v", "libopenh264",
+                      "-video_track_timescale", "1000000", path])
+        _, movie = mp4.inspect(path)
+        index = mp4.VideoIndex()
+        base = 2**32 + 123
+        index.add(movie, base, dict(start=0, frames=10))
+        # Synthetic gap exercises a media clock beyond 2^32 microseconds.
+        index.add(movie, 2 * base, dict(start=3000, frames=10))
+        trailer = index.finish(5000)
+        track = mp4.video_track(mp4.child(trailer, b"moov"))
+        clock = mp4.child(track, b"mdia", b"mdhd")
+        self.assertEqual(clock[0], 1)
+        self.assertEqual(struct.unpack_from(">Q", clock, 24)[0], 5_000_000_000)
+        offsets = mp4.child(track, b"mdia", b"minf", b"stbl", b"co64")
+        actual = [n for n, in mp4.rows(offsets, "Q")]
+        self.assertGreater(min(actual), base)
+        self.assertGreater(max(actual), 2 * base)
+
+    def test_append_out_of_space_during_index_and_stale_prefix(self):
+        import errno
+        args = self.append_fixture()
+        stage = self.pause_append(args, 1)
+        with patch.object(video_pipeline.mp4_append.AppendFile, "finish", side_effect=OSError(errno.ENOSPC, "full")), \
+                redirect_stdout(io.StringIO()) as log:
+            self.assertEqual(run_pipeline(args), PAUSED)
+        self.assertIn('"reason":"disk_space"', log.getvalue())
+        self.assertTrue(stage.exists())
+        self.assertFalse(Path(args.out).exists())
+        self.assertEqual(self.run_video(args), 0)
+        self.assertEqual(self.rolling_manifest()["metrics"]["reused_frames"], 28)
+
+    def test_append_renaming_failure_preserves_previous_delivery_and_sealed_stage(self):
+        args = self.append_fixture()
+        dest = Path(args.out)
+        dest.write_bytes(b"previous")
+        rename = Path.replace
+        def busy(path, target):
+            if Path(target) == dest:
+                raise PermissionError("destination busy")
+            return rename(path, target)
+        with patch.object(Path, "replace", busy):
+            self.assertEqual(self.run_video(args), PAUSED)
+        stage = self.root/"work"/self.rolling_manifest()["segments"][0]["path"]
+        self.assertEqual(digest(stage), self.rolling_manifest()["sealed"]["sha256"])
+        self.assertEqual(dest.read_bytes(), b"previous")
+        self.assertEqual(self.run_video(args), 0)
+        self.assertEqual(len(self.calls.read_text()), 4)
+        self.assertEqual(digest(dest), self.rolling_manifest()["sealed"]["sha256"])
+
+    def test_append_rejects_other_containers_and_hard_linked_targets(self):
+        args = self.append_fixture()
+        args.out = str(self.root/"result.mov")
+        with self.assertRaisesRegex(ValueError, "MP4"):
+            self.run_video(args)
+        args.out = str(self.root/"result.mp4")
+        stage = self.pause_append(args, 1)
+        other = self.root/"other.mp4"
+        os.link(stage, other)
+        original = digest(other)
+        with self.assertRaisesRegex(RuntimeError, "独立文件"):
+            self.run_video(args)
+        self.assertEqual(digest(other), original)
+
     def test_stream_vfr_clip_retains_each_presentation_time(self):
         args = self.rolling_fixture("--start", "0.2", "--duration", "2.5")
         source = self.root / "vfr.mkv"
@@ -268,8 +419,9 @@ class VideoPipelineTests(unittest.TestCase):
         args.inp = str(source)
         original = source_timeline(self.ffprobe, source, nr_video.probe(self.ffprobe,str(source)))
         expected = [round(t-.25,6) for t in original["pts"] if .2 <= t < 2.7]
-        for ext in ("mp4", "mov", "mkv"):
-            with self.subTest(container=ext):
+        for ext, mode in (("mp4", "stream"), ("mov", "stream"), ("mkv", "stream"), ("mp4", "append")):
+            with self.subTest(container=ext, mode=mode):
+                args.checkpoint_mode = mode
                 args.out = str(self.root/("vfr-result." + ext))
                 self.assertEqual(self.run_video(args), 0)
                 times = source_timeline(self.ffprobe, args.out, nr_video.probe(self.ffprobe,args.out))

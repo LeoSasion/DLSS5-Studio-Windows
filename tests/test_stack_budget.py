@@ -83,6 +83,8 @@ class StackBudget(unittest.TestCase):
         self.assertGreater(small['cache_mb'], 0)
         self.assertEqual(small['raw_mb'], stream['raw_mb'])
         self.settings.job_kind = 'full'
+        self.assertEqual(self.budget()['stack']['checkpoint_mode'], 'append')
+        self.settings.container = 'mkv'
         self.assertEqual(self.budget()['stack']['checkpoint_mode'], 'stream')
         self.settings.frame_interpolation = True
         self.assertEqual(self.budget()['stack']['checkpoint_mode'], 'lossless')

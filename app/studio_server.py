@@ -388,7 +388,7 @@ class Settings(BaseModel):
     audio: str = "auto"
     prores_profile: str = "hq"
     frames: int = Field(0, ge=0)
-    checkpoint_mode: Literal["auto", "stream", "lossless"] = "auto"
+    checkpoint_mode: Literal["auto", "append", "stream", "lossless"] = "auto"
     segment_seconds: float = Field(10, ge=1, le=60)
     warmup_frames: int = Field(16, ge=0, le=120)
     preserve_media: bool = True
@@ -1280,7 +1280,9 @@ def existing_submission(s):
 
 def validate_media(s, item):
     if item["kind"] == "video":
-        if (s.job_kind != "frame" and s.checkpoint_mode == "stream"
+        if s.job_kind != "frame" and s.checkpoint_mode == "append" and s.container != "mp4":
+            raise HTTPException(400, "直接追加仅支持 MP4，请选择自动或独立分段。")
+        if (s.job_kind != "frame" and s.checkpoint_mode in ("stream", "append")
                 and not stream_supported(s.codec, s.container, s.timing_mode, s.frame_interpolation, item.get("transfer"))):
             raise HTTPException(400, "当前设置不支持边增强边编码，请选择自动断点或无损断点。")
         tracks = item.get("audio_codecs")

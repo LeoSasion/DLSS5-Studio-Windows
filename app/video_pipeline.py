@@ -29,6 +29,7 @@ import threading
 import time
 import uuid
 
+import mp4_append
 import nr_video as nv
 import nvidia_video
 from process_runner import FFMPEG_PROGRESS_ARGS, FFmpegProgress
@@ -89,7 +90,7 @@ def cli_runtime_identity(args):
         raise ValueError("无法确认渲染显卡。")
     # Bind default adapter selection to the ordered DXGI list, not a CUDA index.
     required = [dll_dir / "nvngx_dlssnr.dll", engine_dir / "nvngx.dll_dlssnr.dll",
-                *identity.driver_paths, Path(__file__), Path(nv.__file__)]
+                *identity.driver_paths, Path(__file__), Path(nv.__file__), Path(mp4_append.__file__)]
     search = dict.fromkeys((dll_dir, engine_dir, engine_dir.parent, engine_dir.parent.parent, Path.cwd()))
     for name in ("nvngx_dlss.dll", "nvngx_vsr.dll", "nvofapi64.dll"):
         for folder in search:
@@ -457,7 +458,8 @@ def monitor_pipeline(commands, total, offset, warm, overall, args, interpolation
     if getattr(args, "_stack_mode", None) == "resident":
         message = f"正在增强视频 · {len(args.nr_layers)} 层常驻"
     if getattr(args, "_stream", None):
-        message = message.replace("正在增强视频", "边增强边编码")
+        action = "增强并追加 MP4" if args._stream.get("append") else "边增强边编码"
+        message = message.replace("正在增强视频", action)
     if layers > 1:
         visible[0] = offset + total * layer // layers
         emit("NRJOB", {"frame": visible[0], "total_frames": overall, "phase": "render",
@@ -697,7 +699,8 @@ def warn_remaining_space(work, sample, remaining):
         return
     files = {sample["path"], sample.get("raw_path", sample["path"])}
     try:
-        estimate = sum((work / name).stat().st_size for name in files) * remaining / sample["frames"]
+        per_segment = sample.get("video_bytes") or sum((work / name).stat().st_size for name in files)
+        estimate = per_segment * remaining / sample["frames"]
         free = shutil.disk_usage(work).free
     except OSError:
         return
@@ -948,7 +951,7 @@ def stream_supported(codec, container, timing, interpolation, transfer):
 
 
 def prefer_stream(mode, segment_count, dimensions, frames):
-    return mode == "stream" or (mode == "auto" and segment_count >= 2
+    return mode in ("stream", "append") or (mode == "auto" and segment_count >= 2
                                 and math.prod(dimensions) * frames * 8 >= 1024**3)
 
 
@@ -961,7 +964,7 @@ def stream_profile(args, src, plan, dimensions, desired, ffprobe):
     hdr = src["trc"] in {"smpte2084", "arib-std-b67"}
     if not stream_supported(codec, Path(args.out).suffix.lower()[1:], args.timing,
                             getattr(args, "frame_interpolation", False), src["trc"]):
-        if mode == "stream":
+        if mode in ("stream", "append"):
             raise ValueError("边处理边编码需要 NVENC、保留原时间戳、关闭补帧，并选择 MP4、MOV 或 MKV。HDR 请选择 HEVC 或 AV1。")
         return None
     encoded = copy.copy(args)
@@ -1153,6 +1156,47 @@ def render_segment(args, src, timeline, segment, work, ffmpeg, ffprobe, raw_pixe
     finally:
         for path, _ in parts:
             discard_video_partial(path)
+
+
+def append_first_tracks(args, src, checkpoint, work, ffmpeg, ffprobe, part, times):
+    """Use the existing track selection, edit lists and AAC priming exactly once."""
+    encoded = work / part["path"]
+    if not ((args.audio != "none" and src.get("audio_streams")) or
+            (args.preserve_media and (src.get("subtitle_streams") or src.get("chapters")))):
+        return encoded
+    seed = work / "first-tracks.partial.mp4"
+    discard_video_partial(seed)
+    start, duration = checkpoint["source_start"], checkpoint["duration"]
+    command = [ffmpeg, "-y", "-v", "error", "-i", str(encoded), "-ss", f"{start:.6f}", "-i", args.inp]
+    if args.preserve_media:
+        chapters = work / "chapters.ffmetadata"
+        write_chapters(src, start, duration, chapters)
+        command += ["-f", "ffmetadata", "-i", str(chapters)]
+    command += ["-map", "0:v:0", *media_args(src, ".mp4", args, start, duration)]
+    if args.preserve_media:
+        command += ["-map_chapters", "2"]
+    command += ["-fps_mode", "passthrough", "-video_track_timescale", "1000000", "-c:v", "copy",
+                "-t", f"{duration:.6f}", str(seed)]
+    try:
+        emit("NRINFO", {"message": "正在写入音轨、字幕和章节，后续只追加视频。"})
+        checked(command)
+        validate_stream(ffprobe, seed, checkpoint["stream"], src, times[:part["frames"]], segment=False)
+        encoded.unlink()
+        return seed
+    except Exception:
+        discard_video_partial(seed)
+        raise
+
+
+def finish_append(writer, args, checkpoint, src, ffprobe, times):
+    emit("NRJOB", {"frame": checkpoint["total_frames"], "total_frames": checkpoint["total_frames"],
+                   "progress": 98, "phase": "encoding", "message": "正在写入 MP4 索引并校验时间轴…"})
+    started = time.monotonic()
+    check_encode_pause(args.pause_file)
+    checkpoint["metrics"]["index_bytes"] = writer.finish(checkpoint["duration"])
+    validate_stream(ffprobe, writer.path, checkpoint["stream"], src, times, segment=False)
+    check_encode_pause(args.pause_file)
+    return (time.monotonic() - started) * 1000, checkpoint["stream"]["codec"]
 
 
 def commit_segment(path, checkpoint, completed):
@@ -1693,8 +1737,16 @@ def run_pipeline(args):
         compact = desired if can_interpolate and backend == "vfg" and all(d < n for d, n in zip(desired, dimensions)) else None
         args._stream = stream_profile(args, src, plan, dimensions, desired, ffprobe)
         if args._stream:
+            direct = ext == ".mp4" and work.stat().st_dev == Path(args.out).parent.stat().st_dev
+            if args.checkpoint_mode == "append" and not direct:
+                raise ValueError("直接追加需要 MP4 格式，断点目录和成片必须位于同一磁盘。")
+            if direct and args.checkpoint_mode in ("auto", "append"):
+                args._stream["append"] = {"version": 1, "audio": args.audio, "bitrate": args.audio_bitrate,
+                                          "preserve_media": args.preserve_media}
+                emit("NRINFO", {"message": "直接追加 MP4。每段写入后提交断点，完成时只写索引。"})
+            else:
+                emit("NRINFO", {"message": "边增强边编码。每段校验后保存，最终合并时直接复制视频流。"})
             signature["stream"] = args._stream
-            emit("NRINFO", {"message": "边增强边编码。每段校验后保存，最终合并时直接复制视频流。"})
         if compact:
             signature["visible_dimensions"] = compact
         render_key = hashlib.sha256(json.dumps(signature, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -1741,6 +1793,27 @@ def run_pipeline(args):
                     "timing":args.timing}
         atomic_json(work/"frame-map.json", frame_map)
         checkpoint.update(actual_start=checkpoint["source_start"], source_pts_origin=timeline["origin"], timeline_file="frame-map.json")
+        writer = None
+        if args._stream and args._stream.get("append") and not args.dry_run:
+            writer = mp4_append.AppendFile(work, render_key)
+            output = Path(args.out)
+            sealed = checkpoint.pop("sealed", None)
+            if (sealed and not writer.path.exists() and output.is_file()
+                    and output.stat().st_size == sealed["bytes"] and digest(output) == sealed["sha256"]):
+                # The last rename succeeded, even if the worker died before notifying Studio.
+                metrics = dict(checkpoint["metrics"], reused_frames=checkpoint["total_frames"],
+                               nr_evaluated_frames=0, render_wall_ms=0, encode_wall_ms=0)
+                for row in metrics.get("nr_layers", []):
+                    for field in ("nr_evaluated_frames", "frames", "wall_ms", "initialization_ms", "reset_count"):
+                        row[field] = 0
+                emit("NRMETRICS", metrics)
+                emit("NRJOB", {"frame": checkpoint["total_frames"], "total_frames": checkpoint["total_frames"],
+                               "progress": 100, "phase": "done", "message": "已校验追加完成的 MP4。"})
+                return 0
+            committed = writer.recover(checkpoint["segments"], lambda n: emit("NRINFO", {"phase": "checkpoint_hash", "bytes": n}))
+            if len(committed) != len(checkpoint["segments"]):
+                emit("NRINFO", {"message": "已回退至最后一个完整的 MP4 断点，后续片段将重新处理。"})
+            checkpoint["segments"] = committed
         existing = {segment["index"]: segment for segment in checkpoint["segments"]}
         completed, reused, render_ms, reused_indexes = [], 0, 0.0, set()
         recovered = []
@@ -1756,19 +1829,23 @@ def run_pipeline(args):
                      and previous.get("source_start") == segment["source_start"]
                      and previous.get("source_end") == segment["source_end"])
             if valid and args._stream:
-                valid = (previous.get("path") == f"encoded-{segment['index']:06d}.mp4"
+                valid = (previous.get("path") == (writer.path.name if writer else f"encoded-{segment['index']:06d}.mp4")
                          and previous.get("checkpoint_mode") == "stream"
                          and previous.get("index") == segment["index"]
                          and previous.get("raw_path") in (None, f"tail-{segment['index']:06d}.nut"))
             if valid:
                 path = work / previous["path"]
-                valid = path.is_file() and path.resolve().parent == work and verified(path) == previous.get("sha256")
+                if not writer:
+                    valid = path.is_file() and path.resolve().parent == work and verified(path) == previous.get("sha256")
                 if valid and (raw_name := previous.get("raw_path")):
                     if raw_name == previous["path"]:
                         valid = previous.get("raw_sha256") == previous["sha256"]
                     else:
                         raw_path = work / raw_name
                         valid = raw_path.is_file() and raw_path.resolve().parent == work and verified(raw_path) == previous.get("raw_sha256")
+                    if writer and not valid:
+                        previous.pop("raw_path", None)
+                        valid = True  # Regenerate the missing overlap only if another segment needs it.
                 if valid and previous.get("seam_frames"):
                     predecessor=completed[-1] if completed else None
                     valid=bool(predecessor and previous.get("seam_source_sha256")==predecessor.get("raw_sha256",predecessor.get("sha256")))
@@ -1785,6 +1862,8 @@ def run_pipeline(args):
                 reused += segment["frames"]
                 reused_indexes.add(segment["index"])
                 continue
+            if writer and previous:
+                raise RuntimeError("已提交的 MP4 断点与分段计划不一致，未修改成片。")
             if getattr(args, "post_only", False):
                 emit("NRSTATE", {"status": "paused", "reason": "runtime_unstable",
                      "message": "增强片段缺失或校验失败；NVIDIA 模型配置稳定后才能重算。"})
@@ -1796,6 +1875,12 @@ def run_pipeline(args):
                 emit("NRSTATE", {"status": "paused", "completed_frames": sum(s["frames"] for s in completed)})
                 return PAUSED
             if not args.dry_run:
+                if writer:
+                    # An interrupted append may already have renamed the *outgoing*
+                    # seam. Only the last committed predecessor's tail is live.
+                    discard_video_partial(work / "first-tracks.partial.mp4")
+                    discard_video_partial(work / f"encoded-{segment['index']:06d}.mp4")
+                    discard_video_partial(work / f"tail-{segment['index']:06d}.nut")
                 if args._stream:
                     # Reclaim interrupted writes before checking free space for a retry.
                     discard_video_partial(work / f"encoded-{segment['index']:06d}.partial.mp4")
@@ -1816,6 +1901,13 @@ def run_pipeline(args):
             try:
                 value = render_segment(args, src, timeline, segment, work, ffmpeg, ffprobe, raw_pixel, transfer,
                                        dimensions, plan, completed[-1] if completed else None, verified=verified, compact=compact)
+                if writer:
+                    source = work / value["path"]
+                    value["video_bytes"] = value["bytes"]
+                    if not completed:
+                        source = append_first_tracks(args, src, checkpoint, work, ffmpeg, ffprobe, value, relative_times)
+                    writer.append(source, value)
+                    value["metrics"]["wall_ms"] = (time.monotonic() - attempt_started) * 1000
             except RuntimeError as exc:
                 if DISK_FULL.search(str(exc)):
                     raise DiskSpacePaused("写入增强片段时磁盘空间不足。已保留完成片段，释放空间后可继续。") from exc
@@ -1826,7 +1918,7 @@ def run_pipeline(args):
                         emit("NRINFO", {"message": "首段无法使用分段编码，切换至无损断点并重新检查磁盘空间。"})
                         print(str(exc), file=sys.stderr, flush=True)
                         render_ms += (time.monotonic() - attempt_started) * 1000
-                        args._stream = None
+                        args._stream = writer = None
                         checkpoint.pop("stream")
                         checkpoint["stream_fallback_key"] = render_key
                         signature.pop("stream")
@@ -1884,7 +1976,11 @@ def run_pipeline(args):
                 return PAUSED
             checkpoint["metrics"]["interpolation_wall_ms"] = (time.monotonic() - fx_started) * 1000
             checkpoint["interpolation_rate"] = rate
-        checkpoint["metrics"]["encode_wall_ms"], actual_codec = export_video(args, src, checkpoint, work, ffmpeg, desired)
+        if writer:
+            checkpoint["metrics"]["encode_wall_ms"], actual_codec = finish_append(
+                writer, args, checkpoint, src, ffprobe, relative_times)
+        else:
+            checkpoint["metrics"]["encode_wall_ms"], actual_codec = export_video(args, src, checkpoint, work, ffmpeg, desired)
         if args.dry_run:
             return 0
         engine_totals, gpu_totals, cached_nr_frames, evaluated_nr_frames, bypassed_nr_frames, initialization_ms = {}, {}, 0, 0, 0, 0.0
@@ -1930,11 +2026,14 @@ def run_pipeline(args):
                     "Counts include pre-roll. Reused final segments do not count as this-run NR work."))
         checkpoint["metrics"]["total_wall_ms"] = (time.monotonic() - started) * 1000
         if args._stream:
-            checkpoint["metrics"].update(checkpoint_mode="stream", restored_tails=len(recovered),
+            checkpoint["metrics"].update(checkpoint_mode="append" if writer else "stream", restored_tails=len(recovered),
                                          encoded_segment_bytes=sum(s["bytes"] for s in completed))
-        checkpoint["output"] = {"codec": actual_codec, "timing": args.timing, "bytes": Path(args.out).stat().st_size}
+        produced = writer.path if writer else Path(args.out)
+        checkpoint["output"] = {"codec": actual_codec, "timing": args.timing, "bytes": produced.stat().st_size}
         if args._stream:
-            checkpoint["output"]["checkpoint_mode"] = "stream"
+            checkpoint["output"]["checkpoint_mode"] = checkpoint["metrics"]["checkpoint_mode"]
+        if writer:
+            checkpoint["sealed"] = {"bytes": produced.stat().st_size, "sha256": writer.whole.hexdigest()}
         if args._vsr:
             checkpoint["output"]["upscaler"] = "maxine_vsr_high"
         if requested:
@@ -1947,6 +2046,14 @@ def run_pipeline(args):
         checkpoint["output"]["hdr_mode"]="sdr_tonemapped" if transfer!="sdr" and actual_codec.startswith("h264_") else "static_hdr" if transfer!="sdr" else "sdr"
         chunks = checkpoint.pop("interpolation_chunks", [])
         atomic_json(checkpoint_path, checkpoint)
+        if writer:
+            check_encode_pause(args.pause_file)
+            try:
+                writer.path.replace(args.out)
+            except PermissionError:
+                emit("NRSTATE", {"status": "paused", "reason": "paused",
+                     "message": "成片文件被占用或无法替换。请关闭占用它的程序并检查目录权限，再继续。已保留完整视频。"})
+                return PAUSED
         if chunks:
             for path in [work / name for name in ("doubled.nut", "doubled.json")] + [
                     path for chunk in chunks for path in (work / chunk["path"], (work / chunk["path"]).with_suffix(".json"))]:
@@ -1964,7 +2071,8 @@ def run_pipeline(args):
         return PAUSED
     except EncodePaused:
         emit("NRSTATE", {"status": "paused", "reason": "paused",
-                         "message": ("封装已暂停，继续后将直接合并已编码的片段。" if args._stream else
+                         "message": ("MP4 追加已暂停，继续后将补写索引。" if writer else
+                                     "封装已暂停，继续后将直接合并已编码的片段。" if args._stream else
                                      "最终编码已暂停，继续后会复用已完成的增强和补帧片段。")})
         return PAUSED
     except OSError as exc:

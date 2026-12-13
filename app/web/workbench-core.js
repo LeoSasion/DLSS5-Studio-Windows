@@ -25,9 +25,15 @@ const StudioCore = (() => {
       return {enabled: !reason, text: '保留每段的无损画面。占用较大，改码率或换编码时可复用。'};
     }
     if (reason) return {enabled: false, text: reason + '，将保留无损分段。'};
+    if (values.checkpoint_mode === 'append') {
+      return {enabled: true, text: values.container === 'mp4' ?
+        '逐段写入同一文件，可断点续作。完成时只写索引。改画质或音轨需要重新增强。' :
+        '当前格式不支持直接追加，已改为自动。'};
+    }
     const text = values.checkpoint_mode === 'stream' ?
-      '每段编码后保存，可断点续作。改码率或换编码需要重新增强。' :
-      '长片按段编码，可断点续作。需要反复调整画质时，建议保留无损分段。';
+      '每段编码后保存，可断点续作。合并时另需成片空间。改码率或换编码需要重新增强。' :
+      values.container === 'mp4' ? '长片优先直接追加 MP4，无需预留第二份成片空间。可从已写完的片段继续。' :
+      '长片按段编码，可断点续作。合并时另需成片空间。';
     return {enabled: true, text};
   }
   const codecNames = {
@@ -47,6 +53,7 @@ const StudioCore = (() => {
     }
     const hdr = { static_hdr: '静态 HDR', sdr_tonemapped: 'HDR 转 SDR', sdr: 'SDR' }[hdr_mode];
     if (hdr) parts.push(hdr);
+    if (profile.checkpoint_mode === 'append') parts.push('直接追加 MP4');
     if (profile.checkpoint_mode === 'stream') parts.push('分段编码');
     if (requested_codec && requested_codec !== codec) parts.push((codecNames[requested_codec] || requested_codec) + ' 编码失败，已切换编码');
     if (interpolation_note) parts.push(interpolation_note);

@@ -508,8 +508,8 @@ def build_parser():
     g.add_argument("--post-only", action="store_true", help=argparse.SUPPRESS)
     g.add_argument("--resume", action="store_true", help="reuse validated completed segments from work directory")
     g.add_argument("--pause-file", default="", help="pause at the next layer or segment boundary when this file exists (exit 75)")
-    g.add_argument("--checkpoint-mode", choices=["auto", "stream", "lossless"], default="auto",
-                   help="auto streams compatible large NVENC jobs, stream saves encoded segments, lossless retains RGB for re-encoding")
+    g.add_argument("--checkpoint-mode", choices=["auto", "append", "stream", "lossless"], default="auto",
+                   help="auto prefers append for compatible long MP4 jobs, append writes a single MP4, stream keeps encoded segments, lossless keeps RGB")
     g.add_argument("--segment-seconds", type=float, default=10, help="checkpoint segment duration (1-60 seconds)")
     g.add_argument("--warmup-frames", type=int, default=16, help="preceding source frames processed but not written at each segment (0-120)")
     g.add_argument("--seam-seconds", type=float, default=.25, help="same-source-frame prediction overlap at segment joins (0 disables; 0-1 seconds)")

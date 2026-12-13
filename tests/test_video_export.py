@@ -63,6 +63,10 @@ class VideoExportTests(unittest.TestCase):
         validate_media(settings, source)
         command = build_command(settings, source, Path("output"), SimpleNamespace(args=lambda: []))
         self.assertEqual(command[command.index("--checkpoint-mode") + 1], "stream")
+        direct = settings.model_copy(update=dict(checkpoint_mode="append"))
+        validate_media(direct, source)
+        with self.assertRaisesRegex(HTTPException, "MP4"):
+            validate_media(direct.model_copy(update=dict(container="mov")), source)
         for change in (dict(codec="h264_nvenc"), dict(frame_interpolation=True), dict(timing_mode="cfr")):
             with self.subTest(change=change), self.assertRaises(HTTPException) as failure:
                 validate_media(settings.model_copy(update=change), source)

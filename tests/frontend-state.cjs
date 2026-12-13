@@ -16,6 +16,9 @@ test('checkpoint options explain which video settings allow direct encoding', ()
   const settings = {codec:'hevc_nvenc',container:'mp4',checkpoint_mode:'stream',timing_mode:'preserve'};
   const hdr = {transfer:'smpte2084'};
   assert.equal(StudioCore.checkpointHint(settings,hdr).enabled,true);
+  assert.match(StudioCore.checkpointHint({...settings,checkpoint_mode:'append'},hdr).text,/同一文件/);
+  assert.match(StudioCore.checkpointHint({...settings,checkpoint_mode:'auto'},hdr).text,/直接追加/);
+  assert.match(StudioCore.checkpointHint({...settings,checkpoint_mode:'auto',container:'mov'},hdr).text,/合并/);
   assert.match(StudioCore.checkpointHint(settings,hdr).text,/重新增强/);
   for (const change of [{codec:'h264_nvenc'},{codec:'ffv1'},{frame_interpolation:true},{timing_mode:'cfr'},{container:'webm'}]) {
     assert.equal(StudioCore.checkpointHint({...settings,...change},hdr).enabled,false);
