@@ -51,6 +51,9 @@ void PrintUsage() {
         "  --nr-in <WxH>        Probe input size (default: 1920x1080)\n"
         "  --nr-out <WxH>       Probe output size (default: 3840x2160)\n"
         "  --nr-preset <n>      DLSSNR render preset hint (default: 0)\n"
+        "  --nr-image-layer <csv>  --nr-run only, repeat 1..5 times in processing order\n"
+        "                       preset,style,intensity,local_structure,local_tone,global_tone,\n"
+        "                       skin,detail,color,render_scale,protect_skin,protect_highlights,edge_aware\n"
         "  --nr-pixel-format <s> rgba (default) or rgba64le; same raw video input/output\n"
         "  --nr-transfer <s>    sdr (default), pq, hlg; HDR uses a fixed SDR NR proxy\n"
         "  --nr-primaries <s>   auto (HDR BT.2020), bt709, bt2020 or smpte432 (P3-D65)\n"
@@ -190,6 +193,40 @@ Options ParseArgs(int argc, char** argv, bool* wantHelp) {
             o.probeSl = true;
         } else if (a == "--nr-run") {
             o.nrRun = true;
+        } else if (a == "--nr-image-layer") {
+            constexpr auto flag = "--nr-image-layer";
+            if (o.nrImageLayers.size() >= 5) throw ToolError("at most five NR image layers");
+            const auto csv = need(i, flag);
+            const auto fields = SplitList(csv);
+            if (fields.size() != 13 || std::count(csv.begin(), csv.end(), ',') != 12 ||
+                csv.find(';') != std::string::npos)
+                throw ToolError("--nr-image-layer requires 13 comma-separated values");
+            auto integer = [&](int k, int minValue, int maxValue) {
+                const int v = toInt(fields[k], flag);
+                if (v < minValue || v > maxValue) throw ToolError("invalid NR image preset, style or edge flag");
+                return static_cast<unsigned>(v);
+            };
+            auto number = [&](int k, float low, float high) {
+                const float v = toFloat(fields[k], flag);
+                if (v < low || v > high) throw ToolError("--nr-image-layer field " +
+                                                        std::to_string(k + 1) + " out of range");
+                return v;
+            };
+            NrImageLayer layer;
+            layer.model.preset = integer(0, 1, 3);
+            layer.model.style = integer(1, 0, 2);
+            layer.model.intensity = number(2, 0, 2);
+            layer.model.localStructure = number(3, 0, 2);
+            layer.model.localTone = number(4, 0, 2);
+            layer.model.globalTone = number(5, 0, 2);
+            layer.model.skinStructure = number(6, 0, 2);
+            layer.detail = number(7, 0, 2);
+            layer.colour = number(8, 0, 1);
+            layer.post.renderScale = number(9, .5f, 1);
+            layer.post.protectSkin = number(10, 0, 1);
+            layer.post.protectHighlights = number(11, 0, 1);
+            layer.post.edgeAware = integer(12, 0, 1) != 0;
+            o.nrImageLayers.push_back(layer);
         } else if (a == "--nr-video") {
             o.nrVideo = true;
         } else if (a == "--nr-capabilities") {
@@ -303,6 +340,17 @@ Options ParseArgs(int argc, char** argv, bool* wantHelp) {
     if(o.nrPost.fps<=0 || o.nrPost.fps>1000)throw ToolError("--nr-fps must be positive and <=1000");
     if(o.nrPost.cacheKey.size()>256)throw ToolError("--nr-cache-key is too long");
     if(o.nrHdr)o.nrPost.edgeAware=false;
+    if (!o.nrImageLayers.empty() && (!o.nrRun || o.probeNr || o.probeSl || o.nrVideo ||
+                                      o.nrCapabilities || !o.nrRecompose.empty()))
+        throw ToolError("--nr-image-layer requires --nr-run");
+    for (auto& layer : o.nrImageLayers) {
+        layer.model.autoMask = o.nrAutoMask;
+        layer.model.uiCorrection = o.nrUiCorrection;
+        layer.post.protect = o.nrPost.protect;
+        layer.post.primaries = o.nrPost.primaries;
+        layer.post.transfer = o.nrPost.transfer;
+        if (o.nrHdr) layer.post.edgeAware = false;
+    }
     if(o.nrPost.protectSubtitles&&!o.nrVideo)throw ToolError("--nr-protect-subtitles requires --nr-video");
     if(o.nrVideo&&!o.nrPost.cacheDir.empty()&&(!o.nrPost.cacheFrames||o.nrPost.cacheKey.empty()))
         throw ToolError("video NR cache requires --nr-cache-frames and --nr-cache-key");

@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN" data-theme="dark" data-dock="right">
-<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark light"><title>DLSS Studio · 影像增强</title><link rel="icon" href="/assets/robot.ico" sizes="16x16 20x20 24x24 32x32 40x40 48x48 64x64 96x96"><link rel="stylesheet" href="/studio.css"><script>if(window.__DLSS_DESKTOP__)document.documentElement.classList.add('desktop-shell');try{if(localStorage.getItem('dlss-dock')==='bottom')document.documentElement.dataset.dock='bottom';document.documentElement.dataset.theme=localStorage.getItem('dlss-theme')||'dark';document.documentElement.dataset.glass=localStorage.getItem('dlss-glass')||'off'}catch{}</script><link rel="stylesheet" href="/dark-polish.css?v=edge-review-4"><link rel="stylesheet" href="/desktop-shell.css?v=panel-blur-4"><link rel="stylesheet" href="/workspace.css?v=preview-8"><link rel="stylesheet" href="/glass-mode.css?v=panel-blur-4"><link rel="stylesheet" href="/video-player.css?v=preview-8"><link rel="stylesheet" href="/workbench.css?v=preview-8"><link rel="stylesheet" href="/product.css?v=preview-8"><link rel="stylesheet" href="/enhancements.css?v=preview-8"><link rel="stylesheet" href="/layout.css?v=preview-8"><link rel="stylesheet" href="/finishing.css?v=preview-8"></head>
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark light"><title>DLSS Studio · 影像增强</title><link rel="icon" href="/assets/robot.ico" sizes="16x16 20x20 24x24 32x32 40x40 48x48 64x64 96x96"><link rel="stylesheet" href="/studio.css"><script>if(window.__DLSS_DESKTOP__)document.documentElement.classList.add('desktop-shell');try{if(localStorage.getItem('dlss-dock')==='bottom')document.documentElement.dataset.dock='bottom';document.documentElement.dataset.theme=localStorage.getItem('dlss-theme')||'dark';document.documentElement.dataset.glass=localStorage.getItem('dlss-glass')||'off'}catch{}</script><link rel="stylesheet" href="/dark-polish.css?v=edge-review-4"><link rel="stylesheet" href="/desktop-shell.css?v=panel-blur-4"><link rel="stylesheet" href="/workspace.css?v=preview-9"><link rel="stylesheet" href="/glass-mode.css?v=panel-blur-4"><link rel="stylesheet" href="/video-player.css?v=preview-9"><link rel="stylesheet" href="/workbench.css?v=preview-9"><link rel="stylesheet" href="/product.css?v=preview-9"><link rel="stylesheet" href="/enhancements.css?v=preview-9"><link rel="stylesheet" href="/layout.css?v=preview-9"><link rel="stylesheet" href="/finishing.css?v=preview-9"><link rel="stylesheet" href="/layers.css?v=preview-9"></head>
 <body>
 <div class="studio">
  <header class="topbar glass">
@@ -61,7 +61,7 @@
    <form id="settings-form">
     <section class="setting-section resolution"><label for="size-preset">输出分辨率</label><select id="size-preset" name="size"><option value="原始尺寸（不放大）">原始</option><option value="720p (1280×720)">720p · 1280 × 720</option><option value="1080p (1920×1080)">1080p · 1920 × 1080</option><option value="1440p (2560×1440)">2K · 2560 × 1440</option><option value="4K (3840×2160)">4K · 3840 × 2160</option></select>
     </section>
-    <section class="setting-section looks"><label>画面风格</label><div class="segmented style-switch"><button type="button" data-style="默认" class="active">默认</button><button type="button" data-style="自然">自然</button><button type="button" data-style="电影">电影</button></div>
+    <section class="setting-section looks"><div class="layers-heading"><label id="look-label">画面风格</label><button type="button" id="open-layers" aria-controls="layers-dialog" aria-haspopup="dialog">多层配方</button></div><div class="segmented style-switch"><button type="button" data-style="默认" class="active">默认</button><button type="button" data-style="自然">自然</button><button type="button" data-style="电影">电影</button></div>
     </section>
     <section class="setting-section strength">
      <div class="range-heading"><label for="intensity">增强强度</label><span class="percent-input"><input id="intensity-number" type="number" min="0" max="200" step="5" value="100" aria-label="增强强度百分比"><span aria-hidden="true">%</span></span></div><input id="intensity" name="intensity" type="range" min="0" max="2" step="0.05" value="1"><div class="range-bounds"><span>0%</span><span>200%</span></div>
@@ -121,8 +121,54 @@
 </dialog>
 <input type="file" id="file-input" accept="image/png,image/jpeg,image/webp,image/bmp,image/tiff" hidden>
  <input type="file" id="batch-files" multiple hidden>
+ <dialog id="layers-dialog" aria-labelledby="layers-title">
+  <div class="dialog-heading">
+   <h2 id="layers-title">多层配方</h2>
+   <div class="segmented" aria-label="配方编辑方式" role="group">
+    <button id="layers-library" type="button" aria-controls="layer-recipes">选用配方</button>
+    <button id="layers-custom" type="button" aria-controls="layer-editor">逐层调整</button>
+   </div>
+   <button type="button" id="layers-close" class="icon-button" aria-label="关闭，不保存修改"><img class="icon" src="/assets/icons/x.svg" alt=""></button>
+  </div>
+  <div class="layers-body">
+   <p class="layer-note">从第 1 层开始，每层接着处理上一层的结果。层数越多，处理时间通常越长。</p>
+   <div id="layer-recipes"></div>
+   <div id="layer-editor" hidden>
+    <div>
+     <div id="layer-list" role="group" aria-label="处理顺序"></div>
+     <button type="button" class="glass-button" id="layer-add">＋ 添加一层</button>
+    </div>
+    <div id="layer-controls">
+     <div class="layer-actions">
+      <h3 id="layer-title"></h3>
+      <button type="button" class="glass-button" id="layer-copy">复制</button>
+      <button type="button" class="glass-button" id="layer-up">上移</button>
+      <button type="button" class="glass-button" id="layer-down">下移</button>
+      <button type="button" class="glass-button" id="layer-remove">移除</button>
+     </div>
+     <div class="layer-selects">
+      <label>模型偏好<select id="layer-preset" data-field="preset"><option value="1">A</option><option value="2">B</option><option value="3">C</option></select></label>
+      <label>画面风格<select id="layer-style" data-field="style"><option value="0">默认</option><option value="1">自然</option><option value="2">电影</option></select></label>
+      <label title="仅影响这一层的推理尺寸，最终输出分辨率保持不变">推理比例<select id="layer-scale" data-field="render_scale"><option value="1">100%</option><option value="0.75">75%</option><option value="0.5">50%</option></select></label>
+     </div>
+     <p class="layer-note">模型为运行库请求，部分设备上的 B、C 结果可能相同。</p>
+     <div id="layer-ranges"></div>
+     <label class="check-row"><input type="checkbox" data-field="edge_aware" id="layer-edge">边缘重建（仅低比例 SDR 推理）</label>
+    </div>
+   </div>
+  </div>
+  <div class="layer-footer">
+   <button type="button" class="glass-button" id="layers-reset" title="只保留当前首层的参数，恢复默认模型选择">回到普通单层</button>
+   <div id="layer-save" hidden>
+    <input id="layer-name" type="text" maxlength="32" aria-label="保存到我的设置的名称" placeholder="填写名称可存入「我的设置」">
+    <button type="button" id="layers-apply">应用配方</button>
+   </div>
+   <p id="layers-status" role="status"></p>
+  </div>
+ </dialog>
  <dialog id="log-dialog"><div class="dialog-heading"><h2>处理日志</h2><button type="button" id="close-log" class="icon-button" aria-label="关闭日志"><img class="icon" src="/assets/icons/x.svg" alt=""></button></div><div class="diagnostic-actions"><button type="button" class="glass-button" id="continuous-self-test" title="生成本地短样片，实际执行连续视频增强并检查结果">连续视频自检</button><button type="button" class="glass-button" id="copy-diagnostics">复制诊断</button></div><pre id="job-log">尚未开始处理。</pre><p id="diagnostic-status" role="status"></p></dialog>
-<script src="/workbench-core.js?v=20261213" defer></script><script src="/preview-zoom.js?v=preview-8" defer></script><script src="/video-player.js?v=preview-8" defer></script><script src="/studio.js?v=preview-8" defer></script><script src="/product.js?v=preview-8" defer></script><script src="/workspace.js?v=preview-8" defer></script>
- <script src="/history.js?v=preview-8" defer></script><script src="/enhancements.js?v=preview-8" defer></script><script src="/layout.js?v=preview-8" defer></script>
-<script src="/finishing.js?v=preview-8" defer></script><script src="/quick-preview.js?v=preview-8" defer></script>
+<script src="/workbench-core.js?v=20261213" defer></script><script src="/preview-zoom.js?v=preview-9" defer></script><script src="/video-player.js?v=preview-9" defer></script><script src="/studio.js?v=preview-9" defer></script><script src="/product.js?v=preview-9" defer></script><script src="/workspace.js?v=preview-9" defer></script>
+ <script src="/history.js?v=preview-9" defer></script><script src="/enhancements.js?v=preview-9" defer></script><script src="/layout.js?v=preview-9" defer></script>
+<script src="/finishing.js?v=preview-9" defer></script><script src="/quick-preview.js?v=preview-9" defer></script>
+<script src="/layers.js?v=preview-9" defer></script>
 <script src="/desktop-shell.js?v=panel-blur-4"></script></body></html>

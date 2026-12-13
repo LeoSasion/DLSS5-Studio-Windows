@@ -63,6 +63,7 @@ public:
 
     ID3D12GraphicsCommandList* Begin();
     void EndAndWait();
+    void DiscardRecording();
     ID3D12GraphicsCommandList* CommandList() const { CHECK(m_listOpen);return m_list.Get(); }
 
     void Transition(GpuTexture& t, D3D12_RESOURCE_STATES to);

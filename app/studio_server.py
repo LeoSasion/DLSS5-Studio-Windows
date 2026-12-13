@@ -33,6 +33,8 @@ import image_normalization
 import studio_previews
 import studio_sequence
 import studio_vram
+import studio_layers
+import studio_stack_image
 from gpu_runtime import GpuRuntime
 from process_runner import ProcessGroup, RenderCancelled
 from runtime_identity import pending_ota_only
@@ -355,6 +357,7 @@ class Settings(BaseModel):
     size: OutputSize = "原始尺寸（不放大）"
     style: str = "默认"
     preset: str = "默认"
+    layers: list[studio_layers.Layer] = Field(default_factory=list, max_length=5)
     intensity: float = Field(1, ge=0, le=2)
     local_structure: float = Field(1, ge=0, le=2)
     local_tone: float = Field(1, ge=0, le=2)
@@ -400,8 +403,28 @@ class Settings(BaseModel):
             values = {**values, "bitrate_mode": "manual"}
         return values
 
+    @model_validator(mode="after")
+    def reflect_first_layer(self):
+        # Keep legacy summaries and command-line defaults consistent with the chain.
+        if self.layers:
+            first = self.layers[0].model_dump()
+            self.style = ("默认", "自然", "电影")[first.pop("style")]
+            self.preset = f"预设 {first.pop('preset')}"
+            for name, value in first.items():
+                setattr(self, name, value)
+        return self
+
+
+def continuous_nr(metrics):
+    # One frame can contribute up to five model evaluations in a chain.
+    layers = metrics.get("nr_layers") or [metrics]
+    return int(metrics.get("frames", 0)) >= 2 and any(
+        int(row.get("nr_evaluated_frames") or 0) >= 2 for row in layers)
+
 
 def validate_settings(s):
+    if s.layers and s.motion_vis:
+        raise HTTPException(400, "使用串联配方时请关闭光流可视化。")
     if s.protect_region:
         if len(s.protect_region) != 4 or any(not 0 <= v <= 1 for v in s.protect_region):
             raise HTTPException(400, "保护区域需要归一化的 x、y、宽度和高度。")
@@ -440,9 +463,11 @@ def model_args(s, for_video=False, selection=None):
 def build_command(s, item, folder, selection, render_key=None, stage_key=None):
     sr = selection.args()
     if item["kind"] == "image":
-        return [engine.EXE, "--nr-run", "--in", item["path"], "--out", str(folder),
-                "--nr-cache-dir", str(folder / "nr-cache")] + sr + model_args(s, selection=selection) + \
-            engine.size_args_image(item["path"], s.size, 0, 0, 1)
+        cache = [] if s.layers else ["--nr-cache-dir", str(folder / "nr-cache")]
+        return ([engine.EXE, "--nr-run", "--in", item["path"], "--out", str(folder)]
+                + cache + sr + model_args(s, selection=selection)
+                + engine.size_args_image(item["path"], s.size, 0, 0, 1)
+                + studio_stack_image.layer_args(s.layers))
     out = folder / ("result." + s.container)
     bitrate = engine.recommended_bitrate(s.size, item["width"], item["height"]) if s.bitrate_mode == "auto" else s.bitrate
     args = [os.sys.executable, engine.NRV, "--in", item["path"], "--out", str(out),
@@ -450,6 +475,8 @@ def build_command(s, item, folder, selection, render_key=None, stage_key=None):
             "--codec", s.codec, "--enc-preset", s.enc_preset, "--bit-depth", str(s.bit_depth),
             "--prores-profile", s.prores_profile, "--audio", s.audio, "--cq", str(s.cq),
             "--bitrate", str(bitrate)] + sr + model_args(s, for_video=True, selection=selection) + engine.size_args_video(s.size, 0, 0, 1)
+    if s.layers:
+        args += ["--nr-layers", json.dumps([layer.model_dump() for layer in s.layers], separators=(",", ":"))]
     if getattr(selection, "profile", None) in ("rtx30", "rtx40", "rtx50"):
         args += ["--nvidia-profile", selection.profile, "--gpu-luid", selection.luid]
     if s.frame_interpolation:
@@ -473,7 +500,7 @@ def build_command(s, item, folder, selection, render_key=None, stage_key=None):
 @api.get("/api/options")
 def options():
     hardware = GPU.public()
-    return {"sizes": list(get_args(OutputSize)), "hardware": hardware,
+    return {"sizes": list(get_args(OutputSize)), "layer_recipes": studio_layers.recipes(), "hardware": hardware,
             "storage_warning": storage_warning, "audio_by_container": nr_video.AUDIO_BY_CONTAINER,
             "copyable_audio": {key[1:]: sorted(value) if value is not None else None
                                for key, value in nr_video.COPYABLE_AUDIO.items()},
@@ -982,7 +1009,7 @@ def render(jid, s, item, selection, post_only=False):
                 with mutex:
                     cache_leases.discard(cached["id"])
         stage_source, stage_target = None, None
-        if item["kind"] == "image" and not s.diagnostic and cache_safe:
+        if item["kind"] == "image" and not s.layers and not s.diagnostic and cache_safe:
             stage_source = image_stage_match(nr_key, jid, check_cancelled)
             if stage_source:
                 with mutex:
@@ -1062,10 +1089,16 @@ def render(jid, s, item, selection, post_only=False):
         lines = deque([f"DLSS 5 · {selection.name} · {selection.profile} · DXGI {selection.adapter}",
                        f"NR DLL SHA-256: {selection.sha256}", f"Runtime identity: {identity.get('digest', nr_key)}"], maxlen=60)
         pause_reason, pause_message = None, None
+        image_metrics, image_layers = {}, []
         stream = group.stream_lines(proc, idle_timeout=900) if hasattr(group, "stream_lines") else engine._stream(proc)
         for line in stream:
             group.check()
             lines.append(line)
+            if item["kind"] == "image" and s.layers:
+                if "NRMETRIC " in line:
+                    image_metrics = json.loads(line.split("NRMETRIC ", 1)[1])
+                elif "NRLAYER " in line:
+                    image_layers.append(json.loads(line.split("NRLAYER ", 1)[1]))
             if line.startswith("NRSTATE "):
                 try:
                     value = json.loads(line[8:])
@@ -1101,8 +1134,14 @@ def render(jid, s, item, selection, post_only=False):
         result = preview = files[0]
         preview_started = time.monotonic()
         stage_values = {}
-        metrics = {}
+        metrics = image_metrics
         if item["kind"] == "image":
+            if s.layers:
+                if (metrics.get("layers") != len(s.layers)
+                        or metrics.get("nr_evaluated_frames") != len(s.layers)
+                        or [layer.get("layer") for layer in image_layers] != list(range(1, len(s.layers)+1))):
+                    raise RuntimeError("图像引擎未确认全部串联层，请检查版本和处理日志。")
+                metrics["nr_layers"] = image_layers
             with Image.open(result) as image:
                 width, height = image.size
             stage = next(iter((folder / "nr-cache").glob("*.nrstage")), None)
@@ -1123,7 +1162,7 @@ def render(jid, s, item, selection, post_only=False):
             if s.diagnostic:
                 actual_frames = int(info.get("frames", 0) or metrics.get("frames", 0))
                 evaluated_frames = int(metrics.get("nr_evaluated_frames") or 0)
-                if actual_frames < 2 or evaluated_frames < 2 or s.motion_vis:
+                if actual_frames < 2 or not continuous_nr(metrics) or s.motion_vis:
                     raise RuntimeError("连续视频自检未完成足够的实际 NR 评估，请重新运行自检。")
                 stage_values["validation"] = {"continuous_render": True, "frames": actual_frames,
                                                "nr_evaluated_frames": evaluated_frames,
@@ -1166,7 +1205,7 @@ def render(jid, s, item, selection, post_only=False):
         evaluated = int(metrics.get("nr_evaluated_frames") or 0)
         if item["kind"] == "image" and not stage_source or item["kind"] == "video" and evaluated > 0 and not s.motion_vis:
             GPU.mark_verified(selection, identity)
-        if item["kind"] == "video" and evaluated >= 2 and not s.motion_vis:
+        if item["kind"] == "video" and continuous_nr(metrics) and not s.motion_vis:
             continuous = getattr(GPU, "mark_continuous_verified", None)
             if callable(continuous):
                 continuous(selection, identity)
@@ -1226,7 +1265,7 @@ def existing_submission(s):
     if s.request_id:
         previous = next((j for j in jobs.values() if j.get("request_id") == s.request_id), None)
         if previous:
-            if previous.get("settings") != s.model_dump():
+            if {"layers": [], **(previous.get("settings") or {})} != s.model_dump():
                 raise HTTPException(409, "重复请求的参数不一致，请重新提交。")
             return {"id": previous["id"]}
     if sum(j.get("status") == "queued" for j in jobs.values()) >= 64:
@@ -1594,7 +1633,7 @@ def cache_lookup(settings: Settings, compact: bool = False):
     stage_key = studio_cache.model_stage_key(settings, item, identity)
     safe = identity.get("cacheable", True)
     cached = completed_match(key) if safe else None
-    stage = image_stage_match(nr_key) if item["kind"] == "image" and safe else None
+    stage = image_stage_match(nr_key) if item["kind"] == "image" and not settings.layers and safe else None
     video_stage = safe and item["kind"] == "video" and any(video_stage_candidates(stage_key, settings, item))
     return {"cache_key": key, "nr_key": nr_key, "stage_key": stage_key, "coverage_key": coverage_key, "cacheable": safe, "exact": bool(cached),
             "job_id": cached["id"] if cached else None, "stage_reusable": bool(stage or video_stage),

@@ -394,6 +394,10 @@ class InterpolationPaused(Exception):
     pass
 
 
+class LayerPaused(Exception):
+    pass
+
+
 class DiskSpacePaused(OSError):
     pass
 
@@ -411,7 +415,8 @@ def check_interpolation(work, pause_file):
     require_space(work, MIN_INTERPOLATION_FREE_BYTES, "补帧")
 
 
-def monitor_pipeline(commands, total, offset, warm, overall, args, interpolation_work=None):
+def monitor_pipeline(commands, total, offset, warm, overall, args, interpolation_work=None, *,
+                     names=None, input_stream=None, output_stream=None, layer=0, layers=1):
     """Drain every error pipe; terminate all peers after failure or a real stall."""
     processes, threads, logs, metrics = [], [], [], []
     process_started, process_finished = {}, {}
@@ -419,7 +424,12 @@ def monitor_pipeline(commands, total, offset, warm, overall, args, interpolation
     visible = [offset]
     lock = threading.Lock()
     started = time.monotonic()
-    names = ["decode", "engine"] + (["vsr"] if len(commands) == 4 else []) + ["checkpoint_encode"]
+    names = names or ["decode", "engine"] + (["vsr"] if len(commands) == 4 else []) + ["checkpoint_encode"]
+    message = "正在增强视频" + (f" · 第 {layer+1}/{layers} 层" if layers > 1 else "")
+    if layers > 1:
+        visible[0] = offset + total * layer // layers
+        emit("NRJOB", {"frame": visible[0], "total_frames": overall, "phase": "render",
+                       "progress": round(94 * visible[0] / overall), "message": message})
     def drain(pipe, engine=False, vfx=False):
         for raw in iter(pipe.readline, b""):
             line = raw.decode("utf-8", "replace").strip()
@@ -430,13 +440,13 @@ def monitor_pipeline(commands, total, offset, warm, overall, args, interpolation
             progress = re.match(r"NRPROG (\d+) ([\d.]+)", line) if engine else None
             if progress:
                 count = min(total, max(0, int(progress.group(1)) - warm))
-                visible[0] = offset + count
+                visible[0] = offset + (total * layer + count) // layers
                 elapsed = time.monotonic() - started
-                fps = count / elapsed if elapsed else 0
+                fps = count / (elapsed * layers) if elapsed else 0
                 emit("NRJOB", {"frame": visible[0], "total_frames": overall,
                      "progress": min(94, round(94 * visible[0] / overall)), "fps": round(fps, 2),
                      "eta": nv.fmt_eta((overall-visible[0])/fps) if fps else "--:--",
-                     "phase": "render", "message": "正在增强视频"})
+                     "phase": "render", "message": message})
             elif interpolation_work and (count := re.fullmatch(r"VFXPROG (\d+)", line)):
                 frame = offset + min(total, int(count[1]))
                 emit("NRJOB", {"frame": frame, "total_frames": overall, "progress": 94,
@@ -453,8 +463,9 @@ def monitor_pipeline(commands, total, offset, warm, overall, args, interpolation
         for index, (name, command) in enumerate(zip(names, commands)):
             pipe = processes[-1].stdout if processes else None
             try:
-                process = subprocess.Popen(command, stdin=pipe, stderr=subprocess.PIPE, creationflags=CREATE_FLAGS,
-                    stdout=subprocess.DEVNULL if index == len(commands) - 1 else subprocess.PIPE)
+                sink = output_stream if output_stream is not None else subprocess.DEVNULL
+                process = subprocess.Popen(command, stdin=pipe if index else input_stream, stderr=subprocess.PIPE,
+                    creationflags=CREATE_FLAGS, stdout=sink if index == len(commands) - 1 else subprocess.PIPE)
             finally:
                 if pipe is not None:
                     pipe.close()
@@ -474,6 +485,10 @@ def monitor_pipeline(commands, total, offset, warm, overall, args, interpolation
                     process_finished[name] = time.monotonic()
             failure = next((process.returncode for process in processes if process.poll() not in (None, 0)), None)
             if failure is not None:
+                # An engine may exit before its final cache-mismatch line has
+                # reached the reader. Let that thread drain before retry logic.
+                if "engine" in names and processes[names.index("engine")].poll() is not None:
+                    threads[names.index("engine")].join(timeout=1)
                 raise RuntimeError("视频处理阶段失败：\n" + "\n".join(logs)[-5000:])
             if time.monotonic() - last_activity[0] > args.stall_timeout:
                 raise RuntimeError("视频处理长时间没有进展，已停止本段；已完成片段可继续使用。")
@@ -609,7 +624,7 @@ def vfx_command(args, effect, raw_pixel, dimensions, target=(), source_fps=None)
             args._gpu_luid, *map(str, target)]
 
 
-def require_render_space(work, segment, previous, raw_pixel, dimensions, compact=None):
+def require_render_space(work, segment, previous, raw_pixel, dimensions, compact=None, *, layers=(), size=None):
     stored = segment["render_stop"] - segment["first"]
     visible = segment["frames"]
     # The outgoing prediction is native. The incoming blend no longer needs a
@@ -618,6 +633,13 @@ def require_render_space(work, segment, previous, raw_pixel, dimensions, compact
     width, height = compact or dimensions
     raw_bytes = (native_pixels + width * height * visible) * (8 if raw_pixel == "rgba64le" else 4)
     reserve = max(512 * 1024**2, min(shutil.disk_usage(work).total // 10, 2 * 1024**3))
+    if len(layers) > 1:
+        count = segment["render_stop"] - segment["warm_first"]
+        scratch = size[0] * size[1] * count * 8
+        # Final encoding reads one raw file, earlier transitions need at most two.
+        raw_bytes = max(scratch + raw_bytes, min(2, len(layers)-1) * scratch)
+        caches = (stack_cache_bytes(size, row["render_scale"], count) for row in layers)
+        raw_bytes += min(STACK_CACHE_BUDGET, sum(n for n in caches if n <= STACK_CACHE_BUDGET))
     require_space(work, raw_bytes + reserve, "写入下一段增强视频")
 
 
@@ -633,6 +655,133 @@ def warn_remaining_space(work, sample, remaining):
     if estimate > free:
         emit("NRINFO", {"phase": "disk_estimate", "message":
              f"按首段粗估，剩余增强中间文件约需 {estimate/1024**3:.1f} GiB，当前可用 {free/1024**3:.1f} GiB。"})
+
+
+# Match NrVideoCache::Budget, but share it across the entire stack, including
+# already committed segments. Native frame payloads are RGBA half + two SHA-256s.
+STACK_CACHE_BUDGET = 1024**3
+LAYER_POST = {"detail", "color", "stability", "protect_skin", "protect_highlights", "edge_aware"}
+
+
+def stack_cache_bytes(dimensions, scale, count):
+    width, height = (math.ceil(value * scale) for value in dimensions)
+    return 64 + count * (width * height * 8 + 64)
+
+
+def layer_cache(args, work, segment, index, size, count):
+    """Keep a completed model stage only when the shared stack budget permits."""
+    rows = getattr(args, "nr_layers", [])
+    identity = {"model": args._nr_model_key, "source_start": segment["warm_first"]}
+    folder = f"segment-{segment['index']:06d}"
+    if rows:
+        folder += f"-layer-{index + 1:02d}"
+        # Upstream composites become part of the current model input.
+        current = {k: v for k, v in rows[index].items() if k not in LAYER_POST}
+        identity.update(prefix=rows[:index], layer=current)
+        if index:
+            identity.update(protect=args.nr_protect, subtitles=args.nr_protect_subtitles)
+    model = work / "nr" / folder / "model.nrvc"
+    before = 0
+    if len(rows) > 1:
+        before = model.stat().st_size if model.is_file() else 0
+        required = stack_cache_bytes(size, rows[index]["render_scale"], count)
+        if args._stack_cache_bytes - before + required > STACK_CACHE_BUDGET:
+            return None, 0, []
+    cache_key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    return model, before, ["--nr-cache-dir", str(model.parent), "--nr-cache-frames", str(count),
+                           "--nr-cache-key", cache_key]
+
+
+def verify_layer(engine, index, count, output, expected):
+    counters = ("nr_evaluated_frames", "cached_nr_frames", "bypassed_nr_frames")
+    accounted = sum(engine.get(k, 0) for k in counters)
+    if engine.get("frames") != count or accounted != count:
+        raise RuntimeError(f"第 {index+1} 层帧数校验失败，预期 {count} 帧，实际 {engine.get('frames')} 帧，计入 {accounted} 帧。")
+    if output is not None and os.fstat(output.fileno()).st_size != expected:
+        raise RuntimeError(f"第 {index+1} 层输出的无损帧长度不正确。")
+
+
+def process_layers(args, src, dimensions, raw_pixel, transfer, segment, work, decode, encode, overall, parts):
+    """Serialize GPU sessions. Never encode or trim between two NR passes."""
+    rows = getattr(args, "nr_layers", [])
+    layers = len(rows) or 1
+    native = (src["w"], src["h"])
+    vsr = getattr(args, "_vsr", False)
+    size = native if vsr else dimensions
+    count = segment["render_stop"] - segment["warm_first"]
+    expected = size[0] * size[1] * count * (8 if raw_pixel == "rgba64le" else 4)
+    previous = output = None
+    results, timings = [], {}
+    started = time.monotonic()
+    try:
+        for index, row in enumerate(rows or [{}]):
+            if index and args.pause_file and Path(args.pause_file).exists() and not args.dry_run:
+                raise LayerPaused
+            settings = copy.copy(args)
+            for key, value in row.items():
+                setattr(settings, "nr_" + key, value)
+            first, last = index == 0, index == layers - 1
+            frame = src if first else dict(src, w=size[0], h=size[1])
+            tool = engine_command(settings, frame, size, raw_pixel, transfer)
+            model, before, cache_args = layer_cache(args, work, segment, index, size, count)
+            tool += cache_args
+            stages = [("decode", decode)] if first else []
+            stages.append(("engine", tool))
+            if last:
+                if vsr:
+                    stages.append(("vsr", vfx_command(args, "vsr", raw_pixel, native, dimensions)))
+                stages.append(("checkpoint_encode", encode))
+            if args.dry_run:
+                for name, command in stages:
+                    label = f"layer-{index+1}" if rows and name == "engine" else name
+                    print(label + ": " + subprocess.list2cmdline(command))
+                continue
+            # TemporaryFile uses delete-on-close on Windows, including job cancellation.
+            # At any time only the previous and next layer have raw buffers on disk.
+            output = None if last else tempfile.TemporaryFile(dir=work, prefix="nr-layer-")
+            names, commands = zip(*stages)
+            for attempt in range(2):
+                if previous is not None:
+                    previous.seek(0)
+                if output is not None:
+                    output.seek(0)
+                    output.truncate()
+                if last:
+                    for path, _ in parts:
+                        path.unlink(missing_ok=True)
+                try:
+                    metrics = monitor_pipeline(commands, segment["frames"], segment["first"] - overall[0]["first"],
+                                segment["first"] - segment["warm_first"], overall[-1]["stop"] - overall[0]["first"],
+                                args, names=names, input_stream=previous, output_stream=output, layer=index, layers=layers)
+                    break
+                except RuntimeError as exc:
+                    if attempt or model is None or "NR cache identity mismatch" not in str(exc):
+                        raise
+                    # Remove only this generated file. Rewind its input on retry.
+                    if model.resolve() != model or model.is_symlink():
+                        raise RuntimeError("NR 缓存目录无效，拒绝清理。") from exc
+                    model.unlink(missing_ok=True)
+                    emit("NRINFO", {"message": "本段 NR 缓存校验不匹配，已丢弃并重新计算。"})
+            if not rows:
+                return metrics
+            if layers > 1 and model is not None:
+                args._stack_cache_bytes += (model.stat().st_size if model.is_file() else 0) - before
+            engine = metrics["engine"]
+            verify_layer(engine, index, count, output, expected)
+            if previous is not None:
+                previous.close()
+            previous, output = output, None
+            results.append(dict(engine, layer=index+1, preset=row["preset"], render_scale=row["render_scale"],
+                                pipeline_ms=metrics["wall_ms"]))
+            for name, ms in metrics["process_wall_ms"].items():
+                timings[f"engine_{index+1}" if name == "engine" else name] = ms
+        if not args.dry_run:
+            return dict(metrics, wall_ms=(time.monotonic() - started) * 1000, layers=results, process_wall_ms=timings)
+    finally:
+        if previous is not None:
+            previous.close()
+        if output is not None:
+            output.close()
 
 
 def render_segment(args, src, timeline, segment, work, ffmpeg, ffprobe, raw_pixel, transfer, dimensions, overall, previous=None, *, verified=digest, compact=None):
@@ -704,41 +853,13 @@ def render_segment(args, src, timeline, segment, work, ffmpeg, ffprobe, raw_pixe
             filters.append(compact_filters(raw_pixel, visible_size))
         script.write_text(",".join(filters), encoding="utf-8")
         encode += ["-/filter:v", str(script), *ffv1, *mux]
-    nr_directory=work/"nr"/f"segment-{segment['index']:06d}"
-    model_cache_key=hashlib.sha256(json.dumps({"model":args._nr_model_key,
-                    "source_start":segment["warm_first"]},sort_keys=True).encode()).hexdigest()
-    native = (src["w"], src["h"])
-    vsr = getattr(args, "_vsr", False)
-    tool=engine_command(args, src, native if vsr else dimensions, raw_pixel, transfer)
-    tool += ["--nr-cache-dir",str(nr_directory),"--nr-cache-frames",str(count),"--nr-cache-key",model_cache_key]
-    commands = [decode, tool] + ([vfx_command(args, "vsr", raw_pixel, native, dimensions)] if vsr else []) + [encode]
-    if args.dry_run:
-        for label, command in zip(["decode", "tool"] + (["NVIDIA VSR"] if vsr else []) + ["checkpoint"], commands):
-            print(label + ": " + subprocess.list2cmdline(command))
-        return None
     parts = [(partial, segment["frames"])]
     if tail_partial is not None:
         parts.append((tail_partial, lookahead))
     try:
-        for attempt in range(2):
-            for path, _ in parts:
-                path.unlink(missing_ok=True)
-            try:
-                metrics = monitor_pipeline(commands, segment["frames"], segment["first"] - overall[0]["first"],
-                                           warm, overall[-1]["stop"] - overall[0]["first"], args)
-                break
-            except RuntimeError as exc:
-                if attempt or "NR cache identity mismatch" not in str(exc):
-                    raise
-                # Only this generated segment directory may be removed. Resolve and
-                # validate the complete target before a recursive Windows deletion.
-                allowed=(work/"nr").resolve()
-                resolved=nr_directory.resolve()
-                if resolved.parent != allowed or nr_directory.is_symlink():
-                    raise RuntimeError("NR 缓存目录无效，拒绝清理。") from exc
-                if nr_directory.exists():
-                    shutil.rmtree(resolved)
-                emit("NRINFO",{"message":"本段 NR 缓存校验不匹配，已丢弃并重新计算。"})
+        metrics = process_layers(args, src, dimensions, raw_pixel, transfer, segment, work, decode, encode, overall, parts)
+        if args.dry_run:
+            return None
         fmt = validate_segment(ffprobe, partial, segment["frames"], visible_size, raw_pixel)
         if tail_partial is not None:
             validate_segment(ffprobe, tail_partial, lookahead, dimensions, raw_pixel)
@@ -1116,6 +1237,13 @@ def export_video_attempt(args, src, checkpoint, work, ffmpeg, out_dimensions, ex
 
 
 def run_pipeline(args):
+    layers = getattr(args, "nr_layers", [])
+    if layers:
+        # Match Studio's key when the edge-aware option has no effect.
+        layers = args.nr_layers = [dict(row, edge_aware=row["edge_aware"] and row["render_scale"] < 1)
+                                   for row in layers]
+    if layers and args.nr_motion_vis:
+        raise ValueError("使用串联配方时请关闭光流可视化。")
     if not 1 <= args.segment_seconds <= 60 or not 0 <= args.warmup_frames <= 120 or not 0<=args.seam_seconds<=1:
         raise ValueError("片段长度或预热帧数无效。")
     if not 15 <= args.stall_timeout <= 3600:
@@ -1144,7 +1272,9 @@ def run_pipeline(args):
         probe_ms = (time.monotonic() - started) * 1000
         if args.start < 0 or args.start >= src["duration"] or args.duration < 0 or args.duration and args.start + args.duration > src["duration"] + .001:
             raise ValueError("视频选区超出素材范围。")
-        raw_pixel = "rgba64le" if high_precision(src) else "rgba"
+        raw_pixel = "rgba64le" if high_precision(src) or len(layers) > 1 else "rgba"
+        if len(layers) > 1:
+            args._stack_cache_bytes = sum(path.stat().st_size for path in (work / "nr").glob("segment-*/model.nrvc"))
         transfer = "pq" if src["trc"] == "smpte2084" else "hlg" if src["trc"] == "arib-std-b67" else "sdr"
         if transfer != "sdr" and src.get("primaries") == "unknown":
             emit("NRINFO",{"message":"HDR 素材未标明色域，本次明确按 BT.2020 处理。"})
@@ -1163,6 +1293,13 @@ def run_pipeline(args):
                      and dimensions != (src["w"], src["h"]))
         if args._vsr:
             emit("NRINFO", {"message": "分辨率放大使用 NVIDIA Maxine VSR High。"})
+        controls = {k: v for k, v in vars(args).items() if k.startswith("nr_")}
+        if layers:
+            # The explicit stack replaces the legacy single-layer knobs.
+            for key in layers[0]:
+                controls.pop("nr_" + key, None)
+        else:
+            controls.pop("nr_layers", None)
         signature = {"version": PIPELINE_VERSION, "source": source_hash, "application": args.render_key,
                      "pixel_format": raw_pixel, "transfer": transfer, "dimensions": dimensions,
                      "working_primaries":working_primaries(src),
@@ -1170,12 +1307,13 @@ def run_pipeline(args):
                      "segment_seconds": args.segment_seconds, "warmup_frames": args.warmup_frames,
                      "seam_seconds":args.seam_seconds,"seam_policy":"same-source-frame-prediction-crossfade-v1",
                      "range": [args.start, args.duration, args.frames],
-                     "model": {k: v for k, v in vars(args).items() if k.startswith("nr_")},
+                     "model": controls,
                      "engine_sha256": digest(args.exe)}
         if args._vsr:
             signature["upscale"] = [digest(path) for path in nvidia_video.effect_files("vsr")]
         post_fields={"nr_detail","nr_color","nr_stability","nr_protect","nr_protect_skin","nr_protect_highlights","nr_edge_aware","nr_protect_subtitles","nr_hdr","nr_cache_key"}
-        model_controls={key:value for key,value in vars(args).items() if key.startswith("nr_") and key not in post_fields}
+        # process_layers adds the current model and its full upstream prefix.
+        model_controls = {key: value for key, value in controls.items() if key not in post_fields and key != "nr_layers"}
         if args.nr_cache_key and args.render_key:
             # Studio has verified the selected DLL, GPU and runtime separately.
             args._nr_model_key=args.nr_cache_key
@@ -1220,7 +1358,8 @@ def run_pipeline(args):
         requested = getattr(args, "frame_interpolation", False) and not args.nr_motion_vis
         backend = capabilities["interpolation"]
         rate = double_rate(src, selected_times) if requested and transfer == "sdr" else None
-        can_interpolate = rate and backend and (backend != "fruc" or raw_pixel == "rgba")
+        # FRUC converts 8-bit SDR sources to BGRA only after the last layer.
+        can_interpolate = rate and backend and (backend != "fruc" or not high_precision(src))
         compact = desired if can_interpolate and backend == "vfg" and all(d < n for d, n in zip(desired, dimensions)) else None
         if compact:
             signature["visible_dimensions"] = compact
@@ -1241,6 +1380,8 @@ def run_pipeline(args):
                           "pixel_format": raw_pixel, "transfer": transfer, "dimensions": list(compact or dimensions),
                           "working_primaries":working_primaries(src),
                           "segments": [], "metrics": {}}
+        if layers:
+            checkpoint["nr_layers"] = layers
         relative_times = [round(stamp-checkpoint["source_start"], 6) for stamp in selected_times]
         frame_map = {"version":1, "actual_start":checkpoint["source_start"],
                     "source_pts_origin":timeline["origin"], "source_times":selected_times,
@@ -1287,7 +1428,8 @@ def run_pipeline(args):
                 emit("NRSTATE", {"status": "paused", "completed_frames": sum(s["frames"] for s in completed)})
                 return PAUSED
             if not args.dry_run:
-                require_render_space(work, segment, completed[-1] if completed else None, raw_pixel, dimensions, compact)
+                require_render_space(work, segment, completed[-1] if completed else None, raw_pixel, dimensions, compact,
+                                     layers=layers, size=(src["w"], src["h"]) if args._vsr else dimensions)
                 if not completed and can_interpolate:
                     require_space(work, MIN_INTERPOLATION_FREE_BYTES, "补帧")
                 if len(completed) == 1 and not existing:
@@ -1333,20 +1475,31 @@ def run_pipeline(args):
         if args.dry_run:
             return 0
         engine_totals, gpu_totals, cached_nr_frames, evaluated_nr_frames, bypassed_nr_frames, initialization_ms = {}, {}, 0, 0, 0, 0.0
+        layer_totals = [dict(layer=index+1, preset=row["preset"], render_scale=row["render_scale"],
+                             frames=0, nr_evaluated_frames=0, cached_nr_frames=0, bypassed_nr_frames=0,
+                             reset_count=0, initialization_ms=0, wall_ms=0) for index, row in enumerate(layers)]
         for segment in completed:
             if segment["index"] in reused_indexes:
                 continue
-            engine_metrics=segment.get("metrics", {}).get("engine", {})
-            cached_nr_frames += engine_metrics.get("cached_nr_frames",0)
-            bypassed_nr_frames += engine_metrics.get("bypassed_nr_frames",0)
-            evaluated_nr_frames += engine_metrics.get("nr_evaluated_frames",max(0,engine_metrics.get("frames",0)-engine_metrics.get("cached_nr_frames",0)-engine_metrics.get("bypassed_nr_frames",0)))
-            initialization_ms += engine_metrics.get("initialization_ms",0)
-            for name, value in engine_metrics.get("stage_ms", {}).items():
-                if isinstance(value, (int, float)):
-                    engine_totals[name] = engine_totals.get(name, 0) + value
-            for name, value in engine_metrics.get("gpu_stage_ms", {}).items():
-                if isinstance(value, (int, float)):
-                    gpu_totals[name] = gpu_totals.get(name, 0) + value
+            stats = segment.get("metrics", {})
+            for index, engine_metrics in enumerate(stats.get("layers") or [stats.get("engine", {})]):
+                if layers:
+                    for key in ("frames", "nr_evaluated_frames", "cached_nr_frames", "bypassed_nr_frames",
+                                "reset_count", "initialization_ms", "wall_ms"):
+                        layer_totals[index][key] += engine_metrics.get(key, 0)
+                cached_nr_frames += engine_metrics.get("cached_nr_frames",0)
+                bypassed_nr_frames += engine_metrics.get("bypassed_nr_frames",0)
+                evaluated_nr_frames += engine_metrics.get("nr_evaluated_frames",max(0,engine_metrics.get("frames",0)-engine_metrics.get("cached_nr_frames",0)-engine_metrics.get("bypassed_nr_frames",0)))
+                initialization_ms += engine_metrics.get("initialization_ms",0)
+                for name, value in engine_metrics.get("stage_ms", {}).items():
+                    if isinstance(value, (int, float)):
+                        engine_totals[name] = engine_totals.get(name, 0) + value
+                for name, value in engine_metrics.get("gpu_stage_ms", {}).items():
+                    if isinstance(value, (int, float)):
+                        gpu_totals[name] = gpu_totals.get(name, 0) + value
+        if layers:
+            checkpoint["metrics"]["layers"] = len(layers)
+            checkpoint["metrics"]["nr_layers"] = layer_totals
         checkpoint["metrics"]["engine_stage_ms"] = engine_totals
         checkpoint["metrics"]["seam_wall_ms"]=sum(segment.get("seam_wall_ms",0) for segment in completed if segment["index"] not in reused_indexes)
         checkpoint["metrics"].update(engine_gpu_stage_ms=gpu_totals,cached_nr_frames=cached_nr_frames,
@@ -1379,6 +1532,10 @@ def run_pipeline(args):
         emit("NRJOB", {"frame": checkpoint["total_frames"], "total_frames": checkpoint["total_frames"],
                        "progress": 100, "phase": "done", "message": "视频导出完成"})
         return 0
+    except LayerPaused:
+        emit("NRSTATE", {"status": "paused", "reason": "paused", "completed_frames": sum(s["frames"] for s in completed),
+                         "message": "已在层间暂停。继续时保留已完成片段，当前片段从首层恢复并校验模型缓存。"})
+        return PAUSED
     except EncodePaused:
         emit("NRSTATE", {"status": "paused", "reason": "paused",
                          "message": "最终编码已暂停；继续后会重新编码成片，已完成的增强和补帧片段会复用。"})

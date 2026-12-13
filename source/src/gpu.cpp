@@ -584,6 +584,14 @@ ID3D12GraphicsCommandList* GpuContext::Begin() {
     return m_list.Get();
 }
 
+// Only for abandoned recording with no tracked texture-state changes.
+void GpuContext::DiscardRecording() {
+    CHECK(m_listOpen);
+    CHECK_HR(m_list->Close());
+    m_listOpen = false;
+    m_timestampCount = 0;
+}
+
 void GpuContext::EndAndWait() {
     CHECK(m_listOpen);
     const unsigned queryCount = 2 * m_timestampCount;

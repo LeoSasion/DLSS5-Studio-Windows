@@ -109,6 +109,7 @@ void main(){
   function box(v){return v.protect_region?.length===4?v.protect_region:[0,0,0,0]}
   const fixed=['size','style','intensity','local_structure','local_tone','skin','global_tone','ui_correction','auto_mask','hdr','render_scale','edge_aware'];
   function usable(job,values){
+    if(values.layers?.length||job?.settings?.layers?.length)return false;
     if(!job?.settings||!hasPreview()||state.view==='original'||state.busy||state.restoring||state.uploading||
       document.hidden||!$('#quick-enabled').checked||$('.canvas-panel').classList.contains('difference-on'))return false;
     const prev=job.settings;

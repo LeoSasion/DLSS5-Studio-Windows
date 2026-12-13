@@ -6,7 +6,7 @@
 
 #include "common.h"
 #include "gpu.h"
-#include "nr_post.h"
+#include "nr_image_layer.h"
 
 struct Options {
     std::string input;
@@ -52,6 +52,7 @@ struct Options {
     float nrColour = 1.0f;           // 0 = keep original hue (NR luma only), 1 = NR colour
     bool nrHdr = false;              // feed linear (HDR) instead of sRGB-encoded colour
     NrPostSettings nrPost;
+    std::vector<NrImageLayer> nrImageLayers;
     std::string nrCacheDir;
     std::string nrRecompose;
     // Upscaling: NR super-resolves when the output is larger than the input.

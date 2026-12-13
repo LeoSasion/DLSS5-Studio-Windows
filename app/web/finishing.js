@@ -57,26 +57,12 @@
   };
   apply.onclick=()=>{
     if(!recipes[scene.value]||state.busy)return;
+    state.layers=[];
     const [,style,intensity,local_structure,local_tone,skin,global_tone,protect_skin,protect_highlights,stability]=recipes[scene.value];
     const values={intensity,local_structure,local_tone,skin,global_tone,protect_skin,protect_highlights,
       detail:1,color:scene.value==='animation'?0.65:1,edge_aware:scene.value==='animation'};
     if(state.mode==='video')values.stability=stability;
-    for(const [key,value] of Object.entries(values)){
-      const control=form.elements[key];
-      if(control.type==='checkbox')control.checked=value;
-      else control.value=value;
-      const output=control.closest('.advanced-range')?.querySelector('output');
-      if(output)output.textContent=Math.round(value*100)+'%';
-    }
-    $('#intensity-number').value=Math.round(intensity*100);
-    state.style=style;
-    for(const button of $$('[data-style]')){
-      const active=button.dataset.style===style;
-      button.classList.toggle('active',active);
-      button.setAttribute('aria-pressed',String(active));
-    }
-    paintRanges();
-    settingsChanged();
+    applyLook({...values,style});
     $('#preset-status').textContent='配方已应用，重新处理后生效。';
     dialog.close();
     showNotice('已应用「'+scene.selectedOptions[0].textContent+'」，输出尺寸与格式保持不变。');
@@ -85,7 +71,7 @@
   let estimateKey='',estimateTimer;
   const estimate=$('#memory-estimate');
   function memory(values){
-    const key=JSON.stringify([state.asset?.id,values.size,values.render_scale,values.stability>0,
+    const key=JSON.stringify([state.asset?.id,values.size,values.layers,values.render_scale,values.stability>0,
       values.motion,values.frame_interpolation,values.codec,values.bit_depth,values.motion_vis]);
     if(key===estimateKey)return;
     estimateKey=key;clearTimeout(estimateTimer);

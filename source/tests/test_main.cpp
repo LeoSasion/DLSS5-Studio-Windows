@@ -445,6 +445,52 @@ static void Test_NrProtocol() {
     EXPECT_THROWS(ParseCli({"--nr-video","--nr-in","16384x16384"}));
 }
 
+static void Test_NrImageLayers() {
+    constexpr auto flag = "--nr-image-layer";
+    constexpr auto a = "1,2,.3,.4,.5,.6,.7,.8,.9,.5,.2,.1,1";
+    constexpr auto b = "3,0,1,1,1,1,2,2,1,1,0,0,0";
+    EXPECT_TRUE(ParseCli({"--nr-run","--in","x.png"}).nrImageLayers.empty());
+    std::vector<const char*> args{"--nr-run","--in","x.png","--nr-preset","2","--nr-detail","0"};
+    for (int i = 1; i <= 5; ++i) {
+        args.push_back(flag);
+        args.push_back(i % 2 ? a : b);
+        EXPECT_EQ(ParseCli(args).nrImageLayers.size(), static_cast<size_t>(i));
+    }
+    args.insert(args.end(), {"--nr-auto-mask","--nr-ui-correction","0","--nr-protect","0,0,.2,.3"});
+    const auto stack = ParseCli(args).nrImageLayers;
+    const auto& first = stack.front();
+    EXPECT_EQ(first.model.preset, 1u);
+    EXPECT_EQ(first.model.style, 2u);
+    EXPECT_NEAR(first.model.intensity, .3, 1e-6);
+    EXPECT_NEAR(first.model.localStructure, .4, 1e-6);
+    EXPECT_NEAR(first.model.localTone, .5, 1e-6);
+    EXPECT_NEAR(first.model.globalTone, .6, 1e-6);
+    EXPECT_NEAR(first.model.skinStructure, .7, 1e-6);
+    EXPECT_NEAR(first.detail, .8, 1e-6);
+    EXPECT_NEAR(first.colour, .9, 1e-6);
+    EXPECT_NEAR(first.post.renderScale, .5, 1e-6);
+    EXPECT_NEAR(first.post.protectSkin, .2, 1e-6);
+    EXPECT_NEAR(first.post.protectHighlights, .1, 1e-6);
+    EXPECT_TRUE(first.post.edgeAware);
+    EXPECT_EQ(stack[1].model.preset, 3u);
+    EXPECT_EQ(stack[1].model.autoMask, 1u);
+    EXPECT_EQ(stack[1].model.uiCorrection, 0u);
+    EXPECT_NEAR(stack[1].post.protect[2], .2, 1e-6);
+    EXPECT_FALSE(stack[1].post.edgeAware);
+    EXPECT_TRUE(SameNrModel(first.model, stack[4].model));
+    auto changed = first.model;
+    changed.globalTone += .01f;
+    EXPECT_FALSE(SameNrModel(first.model, changed));
+    args.insert(args.end(), {flag, a});
+    EXPECT_THROWS(ParseCli(args));
+    EXPECT_THROWS(ParseCli({"--nr-video",flag,a}));
+    EXPECT_THROWS(ParseCli({"--nr-run","--nr-recompose","stage",flag,a}));
+    for (auto bad : {"", "1,2", "0,0,1,1,1,1,1,1,1,1,0,0,0", "2,0,1,1,1,1,1,1,1,.49,0,0,0",
+                     "1,1,1,1,1,1,1,1,1,1,0,0,2", "1,1,1,1,1,1,1,nan,1,1,0,0,0",
+                     "1,1,1,1,1,1,1,,1,1,1,0,0,0"})
+        EXPECT_THROWS(ParseCli({"--nr-run","--in","x.png",flag,bad}));
+}
+
 static void Test_VideoCachePrefix() {
     const auto directory = TempDir() / ("nrvc-" + std::to_string(GetCurrentProcessId()) +
                                         "-" + std::to_string(GetTickCount64()));
@@ -1047,6 +1093,7 @@ int main(int argc, char** argv) {
         {"ParseArgsValues", Test_ParseArgsValues, false},
         {"ParseArgsErrors", Test_ParseArgsErrors, false},
         {"NrProtocol",Test_NrProtocol,false},
+        {"NrImageLayers",Test_NrImageLayers,false},
         {"VideoCachePrefix", Test_VideoCachePrefix, false},
         {"MetricsIdentity", Test_MetricsIdentity, false},
         {"MetricsKnownError", Test_MetricsKnownError, false},

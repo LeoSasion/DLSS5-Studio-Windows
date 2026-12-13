@@ -50,6 +50,18 @@ The existing model controls keep their previous ranges, including 0–200% contr
 
 The SDR/default route keeps its GPU composition. Since the 2026-11-05 development preview, high precision, HDR, protection, temporal stability and model-stage replay use GPU FP32 proxy/residual/composition with integer RGBA8/16 packing. Source pixels are uploaded once; proxy generation, model encoding and temporal motion remain on the device. Model-cache writes still read the raw model output back. This path has only source review and shader/native compilation, not runtime or performance validation. See VIDEO-QUALITY.md.
 
+## Ordered image layers
+
+An engine with `image_layers_max: 5` supports one to five `--nr-image-layer` arguments with `--nr-run`. Their order is the entire chain. Omitting them keeps the single-pass options and image stage cache. With explicit layers the engine ignores the global model and blend values and skips the single-stage cache. Each argument is one CSV record.
+
+```text
+preset,style,intensity,local_structure,local_tone,global_tone,skin,detail,color,render_scale,protect_skin,protect_highlights,edge_aware
+```
+
+Preset hints are integers 1–3. The runtime decides which network a hint selects. A successful request for 3 does not establish the existence of a distinct model C. Style is 0–2, strengths through detail are 0–2, color and protection are 0–1, render scale is 0.5–1, and edge-aware is 0 or 1. Auto mask, UI correction, manual protection region, HDR mode and output geometry apply to every pass. Temporal stability has no effect on still images.
+
+The renderer upscales once before the chain. Each pass computes a correction on its own grid and applies it to the previous full-size linear float result. No intermediate PNG is written. A failed pass stops processing that image before the final save. Each successful explicit pass emits `NRLAYER` JSON with its one-based index, requested preset and style, inference dimensions and elapsed wall time including any network rebuild. The final `NRMETRIC` counts completed images in `frames`, requested passes per image in `layers`, and successful evaluations across all images in `nr_evaluated_frames`.
+
 ## Bounded stage reuse
 
 Images: `--nr-cache-dir <directory>` alongside `--nr-run` writes a `.nrstage` with the full-resolution linear anchor and native-resolution signed model correction. The complete stage is limited to 256 MiB. `--nr-recompose <stage> --out <directory>` applies detail, color and protection without initializing the GPU or NGX. Malformed, truncated, unsupported or oversized stages are rejected. Image stages are linear SDR.
@@ -91,3 +103,29 @@ The isolated desktop E2E also passed real upload, render/download, synchronized 
 ### Performance counters for the ordered video pipeline
 
 The optional `stage_ms.cache_write` counter measures the CPU work to hash and write prediction records. It can overlap GPU rendering. The `readback` counter now includes the wait for the NR command and copy when they share a submission. Use `gpu_stage_ms.nr` to compare the actual GPU work and `wall_ms` for elapsed time. Stage counters must not be summed. Cache format 3, record order, payload identity and the completion check remain unchanged.
+
+### Ordered video layers
+
+`app/nr_video.py --nr-layers` accepts a JSON array of up to five objects in processing order. An omitted flag or `[]` keeps the original single-pass settings. A nonempty array replaces the single-pass model and composite controls. Each object gets its own defaults. For example, the following two passes use different models and working resolutions.
+
+```json
+[{"preset":1,"render_scale":0.5,"edge_aware":true},{"preset":3,"local_tone":0.5,"detail":0.6}]
+```
+
+| Field | Values | Default |
+| --- | --- | --- |
+| `preset` | 1, 2 or 3 (A, B or C model hint) | 2 |
+| `style` | 0, 1 or 2 (default, natural or cinematic) | 1 |
+| `intensity`, `local_structure`, `local_tone`, `global_tone`, `skin`, `detail` | 0–2 | 1 |
+| `color` | 0–1 | 1 |
+| `render_scale` | 0.5–1 | 1 |
+| `stability`, `protect_skin`, `protect_highlights` | 0–1 | 0 |
+| `edge_aware` | Boolean, active for reduced-resolution SDR | false |
+
+The adapter, output size, motion settings, UI correction, automatic mask, protected rectangle and subtitle protection apply across the chain. Motion visualization requires the ordinary single-pass mode. The runtime decides which network fulfills each model hint.
+
+Each segment is decoded once. Each layer gets its own native process, scene history and complete sequence including warm-up and look-ahead. The next layer reads the full composited output in the same transfer function and primaries. Chains of two or more layers use raw `rgba64le` between processes. The first layer performs any requested native enlargement. If external Maxine VSR is selected, all layers run at source size and VSR runs once at the end. Changing `render_scale` changes the model grid while preserving the output geometry. The final stage trims warm-up, restores source timestamps and writes the lossless checkpoint. Interpolation and delivery encoding follow segment processing.
+
+At most two temporary raw files are live. Each uses `width × height × 8 × segment_frames` bytes including warm-up and look-ahead. The worker checks free space before starting a segment and closes temporary handles on success, failure or pause. A pause between layers preserves committed segments. The current segment restarts at layer one and may reuse verified predictions. Multi-layer jobs share a 1 GiB prediction-cache budget across layers and segments. Cache identity includes every upstream composite. A corrupt cache record causes one retry of that layer from the same input.
+
+The checkpoint stores the normalized recipe in `nr_layers`, the number of passes in `metrics.layers` and per-pass totals in `metrics.nr_layers`. Each segment retains its native records in `metrics.layers`. The sum of evaluated, cached and bypassed frames must equal the expected input count in every pass. These counters include temporal padding. Fully reused segments contribute no new model work. For delivered throughput use the number of delivered source frames and elapsed wall time. Summed layer evaluations can exceed the source frame count.

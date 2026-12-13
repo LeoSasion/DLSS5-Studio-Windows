@@ -1,0 +1,108 @@
+/* Keep the original form and both dock heights intact. */
+#settings-form .layers-heading{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:var(--label-gap);height:22px}
+#settings-form .layers-heading #look-label{margin:0;white-space:nowrap}
+#open-layers{
+  color:var(--active-text);font-size:13px;line-height:22px;min-width:0;padding:1px 5px;
+  border-radius:6px;border:0;background:none;text-overflow:ellipsis;overflow:hidden;white-space:nowrap
+}
+#open-layers:hover,#open-layers.active{background:color-mix(in srgb,var(--mint) 12%,transparent)}
+#layers-dialog{
+  --inset:22px;
+  width:min(796px,calc(100vw - 24px));height:min(650px,calc(100dvh - 26px));max-width:none;max-height:none;
+  background:var(--surface);border:1px solid var(--border);border-radius:16px;color:var(--text);
+  padding:0;font-size:14px;line-height:1.5;overflow:hidden
+}
+#layers-dialog[open]{display:flex;flex-direction:column}
+#layers-dialog [hidden]{display:none}
+#layers-dialog .dialog-heading,#layers-dialog .layer-footer{
+  padding:14px var(--inset);display:flex;align-items:center;gap:16px;margin:0;flex-shrink:0
+}
+#layers-dialog .dialog-heading{border-bottom:1px solid var(--line)}
+#layers-dialog h2,#layers-dialog h3,#layers-dialog h4,#layers-dialog p{margin:0}
+#layers-dialog h3{font-size:15px;font-weight:600}
+#layers-dialog .dialog-heading .segmented{width:auto;height:36px}
+#layers-dialog .segmented button{font-size:14px}
+#layers-close{margin-left:auto}
+#layers-dialog .layers-body{padding:16px var(--inset);overflow:auto;overscroll-behavior:contain;flex:1}
+#layers-dialog .layer-note,#layer-recipes h4,#layers-status{font-size:13px;color:var(--muted)}
+#layers-dialog .layer-note{margin:0 0 14px}
+#layer-recipes h4{font-weight:500;margin:18px 0 0}
+#layer-recipes article{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:14px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+#layer-recipes article:last-child{border:0}
+#layer-recipes h3 span{display:inline-block;font-weight:500;color:var(--active-text);margin-left:12px;font-size:13px}
+#layer-recipes p{margin:5px 0 2px;font-size:14px}
+#layer-recipes a{font-size:13px;color:var(--muted);text-decoration:none}
+#layer-recipes a:hover{color:var(--active-text);text-decoration:underline}
+#layers-dialog .glass-button,#layers-apply{
+  background:var(--control);border:1px solid var(--border);color:var(--text);height:34px;
+  padding:0 12px;font-size:14px;white-space:nowrap;box-shadow:none;width:auto;border-radius:8px
+}
+#layers-dialog .glass-button:hover:not(:disabled){border-color:var(--mint)}
+#layers-dialog button:disabled{opacity:.45}
+#layer-recipes .layer-actions .glass-button:last-child,#layers-dialog #layers-apply{background:var(--primary);color:var(--on-primary);border:0;font-weight:600}
+#layers-dialog .layer-actions,#layer-save{display:flex;align-items:center;gap:8px;flex-shrink:0}
+#layer-editor{display:grid;grid-template-columns:188px minmax(0,1fr);gap:22px}
+#layer-list{display:grid;gap:8px}
+#layer-list .glass-button,#layers-dialog #layer-add{width:100%}
+#layers-dialog #layer-add{margin-top:8px}
+#layer-list .glass-button{display:block;height:auto;text-align:left;line-height:22px;padding:8px 10px}
+#layer-list .glass-button[aria-pressed=true]{color:var(--active-text);border-color:var(--mint);background:color-mix(in srgb,var(--mint) 8%,var(--control))}
+#layer-list .glass-button span{display:block;font-size:13px;color:var(--muted);font-weight:400}
+#layer-controls{border-left:1px solid var(--line);padding-left:22px}
+#layer-controls h3{margin-right:auto}
+#layer-controls .glass-button{font-size:13px;padding:0 10px;height:30px}
+#layer-controls .layer-selects,#layer-ranges{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;margin:16px 0 10px}
+#layer-controls select,#layers-dialog #layer-name{
+  color:var(--text);background-color:var(--control);border:1px solid var(--border);width:100%;height:36px;
+  padding:0 10px;display:block;font-size:14px;border-radius:8px
+}
+#layer-controls select{margin-top:5px}
+#layer-controls .layer-note{margin:0}
+#layer-ranges{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 24px}
+#layer-ranges span{display:flex;justify-content:space-between}
+#layer-ranges output{color:var(--muted);font-variant-numeric:tabular-nums}
+#layer-ranges label,#layer-controls .layer-selects label,#layer-controls select{margin-bottom:0}
+#layer-ranges input{margin:8px 0 4px;height:5px;display:block;width:100%}
+#layer-ranges input::-webkit-slider-thumb{width:16px;height:16px;background:var(--mint);border:0;box-shadow:none}
+#layer-ranges label{line-height:20px}
+#layers-dialog .segmented button{transition:none}
+#layers-dialog .layer-footer:has(#layers-status:empty){row-gap:0}
+#layers-dialog #layers-status:empty{display:none}
+#settings-form .looks{container-type:inline-size}
+@container(max-width:154px){
+  #settings-form .layers-heading{gap:2px}
+  #open-layers{padding-inline:3px}
+  #open-layers span{display:none}
+}
+@container(max-width:117px){
+  #settings-form .layers-heading #look-label{font-size:13px}
+  #open-layers{padding-inline:1px;font-size:12px}
+}
+#layer-controls .check-row{display:flex;align-items:center;gap:8px;margin:8px 0 0}
+#layers-dialog .layer-footer{border-top:1px solid var(--line);flex-wrap:wrap;gap:8px}
+#layers-dialog .layer-footer:has(#layers-reset[hidden]):has(#layer-save[hidden]){display:none}
+#layer-save{margin-left:auto}
+#layers-dialog #layer-name{width:222px}
+#layers-dialog #layers-apply{height:36px;padding:0 18px}
+#layers-status:not(:empty){width:100%;text-align:right}
+@media(max-width:720px){
+  #layers-dialog{--inset:14px}
+  #layer-editor{grid-template-columns:minmax(0,1fr);gap:14px}
+  #layer-editor>div:first-child{display:flex;gap:8px}
+  #layer-list{display:flex;overflow-x:auto;min-width:0;flex:1}
+  #layers-dialog #layer-add{width:auto;margin:0;align-self:center}
+  #layer-controls{border:0;padding:0}
+}
+@media(max-width:510px){
+  #layers-dialog .dialog-heading{gap:8px}
+  #layers-dialog .dialog-heading h2{font-size:16px}
+  #layers-dialog .segmented button{font-size:13px;padding:0 7px}
+  #layer-recipes article{display:block}
+  #layer-recipes .layer-actions{margin-top:8px}
+  #layer-controls .layer-selects{gap:8px}
+  #layer-controls .glass-button{padding:0 7px}
+  #layer-save{flex:1 1 100%;min-width:0}
+  #layers-dialog #layer-name{min-width:0;flex:1}
+  #layers-dialog .layer-footer{padding:10px var(--inset)}
+}
+@media(max-height:490px){#layers-dialog .layer-footer,#layers-dialog .dialog-heading{padding:8px var(--inset)}}

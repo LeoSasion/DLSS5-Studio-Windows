@@ -2,7 +2,7 @@
 
 面向 Windows 的本地 DLSS 图片与视频增强工作台，提供中文界面、深浅主题和无边框独立窗口。
 
-**[v1.5.0-preview.8 Windows x64 更新包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.8)** · [正式版 v1.4.0](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.4.0)
+**[v1.5.0-preview.9 Windows x64 更新包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.9)** · [正式版 v1.4.0](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.4.0)
 
 ## 快速使用
 
@@ -17,7 +17,7 @@
 ### 安装 Windows 预览版
 
 1. 将 [v1.4.0 Windows x64 完整包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.4.0/DLSS-Studio-Windows-x64.zip) 解压到一个新的可写目录。已有预览版的用户也请从新的 v1.4.0 副本开始，保留原目录。
-2. 在 [预览版发布页](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.8) 下载 `DLSS-Studio-v1.5.0-preview.8-Update.zip`，校验 SHA-256 后解压到刚准备的新目录，使 `apply-preview.py` 与 `DLSS Studio.exe` 同级。
+2. 在 [预览版发布页](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.9) 下载 `DLSS-Studio-v1.5.0-preview.9-Update.zip`，校验 SHA-256 后解压到刚准备的新目录，使 `apply-preview.py` 与 `DLSS Studio.exe` 同级。
 3. 先关闭工作台，在该目录打开 PowerShell，运行以下命令。更新程序会先下载并校验固定版本的 FFmpeg，再应用预览文件。安装完成后，双击 `DLSS Studio.exe`。
 
    ```powershell
@@ -57,6 +57,21 @@
 | RTX 30 | Maxine VSR High 路径；尚未实机验证 | FRUC 开发预览，需另取官方 Optical Flow SDK 5.0.7 构建；**尚未用官方 SDK 构建或在 RTX 30 实机验证**。不支持把 VFG 当作 RTX 30 的备用方案 |
 
 HDR 和可变帧率没有纳入本轮补帧预览。RTX 30 的 FRUC 开发配置见[本地构建说明](packaging/README-nvidia-video.md)。
+
+### v1.5.0-preview.9 多层配方
+
+在“画面风格”旁打开“多层配方”，选一个配方直接套用，或点“逐层调整”。每一层都处理上一层的输出，整条链只调整一次输出尺寸。先拿单帧检查肤色、细线和字幕，再处理一段有运动的片段观察闪烁。
+
+- 可以添加、复制、移动、移除各层，分别设置 A/B/C 模型偏好、风格、50% / 75% / 100% 推理比例、局部结构、色调、融合与保护。命名后点“应用配方”可保存到“我的设置”。任务按实际参数记录，改名或修改配方不会改变已有任务。
+- “时序稳定”只用于视频。光流可视化与串联互斥。串联关闭暂停画面上的近似预览，修改后请重新处理。点“回到普通单层”保留第一层控制值并恢复默认模型选择。
+- 视频多层以 16 位 RGBA 逐段传递，层间不压缩。请预留临时磁盘空间，长片建议先处理选区。图片层间使用浮点数据。层数越多，越容易放大噪点、字幕光晕和帧间变化。
+- 模型偏好是对运行库的请求。本机 310.9.16.0 的测试中，B/C 可能得到相同结果。保留原片对比后再选择。
+
+**配方来源**
+
+[社区色调讨论](https://www.reddit.com/r/DLSS/comments/1y2pfaa/dlss_5_how_do_you_get_the_best_image_quality/)提供了单层局部色调 50% 和双层色调 0% → 50%、皮肤细节归零两种做法。A → C 人物实验把混用模型的建议与双层参数组合。自然 → 电影采用 [Nexus 指南](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/main/docs/USER_GUIDE.md)中的 A 自然接 B 电影，省略游戏后处理。三层强效采用 [dlss5-video-player](https://github.com/2600th/dlss5-video-player/blob/main/docs/USAGE.md) 的局部色调 200%、局部结构 150% 和三次串联。帖子未指定的参数由 Studio 补齐。
+
+多尺度细节、四层混合、五层渐弱和五层自然由 Studio 设计，参考 [ComfyUI 的多次推理](https://github.com/aiplatforms-ru/ComfyUI-DLSS5-Neural-Rendering#inputs-and-video-behavior)和 [dlssnr-filter 的边缘重建](https://github.com/CyanKe/dlssnr-filter/commit/0c5721519ec11023e4e921353a733111a4ff9436)。
 
 ### v1.5.0-preview.8 流畅对比与边缘重建
 

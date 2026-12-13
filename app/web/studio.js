@@ -1,7 +1,7 @@
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const form = $('#settings-form');
-const state = {epoch:0, restoring:false, mode:'image', asset:null, output:null, framePreview:null, selection:null, jobKind:'full', jobContext:null, view:'original', style:'默认', busy:false, uploading:false, sourceWidth:0,sourceHeight:0, job:null, jobRecord:null, hardware:null, pendingPayload:null};
+const state = {layers:[],epoch:0, restoring:false, mode:'image', asset:null, output:null, framePreview:null, selection:null, jobKind:'full', jobContext:null, view:'original', style:'默认', busy:false, uploading:false, sourceWidth:0,sourceHeight:0, job:null, jobRecord:null, hardware:null, pendingPayload:null};
 const sessions = {image:null,video:null};
 let options = {containers:{hevc_nvenc:['mp4','mkv','mov']}};
 let dragDepth=0, pollTimer=0, polling=false;
@@ -265,8 +265,14 @@ function updateCodec(){
   refreshControls();
 }
 $('#codec').addEventListener('change',updateCodec);$('#quality').addEventListener('change',updateCodec);
-$('#reset-settings').addEventListener('click',()=>{form.reset();form.elements.protect_region.value='[]';state.style='默认';$('#intensity-number').value=100;$$('[data-style]').forEach(b=>{b.classList.toggle('active',b.dataset.style==='默认');b.setAttribute('aria-pressed',b.dataset.style==='默认')});$$('details').forEach(d=>d.open=false);$('#custom-quality').hidden=true;$$('.advanced-range').forEach(div=>div.querySelector('output').textContent=`${Math.round(Number(div.querySelector('input').value)*100)}%`);updateCodec();$('#container').value=options.video_defaults.container;updateAudio();paintRanges();settingsChanged()});
-function settings(){const result={asset_id:state.asset?.id,size:sizeKey(),style:state.style};for(const el of form.elements){if(!el.name||el.dataset.codecDisabled==='true'||(state.mode==='image'&&videoFields.has(el.name))||(state.mode==='video'&&el.name==='hdr'))continue;result[el.name]=el.type==='checkbox'?el.checked:el.type==='number'||el.type==='range'?Number(el.value):el.value}result.size=sizeKey();if(result.bit_depth!==undefined)result.bit_depth=Number(result.bit_depth);result.render_scale=Number(result.render_scale??1);try{result.protect_region=JSON.parse(result.protect_region||'[]')}catch{result.protect_region=[]}if(result.codec?.startsWith('h264_'))result.bit_depth=8;if(state.mode==='video'&&$('#quality').dataset.codecDisabled!=='true'){const quality=$('#quality').value;result.bitrate_mode=quality==='auto'?'auto':'manual';if(quality==='auto'){result.cq=19;result.bitrate=recommendedBitrate()}else if(quality!=='custom'){result.cq=Number(quality);result.bitrate=0}}return result}
+$('#reset-settings').addEventListener('click',()=>{state.layers=[];form.reset();form.elements.protect_region.value='[]';state.style='默认';$('#intensity-number').value=100;$$('[data-style]').forEach(b=>{b.classList.toggle('active',b.dataset.style==='默认');b.setAttribute('aria-pressed',b.dataset.style==='默认')});$$('details').forEach(d=>d.open=false);$('#custom-quality').hidden=true;$$('.advanced-range').forEach(div=>div.querySelector('output').textContent=`${Math.round(Number(div.querySelector('input').value)*100)}%`);updateCodec();$('#container').value=options.video_defaults.container;updateAudio();paintRanges();settingsChanged()});
+function settings(){const result={asset_id:state.asset?.id,size:sizeKey(),style:state.style};for(const el of form.elements){if(!el.name||el.dataset.codecDisabled==='true'||(state.mode==='image'&&videoFields.has(el.name))||(state.mode==='video'&&el.name==='hdr'))continue;result[el.name]=el.type==='checkbox'?el.checked:el.type==='number'||el.type==='range'?Number(el.value):el.value}result.size=sizeKey();if(result.bit_depth!==undefined)result.bit_depth=Number(result.bit_depth);result.render_scale=Number(result.render_scale??1);try{result.protect_region=JSON.parse(result.protect_region||'[]')}catch{result.protect_region=[]}if(result.codec?.startsWith('h264_'))result.bit_depth=8;if(state.mode==='video'&&$('#quality').dataset.codecDisabled!=='true'){const quality=$('#quality').value;result.bitrate_mode=quality==='auto'?'auto':'manual';if(quality==='auto'){result.cq=19;result.bitrate=recommendedBitrate()}else if(quality!=='custom'){result.cq=Number(quality);result.bitrate=0}}
+  if(state.layers.length){
+    result.layers=StudioLayers.read(result);
+    if(state.mode==='video')result.motion_vis=false;
+  }
+  return result
+}
 function showProgress(job){
   state.jobRecord=job;
   const progress=$('#progress-bar');
@@ -386,7 +392,7 @@ $('#start-button').addEventListener('click',async()=>{
   view('original');refreshControls();$('#notice').hidden=true;showProgress({message:'准备处理…'});
   try{await submitJob(payload)}catch(e){state.busy=false;showNotice(e.message,true);status('无法开始','error');refreshControls();saveSession()}
 });
-const frameFields=['size','style','intensity','local_structure','local_tone','skin','global_tone','detail','color','ui_correction','auto_mask','hdr','protect_region','protect_skin','protect_highlights','render_scale','edge_aware'];
+const frameFields=['layers','size','style','intensity','local_structure','local_tone','skin','global_tone','detail','color','ui_correction','auto_mask','hdr','protect_region','protect_skin','protect_highlights','render_scale','edge_aware'];
 $('#test-frame').addEventListener('click',renderFrame);
 async function renderFrame(){
   if(state.mode!=='video'||$('#test-frame').disabled||!videoPlayer.canCapture())return;

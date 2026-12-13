@@ -34,7 +34,7 @@ function saveSession(){
   try{
     const serialized=JSON.stringify({mode:state.mode,sessions:{video:snapshot(sessions.video),image:snapshot(sessions.image)},
       job:state.job,busy:state.busy,jobKind:state.jobKind,jobContext:state.jobContext,pendingPayload:state.pendingPayload,
-      view:state.view,time:videoPlayer.pendingSourceTime??videoPlayer.source.currentTime,exportDefaultsVersion:1,settings:state.asset?settings():null});
+      view:state.view,time:videoPlayer.pendingSourceTime??videoPlayer.source.currentTime,exportDefaultsVersion:1,settings:state.asset||state.layers?.length?settings():null});
     if(localStorage.getItem(sessionKey)!==serialized)localStorage.setItem(sessionKey,serialized);
   }catch{}
 }
@@ -45,6 +45,8 @@ document.querySelector('.brand').addEventListener('click',event=>event.preventDe
 function applySettings(values){
   if(!values)return;
   values={edge_aware:false,protect_subtitles:false,protect_region:[],protect_skin:0,protect_highlights:0,stability:0,render_scale:1,timing_mode:'preserve',preserve_media:true,frame_interpolation:false,...values};
+  state.layers=values.layers?.length?StudioLayers.normalize(values.layers):[];
+  if(state.layers.length)values={...values,...StudioLayers.first(state.layers)};
   // Change the codec first, then restore its dependent container/quality fields.
   if(values.codec&&[...$('#codec').options].some(o=>o.value===values.codec&&!o.disabled))$('#codec').value=values.codec;
   updateCodec();

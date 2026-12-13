@@ -946,7 +946,13 @@ ImageF RunSrPass(GpuContext& gpu, NgxSession& ngx, std::vector<std::unique_ptr<S
         d.hdr = hdr;
         d.autoExposure = true;
         ID3D12GraphicsCommandList* clc = gpu.Begin();
-        s->feat.Create(ngx, clc, d);
+        try {
+            s->feat.Create(ngx, clc, d);
+        } catch (...) {
+            // A refused SR feature must leave the device usable for NR after fallback.
+            gpu.DiscardRecording();
+            throw;
+        }
         gpu.EndAndWait();
         st = s.get();
         cache.push_back(std::move(s));
@@ -964,7 +970,12 @@ ImageF RunSrPass(GpuContext& gpu, NgxSession& ngx, std::vector<std::unique_ptr<S
     ev.output = &st->output;
     ev.reset = true;
     ID3D12GraphicsCommandList* cle = gpu.Begin();
-    st->feat.Evaluate(cle, ev);
+    try {
+        st->feat.Evaluate(cle, ev);
+    } catch (...) {
+        gpu.DiscardRecording();
+        throw;
+    }
     gpu.EndAndWait();
     gpu.Begin();
     gpu.Transition(st->output, D3D12_RESOURCE_STATE_COMMON);
@@ -1112,7 +1123,8 @@ int RunNeuralRendering(const std::string& dllDir, int adapter, const std::string
                        const std::string& outDir, const NrModelParams& model, float detail,
                        float colour, bool hdr, float scale, unsigned outWReq, unsigned outHReq,
                        unsigned srPreset, bool writeDiff, bool writeOrig, bool verbose,
-                       const NrPostSettings& post, const std::string& cacheDir) {
+                       const NrPostSettings& post, const std::string& cacheDir,
+                       const std::vector<NrImageLayer>& imageLayers) {
     namespace fs = std::filesystem;
     using Clock = std::chrono::steady_clock;
     auto ms = [](Clock::time_point a, Clock::time_point b) {
@@ -1140,10 +1152,14 @@ int RunNeuralRendering(const std::string& dllDir, int adapter, const std::string
         LogErr("no images found at %s", inPath.c_str());
         return 1;
     }
-    LogInfo("Neural Rendering: %zu image(s), preset %u, style %u, intensity %.2f, "
-            "detail %.2f, colour %.2f, hdr %s",
-            images.size(), model.preset, model.style, model.intensity, detail, colour,
-            hdr ? "on" : "off");
+    const NrImageLayer single{model, detail, colour, post};
+    const size_t layerCount = imageLayers.empty() ? 1 : imageLayers.size();
+    const bool cacheStage = imageLayers.empty() && !cacheDir.empty();
+    LogInfo("Neural Rendering: %zu image(s), %zu layer(s), hdr %s",
+            images.size(), layerCount, hdr ? "on" : "off");
+    if (imageLayers.empty())
+        LogInfo("  preset %u, style %u, intensity %.2f, detail %.2f, colour %.2f",
+                model.preset, model.style, model.intensity, detail, colour);
 
     GpuContext gpu;
     gpu.Initialize(false, adapter);
@@ -1173,11 +1189,12 @@ int RunNeuralRendering(const std::string& dllDir, int adapter, const std::string
 
     fs::create_directories(Narrow2Widen(outDir), ec);
 
-    // The feature and its GPU textures are built once per resolution and reused across
-    // every image of that size - this is why a game hits 60 fps: create is the expensive
-    // step (it builds the network), evaluate is cheap. We only rebuild when the size changes.
+    // One active network limits VRAM even for five different passes. Reuse
+    // across evaluations requires both identical geometry and creation settings.
     void* feature = nullptr;
-    unsigned curW = 0, curH = 0, curOW = 0, curOH = 0;
+    NrModelParams currentModel{};
+    unsigned curW = 0, curH = 0;
+    size_t evaluations = 0;
     bool primed = false;
     GpuTexture color, depth, motion, out;
     std::vector<std::unique_ptr<SrStage>> srCache;  // DLSS SR passes, reused across images
@@ -1185,6 +1202,135 @@ int RunNeuralRendering(const std::string& dllDir, int adapter, const std::string
     tInit = ms(tInit0, Clock::now());
     int ok = 0, fail = 0;
     double sumPsnr = 0.0, sumSsim = 0.0;
+
+    auto renderLayer = [&](const NrImageLayer& layer, size_t index, const std::string& imgPath,
+                           ImageF& work, NrStage& stage) -> bool {
+        const auto start = Clock::now();
+        const auto& params = layer.model;
+        const unsigned tW = work.w, tH = work.h;
+        const unsigned nW = std::max(1u, static_cast<unsigned>(std::lround(tW * layer.post.renderScale)));
+        const unsigned nH = std::max(1u, static_cast<unsigned>(std::lround(tH * layer.post.renderScale)));
+        auto nrInput = NrPost::Resize(work.px, tW, tH, nW, nH);
+
+        auto t0 = Clock::now();
+        const bool resized = nW != curW || nH != curH;
+        if (!feature || resized || !SameNrModel(params, currentModel)) {
+            if (feature) {
+                fwd.release(feature);
+                feature = nullptr;
+            }
+            if (resized) {
+                color = gpu.CreateTexture((int) nW, (int) nH, DXGI_FORMAT_R16G16B16A16_FLOAT, true,
+                                          L"nrColor");
+                depth = gpu.CreateTexture((int) nW, (int) nH, DXGI_FORMAT_R32_FLOAT, true, L"nrDepth");
+                motion = gpu.CreateTexture((int) nW, (int) nH, DXGI_FORMAT_R16G16_FLOAT, true, L"nrMotion");
+                out = gpu.CreateTexture((int) nW, (int) nH, DXGI_FORMAT_R16G16B16A16_FLOAT, true,
+                                        L"nrOutput");
+                std::vector<float> flatDepth(static_cast<size_t>(nW) * nH, 0.0f);
+                gpu.UploadR32Float(depth, flatDepth);
+                gpu.Begin();
+                gpu.Transition(color, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                gpu.Transition(depth, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                gpu.Transition(motion, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                gpu.RecordClearUav(motion);
+                gpu.Transition(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                gpu.EndAndWait();
+
+                curW = nW;
+                curH = nH;
+            }
+
+            // Prime the snippet through the core once - a core CreateFeature(18) loads and
+            // wires nvngx_dlssnr.dll (hands it the NVAPI cubin interface); after that the
+            // snippet's own Init_Ext via the forwarder succeeds. In a game the live DLSS
+            // does this wiring; standalone, we do it here, once.
+            if (!primed) {
+                NrFeatureDesc pdesc;
+                pdesc.inputW = nW;
+                pdesc.inputH = nH;
+                pdesc.outputW = nW;
+                pdesc.outputH = nH;
+                pdesc.preset = params.preset;
+                pdesc.upscaling = false;
+                NrFeature primeFeature;
+                ID3D12GraphicsCommandList* clp = gpu.Begin();
+                primeFeature.TryCreate(ngx, clp, pdesc);
+                gpu.EndAndWait();
+                primeFeature.Release();
+                primed = true;
+            }
+
+            ID3D12GraphicsCommandList* clc = gpu.Begin();
+            feature = fwd.create(snippetPath.c_str(), dataPath.c_str(), gpu.Device(), clc, caps, nW,
+                                 nH, nW, nH, &params);
+            gpu.EndAndWait();
+            if (!feature) {
+                int ic = 0, cc = 0;
+                if (auto p = reinterpret_cast<int*>(GetProcAddress(fwd.mod, "fwd_last_init"))) ic = *p;
+                if (auto p = reinterpret_cast<int*>(GetProcAddress(fwd.mod, "fwd_last_create")))
+                    cc = *p;
+                LogErr("  CreateFeature 18 failed at %ux%u (Init_Ext=%d, create=0x%08X)", nW, nH, ic,
+                       static_cast<unsigned>(cc));
+                return false;
+            }
+            currentModel = params;
+            LogInfo("  feature created at %ux%u, preset %u, style %u", nW, nH, params.preset, params.style);
+        }
+        tNrCreate += ms(t0, Clock::now());
+
+        const size_t tpix = static_cast<size_t>(nW) * nH;
+        t0 = Clock::now();
+        // Colour fed to the model: display-referred (sRGB) for SDR, linear for HDR.
+        {
+            auto upv = nrInput;
+            if (!hdr)
+                for (size_t i = 0; i < tpix; ++i)
+                    for (int c = 0; c < 3; ++c) upv[i * 4 + c] = LinearToSrgb(upv[i * 4 + c]);
+            gpu.UploadRgbaFloat(color, upv);
+        }
+        gpu.Begin();
+        gpu.Transition(color, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        gpu.Transition(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        gpu.EndAndWait();
+
+        ID3D12GraphicsCommandList* cle = gpu.Begin();
+        const int er = fwd.evaluate(cle, feature, caps, color.res.Get(), depth.res.Get(),
+                                    motion.res.Get(), out.res.Get(), nW, nH, nW, nH, 1);
+        gpu.EndAndWait();
+        tNrEval += ms(t0, Clock::now());
+        if (NVSDK_NGX_FAILED(static_cast<NVSDK_NGX_Result>(er))) {
+            LogWarn("  evaluate failed for %s: 0x%08X", imgPath.c_str(), static_cast<unsigned>(er));
+            return false;
+        }
+
+        t0 = Clock::now();
+        std::vector<float> nrPx = gpu.ReadbackRgbaFloat(out);
+        tReadback += ms(t0, Clock::now());
+
+        t0 = Clock::now();
+        if (!hdr)
+            for (size_t i = 0; i < tpix; ++i)
+                for (int c = 0; c < 3; ++c) nrPx[i * 4 + c] = SrgbToLinear(nrPx[i * 4 + c]);
+        ++evaluations;
+        for (size_t i = 0; i < nrPx.size(); i += 4) {
+            for (int c = 0; c < 3; ++c) nrPx[i + c] -= nrInput[i + c];
+            nrPx[i + 3] = 0;
+        }
+        auto composed = NrPost::Compose(work.px, tW, tH, nrPx, nW, nH,
+                                        layer.detail, layer.colour, layer.post);
+        if (cacheStage)
+            stage = NrStage{tW, tH, nW, nH, std::move(work.px), std::move(nrPx)};
+        // Feedback stays linear float, at full output size. Only the model input
+        // uses the per-pass scale. No re-upscaling or intermediate PNG conversion.
+        work.px = std::move(composed);
+        tCompose += ms(t0, Clock::now());
+        if (!imageLayers.empty()) {
+            LogInfo("NRLAYER {\"layer\":%zu,\"layers\":%zu,\"preset\":%u,\"style\":%u,"
+                    "\"nr_width\":%u,\"nr_height\":%u,\"wall_ms\":%.3f}",
+                    index + 1, layerCount, params.preset, params.style, nW, nH, ms(start, Clock::now()));
+        }
+        return true;
+    };
 
     for (const std::string& imgPath : images) {
         auto t0 = Clock::now();
@@ -1226,118 +1372,22 @@ int RunNeuralRendering(const std::string& dllDir, int adapter, const std::string
         t0 = Clock::now();
         ImageF work = isUpscale ? UpscaleTo(gpu, ngx, srCache, img, tW, tH, hdr, srPreset) : img;
         tUpscale += ms(t0, Clock::now());
-        const unsigned nW=std::max(1u,static_cast<unsigned>(std::lround(tW*post.renderScale)));
-        const unsigned nH=std::max(1u,static_cast<unsigned>(std::lround(tH*post.renderScale)));
-        ImageF nrWork;nrWork.w=nW;nrWork.h=nH;
-        nrWork.px=NrPost::Resize(work.px,work.w,work.h,nW,nH);
-
-        t0 = Clock::now();
-        if (feature == nullptr || nW != curOW || nH != curOH) {
-            if (feature) {
-                fwd.release(feature);
-                feature = nullptr;
-            }
-            color = gpu.CreateTexture((int) nW, (int) nH, DXGI_FORMAT_R16G16B16A16_FLOAT, true,
-                                      L"nrColor");
-            depth = gpu.CreateTexture((int) nW, (int) nH, DXGI_FORMAT_R32_FLOAT, true, L"nrDepth");
-            motion = gpu.CreateTexture((int) nW, (int) nH, DXGI_FORMAT_R16G16_FLOAT, true, L"nrMotion");
-            out = gpu.CreateTexture((int) nW, (int) nH, DXGI_FORMAT_R16G16B16A16_FLOAT, true,
-                                    L"nrOutput");
-            std::vector<float> flatDepth(static_cast<size_t>(nW) * nH, 0.0f);
-            gpu.UploadR32Float(depth, flatDepth);
-            gpu.Begin();
-            gpu.Transition(color, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            gpu.Transition(depth, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            gpu.Transition(motion, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            gpu.RecordClearUav(motion);
-            gpu.Transition(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            gpu.EndAndWait();
-
-            // Prime the snippet through the core once - a core CreateFeature(18) loads and
-            // wires nvngx_dlssnr.dll (hands it the NVAPI cubin interface); after that the
-            // snippet's own Init_Ext via the forwarder succeeds. In a game the live DLSS
-            // does this wiring; standalone, we do it here, once.
-            if (!primed) {
-                NrFeatureDesc pdesc;
-                pdesc.inputW = nW;
-                pdesc.inputH = nH;
-                pdesc.outputW = nW;
-                pdesc.outputH = nH;
-                pdesc.preset = model.preset;
-                pdesc.upscaling = false;
-                NrFeature primeFeature;
-                ID3D12GraphicsCommandList* clp = gpu.Begin();
-                primeFeature.TryCreate(ngx, clp, pdesc);
-                gpu.EndAndWait();
-                primeFeature.Release();
-                primed = true;
-            }
-
-            ID3D12GraphicsCommandList* clc = gpu.Begin();
-            feature = fwd.create(snippetPath.c_str(), dataPath.c_str(), gpu.Device(), clc, caps, nW,
-                                 nH, nW, nH, &model);
-            gpu.EndAndWait();
-            if (!feature) {
-                int ic = 0, cc = 0;
-                if (auto p = reinterpret_cast<int*>(GetProcAddress(fwd.mod, "fwd_last_init"))) ic = *p;
-                if (auto p = reinterpret_cast<int*>(GetProcAddress(fwd.mod, "fwd_last_create")))
-                    cc = *p;
-                LogErr("  CreateFeature 18 failed at %ux%u (Init_Ext=%d, create=0x%08X)", tW, tH, ic,
-                       static_cast<unsigned>(cc));
-                ++fail;
-                continue;
-            }
-            curW = nW;
-            curH = nH;
-            curOW = nW;
-            curOH = nH;
-            LogInfo("  feature created at %ux%u%s", nW, nH,
-                    isUpscale ? " (input DLSS-upscaled to this)" : "");
+        NrStage stage;
+        size_t index = 0;
+        for (; index < layerCount; ++index) {
+            const auto& layer = imageLayers.empty() ? single : imageLayers[index];
+            if (!renderLayer(layer, index, imgPath, work, stage)) break;
         }
-        tNrCreate += ms(t0, Clock::now());
-
-        const size_t tpix = static_cast<size_t>(nW) * nH;
-        t0 = Clock::now();
-        // Colour fed to the model: display-referred (sRGB) for SDR, linear for HDR.
-        std::vector<float> upv = nrWork.px;
-        if (!hdr)
-            for (size_t i = 0; i < tpix; ++i)
-                for (int c = 0; c < 3; ++c) upv[i * 4 + c] = LinearToSrgb(upv[i * 4 + c]);
-        gpu.UploadRgbaFloat(color, upv);
-        gpu.Begin();
-        gpu.Transition(color, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        gpu.Transition(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        gpu.EndAndWait();
-
-        ID3D12GraphicsCommandList* cle = gpu.Begin();
-        const int er = fwd.evaluate(cle, feature, caps, color.res.Get(), depth.res.Get(),
-                                    motion.res.Get(), out.res.Get(), nW, nH, nW, nH, 1);
-        gpu.EndAndWait();
-        tNrEval += ms(t0, Clock::now());
-        if (NVSDK_NGX_FAILED(static_cast<NVSDK_NGX_Result>(er))) {
-            LogWarn("  evaluate failed for %s: 0x%08X", imgPath.c_str(), static_cast<unsigned>(er));
+        if (index != layerCount) {
+            LogErr("NR image aborted at layer %zu/%zu", index + 1, layerCount);
             ++fail;
             continue;
         }
-
-        t0 = Clock::now();
-        std::vector<float> nrPx = gpu.ReadbackRgbaFloat(out);
-        tReadback += ms(t0, Clock::now());
-
-        t0 = Clock::now();
-        if (!hdr)
-            for (size_t i = 0; i < tpix; ++i)
-                for (int c = 0; c < 3; ++c) nrPx[i * 4 + c] = SrgbToLinear(nrPx[i * 4 + c]);
-        NrStage stage;stage.w=tW;stage.h=tH;stage.dw=nW;stage.dh=nH;
-        stage.anchor=work.px;stage.delta.resize(nrPx.size(),0);
-        for(size_t i=0;i<nrPx.size();i+=4)for(int c=0;c<3;++c)stage.delta[i+c]=nrPx[i+c]-nrWork.px[i+c];
-        ImageF result;result.w=tW;result.h=tH;
-        result.px=NrPost::Compose(work.px,tW,tH,stage.delta,nW,nH,detail,colour,post);
-        tCompose += ms(t0, Clock::now());
+        const ImageF& result = work;
 
         const std::string stem = Widen2Narrow(fs::path(Narrow2Widen(imgPath)).filename().wstring());
         const std::string base = outDir + "/" + stem;
-        if(!cacheDir.empty()) {
+        if (cacheStage) {
             try {
                 fs::create_directories(Narrow2Widen(cacheDir));
                 SaveNrStage(cacheDir+"/"+stem+".nrstage",stage);
@@ -1389,8 +1439,8 @@ int RunNeuralRendering(const std::string& dllDir, int adapter, const std::string
     LogInfo("  readback         %8.0f   %6.1f avg", tReadback, tReadback / n);
     LogInfo("  sRGB+composite   %8.0f   %6.1f avg", tCompose, tCompose / n);
     LogInfo("  save PNGs        %8.0f   %6.1f avg", tSave, tSave / n);
-    LogInfo("NRMETRIC {\"version\":1,\"timing_kind\":\"synchronized_wall\",\"frames\":%d,\"initialization_ms\":%.3f,\"stage_ms\":{\"load\":%.3f,\"upload_upscale\":%.3f,\"create\":%.3f,\"nr\":%.3f,\"readback\":%.3f,\"composite\":%.3f,\"save\":%.3f}}",
-        ok,tInit,tLoad,tUpscale,tNrCreate,tNrEval,tReadback,tCompose,tSave);
+    LogInfo("NRMETRIC {\"version\":1,\"timing_kind\":\"synchronized_wall\",\"frames\":%d,\"layers\":%zu,\"nr_evaluated_frames\":%zu,\"initialization_ms\":%.3f,\"stage_ms\":{\"load\":%.3f,\"upload_upscale\":%.3f,\"create\":%.3f,\"nr\":%.3f,\"readback\":%.3f,\"composite\":%.3f,\"save\":%.3f}}",
+        ok,layerCount,evaluations,tInit,tLoad,tUpscale,tNrCreate,tNrEval,tReadback,tCompose,tSave);
     return ok > 0 ? 0 : 1;
 }
 

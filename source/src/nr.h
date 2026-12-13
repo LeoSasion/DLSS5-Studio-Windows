@@ -11,8 +11,7 @@
 #include "common.h"
 #include "dlss.h"
 #include "gpu.h"
-#include "nr_params.h"
-#include "nr_post.h"
+#include "nr_image_layer.h"
 
 // NGX feature id. Reserved and undocumented in the public headers.
 constexpr int kNgxFeatureNeuralRendering = 18;
@@ -132,7 +131,8 @@ int RunNeuralRendering(const std::string& dllDir, int adapter, const std::string
                        const std::string& outDir, const NrModelParams& model, float detail,
                        float colour, bool hdr, float scale, unsigned outWReq, unsigned outHReq,
                        unsigned srPreset, bool writeDiff, bool writeOrig, bool verbose,
-                       const NrPostSettings& post = {}, const std::string& cacheDir = "");
+                       const NrPostSettings& post = {}, const std::string& cacheDir = "",
+                       const std::vector<NrImageLayer>& imageLayers = {});
 
 int RecomposeNeuralRendering(const std::string& stageFile, const std::string& outDir,
                             float detail, float colour, const NrPostSettings& post);

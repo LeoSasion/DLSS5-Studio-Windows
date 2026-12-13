@@ -57,7 +57,7 @@
     items = [...content.children];
     content.querySelectorAll('input,select,textarea').forEach(el => el.setAttribute('form', form.id));
     page = 0;
-    dialog.classList.toggle('tune-preview',details.classList.contains('advanced')&&hasPreview()&&state.view!=='original');
+    dialog.classList.toggle('tune-preview',details.classList.contains('advanced')&&!state.layers?.length&&hasPreview()&&state.view!=='original');
     dialog.showModal(); paginate();
     dialog.querySelector('.dialog-heading button').focus();
   }
@@ -143,7 +143,7 @@
   close.onclick = closeInspector;
   window.addEventListener('resize', () => { if (getComputedStyle(settingsButton).display === 'none' && inspector.classList.contains('mobile-open')) closeInspector(); });
   document.addEventListener('keydown', e => {
-    if (dialog.open || !inspector.classList.contains('mobile-open')) return;
+    if (document.querySelector('dialog[open]') || !inspector.classList.contains('mobile-open')) return;
     if (e.key === 'Escape') closeInspector();
     if (e.key === 'Tab') {
       const controls = [...inspector.querySelectorAll('button,select,input,summary')].filter(el => !el.disabled && el.getClientRects().length);

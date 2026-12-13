@@ -22,7 +22,8 @@ def estimate(item, settings, gpu):
     render = nr_video.tool_size({"w": width, "h": height}, *output)
     video = item["kind"] == "video" and settings.job_kind != "frame"
     pixels = math.prod(render) / 1024**2
-    model = pixels * settings.render_scale ** 2
+    layers = getattr(settings, "layers", None) or [settings]
+    model = pixels * max(layer.render_scale for layer in layers) ** 2
     delivery = math.prod(output) / 1024**2
     stages = []
 
@@ -39,7 +40,7 @@ def estimate(item, settings, gpu):
         add("超分辨率", 192 + 80 * pixels)
     if not (video and settings.motion_vis):
         add("神经增强", 176 * model)
-    if video and settings.stability:
+    if video and any(layer.stability for layer in layers):
         add("时序稳定", 48 * model)
     peak = sum(s["mb"] for s in stages)
     if video and settings.frame_interpolation:

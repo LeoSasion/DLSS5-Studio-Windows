@@ -8,12 +8,17 @@ function settingSummary(values={}){
   if(values.edge_aware&&values.render_scale<1)changes.push('边缘重建');
   if(values.protect_subtitles)changes.push('字幕保护');
   if(values.protect_region?.length===4)changes.push('区域保护');
-  if(values.render_scale&&values.render_scale!==1)changes.push(`推理 ${Math.round(values.render_scale*100)}%`);
-  return `${values.style||'默认'} · 强度 ${Math.round((values.intensity??1)*100)}%${changes.length?' · '+changes.join(' · '):''}`;
+  if(values.layers?.length>1&&values.layers.some(row=>row.render_scale!==1)){
+    changes.push('逐层推理 '+values.layers.map(row=>Math.round(row.render_scale*100)+'%').join(' → '));
+  }else if(values.render_scale&&values.render_scale!==1)changes.push(`推理 ${Math.round(values.render_scale*100)}%`);
+  const chain=values.layers?.length?StudioLayers.summary(values.layers)+' · 首层':'';
+  return `${chain}${values.style||'默认'} · 强度 ${Math.round((values.intensity??1)*100)}%${changes.length?' · '+changes.join(' · '):''}`;
 }
 function resultDirty(desired){
   const output=currentOutput();if(!output?.settings||!state.asset)return false;
   desired??=settings();
+  if((desired.layers?.length||output.settings.layers?.length)&&
+     !StudioLayers.equal(desired.layers,output.settings.layers,state.mode==='video'&&output.job_kind!=='frame'))return true;
   const keys=[...renderKeys];
   if(state.mode==='video'&&output.job_kind!=='frame'){
     const range=videoPlayer.getSelection(),clip=output.job_kind==='clip';
@@ -34,6 +39,7 @@ function resultDirty(desired){
   });
 }
 function paintDraft(values){
+  window.StudioLayers?.refresh(values);
   const output=currentOutput(),dirty=resultDirty(values),video=state.mode==='video',locked=state.busy||state.uploading;
   const range=videoPlayer.getSelection();
   $('.workspace').classList.toggle('ready-to-save',!!output?.download&&!dirty&&!locked&&!state.restoring&&output.job_kind!=='frame');
@@ -67,6 +73,25 @@ function refreshProduct(){
   paintDraft(values);
   const codec=$('#codec');codec.title=($('#codec-note').textContent||'')+' '+(values.codec==='prores'?'适合后期剪辑，文件较大。':values.codec==='ffv1'?'适合无损归档，文件很大。':values.codec==='av1_svt'?'适合较小文件，CPU 编码耗时较长。':'适合较小文件与日常播放。')+(!options.nvenc_available?' 当前显卡编码不可用，使用 CPU 编码；影像增强仍由 GPU 完成。':'');
 }
+// Scene and layer presets only replace look controls. Keep export settings and masks intact.
+function applyLook({style,...values}){
+  for(const [key,value] of Object.entries(values)){
+    const control=form.elements[key];
+    if(control.type==='checkbox')control.checked=value;
+    else control.value=value;
+    const output=control.closest('.advanced-range')?.querySelector('output');
+    if(output)output.textContent=Math.round(value*100)+'%';
+  }
+  $('#intensity-number').value=Math.round(values.intensity*100);
+  state.style=style;
+  for(const button of $$('[data-style]')){
+    const active=button.dataset.style===style;
+    button.classList.toggle('active',active);
+    button.setAttribute('aria-pressed',String(active));
+  }
+  paintRanges();
+  settingsChanged({type:'change'});
+}
 function settingsChanged(event){
   if(state.busy)return;
   if(!event?.target||event.target.id==='size-preset')paintBitrate();
@@ -90,16 +115,21 @@ function storePresets(next,selected){
   catch{$('#preset-status').textContent='设置未能保存，请检查本机存储空间。';return false}
 }
 $('#user-presets').onchange=()=>{const selected=userPresets.find(p=>p.id===$('#user-presets').value);$('#preset-name').value=selected?.name||'';paintPresets(selected?.id||'')};
+function savePreset(name,snapshot){
+  const duplicate=userPresets.find(p=>p.name===name);
+  if(duplicate)return '名称已存在，请换一个名称以保留原设置。';
+  if(userPresets.length>=50)return '最多保存 50 组设置，请先删除不需要的设置。';
+  const values=Object.fromEntries(Object.entries(snapshot).filter(([key])=>!['asset_id','frames'].includes(key)));
+  const preset={id:crypto.randomUUID(),name,settings:values};
+  if(!storePresets([...userPresets,preset],preset.id))return $('#preset-status').textContent;
+  $('#preset-name').value=name;
+  return '';
+}
 $('#save-preset').onclick=()=>{
   if(!form.reportValidity()||!$('#intensity-number').reportValidity())return;
   const name=$('#preset-name').value.trim();
   if(!name){$('#preset-status').textContent='请先填写设置名称。';$('#preset-name').focus();return}
-  const duplicate=userPresets.find(p=>p.name===name);
-  if(duplicate){$('#preset-status').textContent='名称已存在，请换一个名称以保留原设置。';return}
-  if(userPresets.length>=50){$('#preset-status').textContent='最多保存 50 组设置，请先删除不需要的设置。';return}
-  const values=Object.fromEntries(Object.entries(settings()).filter(([key])=>!['asset_id','frames'].includes(key)));
-  const preset={id:crypto.randomUUID(),name,settings:values};
-  if(storePresets([...userPresets,preset],preset.id))$('#preset-status').textContent='设置已保存在此工作台。';
+  $('#preset-status').textContent=savePreset(name,settings())||'设置已保存在此工作台。';
 };
 $('#apply-preset').onclick=()=>{const preset=userPresets.find(p=>p.id===$('#user-presets').value);if(preset){applySettings(preset.settings);settingsChanged();$('#preset-status').textContent='设置已应用，重新处理后生效。'}};
 $('#delete-preset').onclick=()=>{const id=$('#user-presets').value;if(storePresets(userPresets.filter(p=>p.id!==id),'')){$('#preset-name').value='';$('#preset-status').textContent='已删除保存的设置，当前参数不变。'}};

@@ -410,6 +410,16 @@ def pump_progress(stderr, total, state):
 
 # ----------------------------------------------------------------------------- main
 
+def _parse_layers(value):
+    if value == "[]":
+        return []
+    from studio_layers import parse_layers
+    try:
+        return parse_layers(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def build_parser():
     ap = argparse.ArgumentParser(
         description="DLSS Super Resolution + Neural Rendering over a clip (ffmpeg <-> video2dlssnr).",
@@ -441,6 +451,8 @@ def build_parser():
     g = ap.add_argument_group("neural rendering (same flags as video2dlssnr.exe)")
     g.add_argument("--nr-style", type=int, default=0, help="0 default / 1 natural / 2 cinematic")
     g.add_argument("--nr-preset", type=int, default=0)
+    g.add_argument("--nr-layers", type=_parse_layers, default="[]", metavar="JSON",
+                   help="ordered array of 1-5 NR layers, each with its own model and controls (default: [])")
     g.add_argument("--nr-intensity", type=float, default=1.0, help="DLSSNR.Intensity (0-2)")
     g.add_argument("--nr-local-structure", type=float, default=1.0, help="DLSSNR.LocalStructureStrength (0-2)")
     g.add_argument("--nr-local-tone", type=float, default=1.0, help="DLSSNR.LocalToneStrength (0-2)")
@@ -493,12 +505,12 @@ def build_parser():
     g.add_argument("--render-key", default="", help="application render identity, excluding encoding choices")
     g.add_argument("--post-only", action="store_true", help=argparse.SUPPRESS)
     g.add_argument("--resume", action="store_true", help="reuse validated completed segments from work directory")
-    g.add_argument("--pause-file", default="", help="pause at a completed segment boundary when this file exists (exit 75)")
+    g.add_argument("--pause-file", default="", help="pause at the next layer or segment boundary when this file exists (exit 75)")
     g.add_argument("--segment-seconds", type=float, default=10, help="checkpoint segment duration (1-60 seconds)")
     g.add_argument("--warmup-frames", type=int, default=16, help="preceding source frames processed but not written at each segment (0-120)")
     g.add_argument("--seam-seconds", type=float, default=.25, help="same-source-frame prediction overlap at segment joins (0 disables; 0-1 seconds)")
     g.add_argument("--stall-timeout", type=float, default=180, help="fail a render that makes no observable progress for this many seconds")
-    g.add_argument("--dry-run", action="store_true", help="print the three commands and exit")
+    g.add_argument("--dry-run", action="store_true", help="print the first segment's commands and exit")
     return ap
 
 
