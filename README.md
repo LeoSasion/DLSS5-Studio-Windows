@@ -2,7 +2,7 @@
 
 面向 Windows 的本地 DLSS 图片与视频增强工作台，提供中文界面、深浅主题和无边框独立窗口。
 
-**[v1.5.0-preview.12 Windows x64 更新包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.12)** · [正式版 v1.4.0](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.4.0)
+**[v1.5.0-preview.13 Windows x64 更新包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.13)** · [正式版 v1.4.0](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.4.0)
 
 ## 快速使用
 
@@ -17,7 +17,7 @@
 ### 安装 Windows 预览版
 
 1. 将 [v1.4.0 Windows x64 完整包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.4.0/DLSS-Studio-Windows-x64.zip) 解压到一个新的可写目录。已有预览版的用户也请从新的 v1.4.0 副本开始，保留原目录。
-2. 在 [预览版发布页](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.12) 下载 `DLSS-Studio-v1.5.0-preview.12-Update.zip`，校验 SHA-256 后解压到刚准备的新目录，使 `apply-preview.py` 与 `DLSS Studio.exe` 同级。
+2. 在 [预览版发布页](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.13) 下载 `DLSS-Studio-v1.5.0-preview.13-Update.zip`，校验 SHA-256 后解压到刚准备的新目录，使 `apply-preview.py` 与 `DLSS Studio.exe` 同级。
 3. 先关闭工作台，在该目录打开 PowerShell，运行以下命令。更新程序会先下载并校验固定版本的 FFmpeg，再应用预览文件。安装完成后，双击 `DLSS Studio.exe`。
 
    ```powershell
@@ -58,6 +58,12 @@
 
 HDR 和可变帧率没有纳入本轮补帧预览。RTX 30 的 FRUC 开发配置见[本地构建说明](packaging/README-nvidia-video.md)。
 
+### v1.5.0-preview.13 边增强边看
+
+兼容的长片用“自动”或“直接追加 MP4”导出。第一段保存成功后，点击处理进度旁的 **实时对比**。拖动时间轴查看已完成的部分，在滑动对比、并排、原片和增强之间切换。**看最新** 跳到已完成部分的最后 5 秒。播到当前末尾会等待新一段，保存后自动接着播。
+
+实时对比按需读取同一个追加文件，只在内存中生成短窗口，无需额外预览文件。原片和增强共用一个播放时钟，每路最高 1280 × 720、30 帧/秒，HDR 映射为 SDR 预览。音频可选，来自原片。关闭对比不会暂停增强。成片仍按导出设置保存，常规导入和导出使用的兼容预览另计。
+
 ### v1.5.0-preview.12 直接追加 MP4
 
 打开 **视频导出 → 断点保存**。默认的“自动”会优先为适合的 MP4 长片启用直接追加，也可手动选择 **直接追加 MP4**。
@@ -66,7 +72,7 @@ HDR 和可变帧率没有纳入本轮补帧预览。RTX 30 的 FRUC 开发配置
 - 正常暂停后继续处理下一段。异常退出后逐段核对字节范围和 SHA-256，截掉未提交的尾部。若某段损坏，保留此前连续完整的片段，从损坏处重新处理。
 - 不再需要为最终合并额外留一整份视频空间。仍需预留单段编码、接缝帧和索引的空间，逐层处理还可能产生层间临时文件。音轨和章节等在首段写入，改动音频或编码设置需重新处理。
 
-此模式适用于同一磁盘上的 MP4、保留源时间戳、NVENC 编码且关闭补帧的任务。索引在文件末尾，需完成后才能播放。要在导出完成后复用编码分段、改用其他容器或反复调画质，请参阅[断点保存选项](使用说明.md#长片怎么保存断点)。
+此模式适用于同一磁盘上的 MP4、保留源时间戳、NVENC 编码且关闭补帧的任务。完整索引在文件末尾，外部播放器请等成片发布后再打开。要在导出完成后复用编码分段、改用其他容器或反复调画质，请参阅[断点保存选项](使用说明.md#长片怎么保存断点)。
 
 ### v1.5.0-preview.11 边增强边编码
 

@@ -135,10 +135,23 @@ def exercise(page, url, out, results, root):
     page.locator("#codec").select_option("h264_nvenc")
     page.locator("#container").select_option("mp4")
     page.locator("#settings-dialog .done").click()
+    def stable_lookup(payload):
+        # A concurrent render can leave driver-managed model metadata in
+        # transition. Wait for a usable identity, never retry a cache miss.
+        deadline = time.monotonic() + 150
+        while True:
+            reply = page.request.post(url + "/api/cache/lookup", data=payload)
+            assert reply.ok, reply.text()
+            if reply.json()["cacheable"]:
+                return reply
+            assert time.monotonic() < deadline, "Driver identity remained unavailable"
+            page.wait_for_timeout(500)
+
+    stable_lookup(page.evaluate("settings()"))
     first = run_job(pause=True)
     assert first["metrics"]["nr_evaluated_frames"] > 0
-    result = page.request.post(url + "/api/cache/lookup", data=first["settings"])
-    assert result.ok and result.json()["exact"], result.text()
+    result = stable_lookup(first["settings"])
+    assert result.json()["exact"], (first.get("cache_safe"), first["cache_key"], result.text())
     results["exact_lookup"] = True
     second = run_job()
     assert second["id"] != first["id"] and second.get("reused_from") == first["id"]
@@ -214,6 +227,7 @@ def exercise(page, url, out, results, root):
     results["video_layouts"] = True
     # A shorter range cannot reuse the complete output. It should hit the v3 neural cache.
     settings = dict(first["settings"], job_kind="clip", clip_start=0., clip_duration=1., request_id=None)
+    stable_lookup(settings)
     result = page.request.post(url + "/api/jobs", data=settings)
     assert result.ok, result.text()
     clip_id = result.json()["id"]
@@ -228,6 +242,53 @@ def exercise(page, url, out, results, root):
     print("clip cached frames", clip["metrics"]["cached_nr_frames"], flush=True)
     assert clip["metrics"]["nr_evaluated_frames"] == 0, clip["metrics"]
     assert clip["metrics"]["cached_nr_frames"] == clip["metrics"]["frames"] == 8
+
+    # Pause an actual direct-append job, open the saved prefix from history,
+    # then complete it after closing the comparison. No prebuilt proxy.
+    settings = dict(first["settings"], checkpoint_mode="append", segment_seconds=1,
+                    request_id=None, intensity=.61)
+    stable_lookup(settings)
+    accepted = page.request.post(url + "/api/jobs", data=settings)
+    assert accepted.ok, accepted.text()
+    live_id = accepted.json()["id"]
+    path = "/api/jobs/" + live_id
+    deadline = time.monotonic() + 60
+    # A pause before the first commit can legitimately leave no playable frames.
+    while not get(path + "/live")["available"] and time.monotonic() < deadline:
+        assert get(path)["status"] in ("queued", "running")
+        page.wait_for_timeout(100)
+    assert page.request.post(url + path + "/pause").ok
+    while get(path)["status"] == "pausing" and time.monotonic() < deadline:
+        page.wait_for_timeout(200)
+    assert get(path)["status"] == "paused"
+    available = get(path + "/live")["available"]
+    assert available > 0
+    page.locator("#history-button").click()
+    page.locator(".history-actions").first.get_by_role("button", name="打开素材").click()
+    expect(page.locator("#live-open")).to_be_enabled(timeout=10000)
+    with page.expect_response(lambda r: "/live/window?" in r.url) as window:
+        page.locator("#live-open").click()
+    assert window.value.headers["cache-control"] == "no-store"
+    page.wait_for_function("document.querySelector('#live-media').currentTime > .1")
+    page.locator("[data-live-mode=pair]").click()
+    page.wait_for_function("document.querySelector('#live-canvas').width === document.querySelector('#live-media').videoWidth")
+    page.locator("#live-time").focus()
+    page.keyboard.press("Home")
+    page.wait_for_function("document.querySelector('#live-media').currentTime < .5")
+    page.screenshot(path=out / "live-compare.png")
+    page.locator("#live-close").click()
+    expect(page.locator("#live-media")).to_have_count(0)
+    stable_lookup(settings)
+    page.locator("#pause-job").click()
+    page.wait_for_function("state.jobRecord?.status === 'done'", timeout=120000)
+    final = get(path)
+    assert final["metrics"]["reused_frames"] > 0
+    assert get(path + "/live")["available"] >= available
+    results["live"] = dict(available=available, resumed=final["metrics"]["reused_frames"])
+    # Opening a history item restores its settings, including shared image
+    # intensity. Compare the two image frontends with the same defaults.
+    page.evaluate("values => applySettings(values)", first["settings"])
+
     page.locator('[data-mode="image"]').click()
     expect(page.locator("#download")).not_to_have_attribute("href", second["download"])
     # Generate two distinct inputs with the same basename for both UIs.

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Literal, get_args
 
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ConfigDict, model_validator
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -31,6 +31,7 @@ import studio_cache
 import studio_diagnostics
 import image_normalization
 import studio_previews
+import live_preview
 import studio_sequence
 import studio_vram
 import studio_layers
@@ -1665,6 +1666,71 @@ def job_timeline(jid: str, time: float = 0, count: int = 5):
         return studio_cache.timeline_window(studio_cache.owned_path(OUTPUTS, jid + "/work"), time, count)
     except (OSError, ValueError, TypeError, IndexError):
         return {"frames": [], "exact": False}
+
+
+def live_job(jid):
+    with mutex:
+        job = jobs.get(jid)
+        asset = assets.get(job["asset_id"]) if job else None
+        if not job or not job.get("resume_supported") or not asset or asset.get("kind") != "video":
+            raise HTTPException(404, "找不到可播放的视频任务。")
+        item, status = asset.copy(), job["status"]
+    try:
+        work = studio_cache.owned_path(OUTPUTS, jid + "/work")
+        snap = live_preview.snapshot(work, item.get("source_sha256"))
+    except live_preview.INVALID:
+        snap = None
+    return status, item, snap
+
+
+@api.get("/api/jobs/{jid}/live")
+def live_status(jid: str):
+    status, item, snap = live_job(jid)
+    data = {"status": status, "available": 0}
+    if snap:
+        data.update(available=snap.end, duration=snap.duration, origin=snap.origin, version=snap.key,
+                    sound=bool(item.get("audio_codecs")), fps=item.get("fps"))
+    return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+
+class LiveResponse(StreamingResponse):
+    async def __call__(self, scope, receive, send):
+        if not live_preview.READERS.acquire(blocking=False):
+            busy = JSONResponse({"detail": "预览正在切换，请稍后重试。"}, 429, headers={"Cache-Control": "no-store"})
+            return await busy(scope, receive, send)
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # A seek can interrupt the response between reads as well as during one.
+            live_preview.READERS.release()
+            await self.body_iterator.aclose()
+
+
+@api.get("/api/jobs/{jid}/live/window")
+def live_window(jid: str, version: str, start: float):
+    _, item, snap = live_job(jid)
+    if not snap or version != snap.key:
+        raise HTTPException(409, "播放范围已变化，请重新获取已完成的部分。")
+    if not 0 <= start < snap.end:
+        raise HTTPException(416, "该位置尚未完成。")
+    try:
+        source = Path(item["path"])
+        stamp = source.stat()
+        if item.get("fingerprint_stat") != [stamp.st_size, stamp.st_mtime_ns]:
+            raise HTTPException(409, "原片已变化，请重新导入。")
+        info = nr_video.probe(engine.find_tool("ffprobe"), str(source))
+        # Include a short tail now. A separate seek past the last video PTS
+        # could otherwise yield audio alone for a fractional final window.
+        end = min(snap.end, start + live_preview.WINDOW)
+        if snap.end - end < 1:
+            end = snap.end
+        parts = [p for p in snap.parts if p["start"] < end and p["end"] > start]
+        args = live_preview.command(engine.find_tool("ffmpeg"), source, info, snap, parts, start, end,
+                                    bool(item.get("audio_codecs")))
+    except live_preview.INVALID:
+        raise HTTPException(409, "暂时无法读取预览，已保存的进度不受影响。")
+    return LiveResponse(live_preview.stream(snap.path, parts, args), media_type="video/mp4",
+                        headers={"Cache-Control": "no-store", "X-Preview-End": str(end)})
 
 
 def playback_files(jid):

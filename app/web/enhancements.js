@@ -283,6 +283,7 @@
     $('#retry-source-preview').hidden=state.mode!=='video'||state.asset?.preview_status!=='failed';
     $('#retry-source-preview').disabled=state.uploading||!!options.storage_warning;
     const job=state.jobRecord,current=job&&isForeground(job,state.epoch);
+    window.StudioLive?.refresh(current ? job : null);
     const canPause=current&&job.asset?.kind==='video'&&['queued','running','pausing','paused'].includes(job.status);
     $('#pause-job').hidden=!canPause;$('#pause-job').disabled=state.uploading||state.restoring||job?.status==='pausing'||job?.status==='paused'&&job.resumable===false;$('#pause-job').textContent=job?.status==='paused'?'继续':'暂停';
     if(job?.metrics)$('#status-button').title=`查看处理日志与性能记录${job.metrics.total_seconds?` · 总耗时 ${job.metrics.total_seconds.toFixed(2)} 秒`:''}`;

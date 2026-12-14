@@ -27,12 +27,12 @@ const StudioCore = (() => {
     if (reason) return {enabled: false, text: reason + '，将保留无损分段。'};
     if (values.checkpoint_mode === 'append') {
       return {enabled: true, text: values.container === 'mp4' ?
-        '逐段写入同一文件，可断点续作。完成时只写索引。改画质或音轨需要重新增强。' :
+        '首段保存后可实时对比。逐段写入同一文件，可断点续作。改画质或音轨需要重新增强。' :
         '当前格式不支持直接追加，已改为自动。'};
     }
     const text = values.checkpoint_mode === 'stream' ?
       '每段编码后保存，可断点续作。合并时另需成片空间。改码率或换编码需要重新增强。' :
-      values.container === 'mp4' ? '长片优先直接追加 MP4，无需预留第二份成片空间。可从已写完的片段继续。' :
+      values.container === 'mp4' ? '长片优先直接追加 MP4，无需预留第二份成片空间。首段保存后可实时对比。' :
       '长片按段编码，可断点续作。合并时另需成片空间。';
     return {enabled: true, text};
   }

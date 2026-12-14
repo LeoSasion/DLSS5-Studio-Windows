@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN" data-theme="dark" data-dock="right">
-<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark light"><title>DLSS Studio · 影像增强</title><link rel="icon" href="/assets/robot.ico" sizes="16x16 20x20 24x24 32x32 40x40 48x48 64x64 96x96"><link rel="stylesheet" href="/studio.css"><script>if(window.__DLSS_DESKTOP__)document.documentElement.classList.add('desktop-shell');try{if(localStorage.getItem('dlss-dock')==='bottom')document.documentElement.dataset.dock='bottom';document.documentElement.dataset.theme=localStorage.getItem('dlss-theme')||'dark';document.documentElement.dataset.glass=localStorage.getItem('dlss-glass')||'off'}catch{}</script><link rel="stylesheet" href="/dark-polish.css?v=edge-review-4"><link rel="stylesheet" href="/desktop-shell.css?v=panel-blur-4"><link rel="stylesheet" href="/workspace.css?v=preview-9"><link rel="stylesheet" href="/glass-mode.css?v=panel-blur-4"><link rel="stylesheet" href="/video-player.css?v=preview-9"><link rel="stylesheet" href="/workbench.css?v=preview-9"><link rel="stylesheet" href="/product.css?v=preview-9"><link rel="stylesheet" href="/enhancements.css?v=preview-9"><link rel="stylesheet" href="/layout.css?v=preview-9"><link rel="stylesheet" href="/finishing.css?v=preview-9"><link rel="stylesheet" href="/layers.css?v=preview-10"></head>
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark light"><title>DLSS Studio · 影像增强</title><link rel="icon" href="/assets/robot.ico" sizes="16x16 20x20 24x24 32x32 40x40 48x48 64x64 96x96"><link rel="stylesheet" href="/studio.css"><script>if(window.__DLSS_DESKTOP__)document.documentElement.classList.add('desktop-shell');try{if(localStorage.getItem('dlss-dock')==='bottom')document.documentElement.dataset.dock='bottom';document.documentElement.dataset.theme=localStorage.getItem('dlss-theme')||'dark';document.documentElement.dataset.glass=localStorage.getItem('dlss-glass')||'off'}catch{}</script><link rel="stylesheet" href="/dark-polish.css?v=edge-review-4"><link rel="stylesheet" href="/desktop-shell.css?v=panel-blur-4"><link rel="stylesheet" href="/workspace.css?v=preview-9"><link rel="stylesheet" href="/glass-mode.css?v=panel-blur-4"><link rel="stylesheet" href="/video-player.css?v=preview-9"><link rel="stylesheet" href="/workbench.css?v=preview-9"><link rel="stylesheet" href="/product.css?v=preview-9"><link rel="stylesheet" href="/enhancements.css?v=preview-9"><link rel="stylesheet" href="/layout.css?v=preview-9"><link rel="stylesheet" href="/finishing.css?v=preview-9"><link rel="stylesheet" href="/layers.css?v=preview-10"><link rel="stylesheet" href="/live-preview.css?v=preview-13"></head>
 <body>
 <div class="studio">
  <header class="topbar glass">
@@ -100,11 +100,40 @@
     <span id="video-loading" class="video-loading" role="status" hidden></span>
     <div class="job-progress" id="job-progress" hidden><span id="progress-text" role="status">准备处理…</span><progress id="progress-bar" max="100" aria-label="处理进度"></progress></div>
    </div></div>
-    <div class="output-actions"><button type="button" id="pause-job" class="glass-button" hidden>暂停</button><button type="button" id="cancel-job" class="glass-button" hidden>取消任务</button><a class="glass-button download disabled" id="download" aria-disabled="true" tabindex="-1"><img class="icon" src="/assets/icons/download-simple.svg" alt=""><span id="download-label">下载结果</span></a></div>
+    <div class="output-actions"><button type="button" id="live-open" class="glass-button" hidden><img class="icon" src="/assets/icons/play.svg" alt=""><span>实时对比</span></button><button type="button" id="pause-job" class="glass-button" hidden>暂停</button><button type="button" id="cancel-job" class="glass-button" hidden>取消任务</button><a class="glass-button download disabled" id="download" aria-disabled="true" tabindex="-1"><img class="icon" src="/assets/icons/download-simple.svg" alt=""><span id="download-label">下载结果</span></a></div>
   </div>
   <button type="button" id="start-button" class="start-button glass" disabled><img class="icon" src="/assets/icons/play.svg" alt=""><span>开始处理</span></button>
  </main>
 </div>
+<dialog id="live-dialog" aria-labelledby="live-title">
+ <div class="live-heading">
+  <div><h2 id="live-title">实时对比</h2><span id="live-range"></span></div>
+  <div id="live-modes" role="group" aria-label="对比方式">
+   <button type="button" data-live-mode="wipe" aria-pressed="true">滑动对比</button>
+   <button type="button" data-live-mode="pair" aria-pressed="false">并排</button>
+   <button type="button" data-live-mode="original" aria-pressed="false">原片</button>
+   <button type="button" data-live-mode="result" aria-pressed="false">增强</button>
+  </div>
+  <button type="button" class="icon-button" id="live-close" aria-label="关闭实时对比"><img class="icon" src="/assets/icons/x.svg" alt=""></button>
+ </div>
+ <div id="live-stage" data-mode="wipe">
+  <div id="live-picture">
+   <canvas id="live-canvas" aria-label="已完成的增强画面与原片"></canvas>
+   <span class="live-tag original">原片</span><span class="live-tag enhanced">增强</span>
+   <input type="range" min="0" max="1000" value="500" id="live-wipe" aria-label="原片和增强画面的分界线">
+   <span id="live-divider" aria-hidden="true"></span>
+  </div>
+  <span id="live-message" role="status"></span>
+ </div>
+ <div class="live-controls">
+  <button id="live-play" type="button" class="glass-button">播放</button>
+  <span id="live-clock"></span>
+  <input type="range" min="0" max="0" step="0.001" value="0" id="live-time" aria-label="拖动查看已完成的部分">
+  <button id="live-tail" type="button" class="glass-button" title="跳到已完成部分的最后 5 秒">看最新</button>
+  <button id="live-sound" type="button" class="glass-button" aria-pressed="false">开启声音</button>
+ </div>
+ <div class="live-foot"><span id="live-state"></span><span>SDR 预览 · 不写入预览文件</span></div>
+</dialog>
 <dialog id="preferences-dialog" aria-labelledby="preferences-title">
  <div class="dialog-heading"><h2 id="preferences-title">偏好设置</h2><button type="button" class="icon-button" id="preferences-close" aria-label="关闭偏好设置" title="关闭偏好设置"><img class="icon" src="/assets/icons/x.svg" alt=""></button></div>
  <fieldset>
@@ -170,8 +199,9 @@
   </div>
  </dialog>
  <dialog id="log-dialog"><div class="dialog-heading"><h2>处理日志</h2><button type="button" id="close-log" class="icon-button" aria-label="关闭日志"><img class="icon" src="/assets/icons/x.svg" alt=""></button></div><div class="diagnostic-actions"><button type="button" class="glass-button" id="continuous-self-test" title="生成本地短样片，实际执行连续视频增强并检查结果">连续视频自检</button><button type="button" class="glass-button" id="copy-diagnostics">复制诊断</button></div><pre id="job-log">尚未开始处理。</pre><p id="diagnostic-status" role="status"></p></dialog>
-<script src="/workbench-core.js?v=preview-12" defer></script><script src="/preview-zoom.js?v=preview-9" defer></script><script src="/video-player.js?v=preview-9" defer></script><script src="/studio.js?v=preview-11" defer></script><script src="/product.js?v=preview-11" defer></script><script src="/workspace.js?v=preview-9" defer></script>
- <script src="/history.js?v=preview-11" defer></script><script src="/enhancements.js?v=preview-9" defer></script><script src="/layout.js?v=preview-9" defer></script>
+<script src="/workbench-core.js?v=preview-13" defer></script><script src="/preview-zoom.js?v=preview-9" defer></script><script src="/video-player.js?v=preview-9" defer></script><script src="/studio.js?v=preview-11" defer></script><script src="/product.js?v=preview-11" defer></script><script src="/workspace.js?v=preview-9" defer></script>
+ <script src="/history.js?v=preview-11" defer></script><script src="/enhancements.js?v=preview-13" defer></script><script src="/layout.js?v=preview-9" defer></script>
 <script src="/finishing.js?v=preview-12" defer></script><script src="/quick-preview.js?v=preview-9" defer></script>
 <script src="/layers.js?v=preview-10" defer></script>
+<script src="/live-preview.js?v=preview-13" defer></script>
 <script src="/desktop-shell.js?v=panel-blur-4"></script></body></html>

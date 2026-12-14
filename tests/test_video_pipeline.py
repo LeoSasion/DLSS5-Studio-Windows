@@ -19,6 +19,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "app"))
 import nr_video
+import live_preview
 import render_engine
 import studio_cache
 from studio_cache import clone_work
@@ -317,6 +318,91 @@ class VideoPipelineTests(unittest.TestCase):
         with patch.object(video_pipeline, "render_segment", side_effect=AssertionError("already sealed")):
             self.assertEqual(self.run_video(args), 0)
         self.assertEqual(len(self.calls.read_text()), 4)
+
+    def test_live_playback_only_reads_committed_bytes_and_allows_publication(self):
+        args = self.append_fixture()
+        stage = self.pause_append(args, 2)
+        work = stage.parent
+        original = self.rolling_manifest()
+        source = original["source"]["sha256"]
+        snap = live_preview.snapshot(work, source)
+        self.assertEqual(snap.end, original["segments"][1]["end"])
+        with stage.open("ab") as f:
+            f.write(b"uncommitted bytes" * 1000)
+        before = digest(stage)
+        with live_preview.shared_reader(stage) as reader:
+            header, size = live_preview.movie_header(reader, snap.parts)
+            self.assertEqual(reader.tell() + size, sum(p["bytes"] for p in snap.parts))
+            self.assertIn(b"moov", header)
+            self.assertNotIn(b"soun", header)
+            self.assertEqual(digest(stage), before)
+            self.assertEqual(self.run_video(args), 0)
+            self.assertEqual(os.fstat(reader.fileno()).st_ino, Path(args.out).stat().st_ino)
+        sealed = live_preview.snapshot(work, source)
+        self.assertEqual(sealed.end, sealed.duration)
+        self.assertEqual(sealed.path, Path(args.out))
+        self.assertEqual(self.rolling_manifest()["metrics"]["reused_frames"], 16)
+
+    def test_live_mismatched_source_gap_and_corrupt_header_fail_closed(self):
+        args = self.append_fixture()
+        stage = self.pause_append(args, 2)
+        cp = self.rolling_manifest()
+        source = cp["source"]["sha256"]
+        with self.assertRaises(live_preview.mp4.InvalidMP4):
+            live_preview.snapshot(stage.parent, "wrong")
+        for key, bad in (("path", "../result.mp4"), ("offset", 0), ("completed", False),
+                         ("start", 0), ("bytes", 10**10), ("sha256", "")):
+            broken = [cp["segments"][0], dict(cp["segments"][1], **{key: bad})]
+            atomic_json(stage.parent/"checkpoint.json", dict(cp, segments=broken))
+            self.assertEqual(len(live_preview.snapshot(stage.parent, source).parts), 1)
+        with stage.open("r+b") as f:
+            f.seek(cp["segments"][0]["moov_offset"] + 4)
+            f.write(b"oops")
+        with live_preview.shared_reader(stage) as reader, self.assertRaises(live_preview.mp4.InvalidMP4):
+            live_preview.movie_header(reader, cp["segments"])
+        atomic_json(stage.parent/"checkpoint.json", dict(cp, stream={}))
+        self.assertIsNone(live_preview.snapshot(stage.parent, source))
+
+    def test_live_api_seek_in_clip_across_parts_is_decodable_and_leaves_no_files(self):
+        from fastapi.testclient import TestClient
+        import studio_server as server
+        args = self.append_fixture("--start", "0.3")
+        stage = self.pause_append(args, 3)
+        cp = self.rolling_manifest()
+        stamp = Path(args.inp).stat()
+        asset = dict(path=args.inp, kind="video", fps=8, source_sha256=cp["source"]["sha256"],
+                     fingerprint_stat=[stamp.st_size, stamp.st_mtime_ns], audio_codecs=["aac"])
+        jid = self.root.name
+        job = dict(asset_id="a", status="paused", resume_supported=True)
+        route = f"/api/jobs/{jid}/live"
+        before = {p.name: digest(p) for p in stage.parent.iterdir() if p.is_file()}
+        with patch.object(server, "OUTPUTS", self.root.parent), patch.object(server, "assets", {"a": asset}), \
+                patch.object(server, "jobs", {jid: job}):
+            client = TestClient(server.api)
+            state = client.get(route).json()
+            self.assertEqual(state["origin"], cp["actual_start"])
+            self.assertGreaterEqual(state["origin"], .3)
+            self.assertEqual(state["available"], cp["segments"][-1]["end"])
+            def request(start, version=state["version"]):
+                return client.get(route + "/window", params=dict(version=version, start=start))
+            self.assertEqual(request(0, "stale").status_code, 409)
+            for invalid in (-1, "nan", state["available"], state["duration"] + 5):
+                self.assertEqual(request(invalid).status_code, 416)
+            for start in (.75, 1.25):
+                result = request(start)
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual(result.headers["cache-control"], "no-store")
+                self.assertAlmostEqual(float(result.headers["x-preview-end"]), state["available"])
+                data = subprocess.run([self.ffprobe, "-v", "error", "-count_frames", "-show_streams", "-of", "json", "pipe:0"],
+                                      input=result.content, capture_output=True, check=True, timeout=20,
+                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                video, audio = json.loads(data.stdout)["streams"]
+                self.assertEqual((video["codec_name"], audio["codec_name"]), ("h264", "aac"))
+                self.assertAlmostEqual(int(video["nb_read_frames"]), (state["available"] - start) * 8, delta=1)
+                self.assertAlmostEqual(video["width"] / video["height"], 2 * 160 / 96, places=2)
+            asset["fingerprint_stat"] = None
+            self.assertEqual(request(0).status_code, 409)
+        self.assertEqual(before, {p.name: digest(p) for p in stage.parent.iterdir() if p.is_file()})
 
     def test_append_truncated_part_recovers_prefix_and_missing_seam(self):
         args = self.append_fixture()
