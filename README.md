@@ -2,24 +2,24 @@
 
 面向 Windows 的本地 DLSS 图片与视频增强工作台，提供中文界面、深浅主题和无边框独立窗口。
 
-## Windows x64 预览版 · v1.5.0-preview.14
+## DLSS Studio v1.5.0 正式版 · Windows x64
 
-**第一次使用，下载 [Setup.exe 安装程序](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.5.0-preview.14/DLSS-Studio-v1.5.0-preview.14-Windows-x64-Setup.exe) 即可。** 默认安装到当前用户目录，创建开始菜单快捷方式。也可以选择以下方式。
+**新用户下载 [Setup.exe 安装程序](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.5.0/DLSS-Studio-v1.5.0-Windows-x64-Setup.exe) 即可。** 按提示安装到当前用户目录，从开始菜单打开 DLSS Studio。安装程序可选桌面快捷方式。
 
-- [Portable.zip 完整便携包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.5.0-preview.14/DLSS-Studio-v1.5.0-preview.14-Windows-x64-Portable.zip) 适合免安装使用。请完整解压到可写的新目录，再双击 `DLSS Studio.exe`。
-- [Update.zip 小型更新包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.5.0-preview.14/DLSS-Studio-v1.5.0-preview.14-Update.zip) 供已安装 preview.13 的用户使用。先关闭工作台，将更新包解压到单独的文件夹，双击 `DLSS Studio Update.exe`，选择包含原 `DLSS Studio.exe` 的目录。以前的版本请保留原目录，另装完整包。
+- 想免安装，下载 [Portable.zip 完整便携包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.5.0/DLSS-Studio-v1.5.0-Windows-x64-Portable.zip)，完整解压到可写的新目录，再双击 `DLSS Studio.exe`。
+- 使用 preview.14，可在桌面版的“偏好设置”中点击“检查更新”，确认后自动下载、校验、安装并重启。
+- 使用 preview.13 或 preview.14，也可以下载 [Update.zip 小型更新包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.5.0/DLSS-Studio-v1.5.0-Update.zip)。关闭工作台，将更新包解压到单独的文件夹，双击 `DLSS Studio Update.exe`，选择包含原 `DLSS Studio.exe` 的目录。
+- 使用 v1.4.0 或更早的预览版，请保留原目录和素材，另装完整包。不同目录的数据相互独立。
 
-### 安装 Windows 预览版
+### 安装与首次使用
 
-1. 准备 Windows 10/11 x64、兼容的 NVIDIA RTX 显卡和驱动。安装程序和便携包均含 Python、FFmpeg、处理引擎和 NR 310.9.16.0。桌面窗口需要 Microsoft WebView2，缺少时可通过内置引导联网安装。Maxine 超分与补帧组件需另行配置。
-2. 打开工作台，在首页查看设备和推荐设置。可直接试用内置图片或短视频，点击开始增强，再用滑杆或并排视图对比。推荐参数需手动应用。
-3. 此后打开桌面版的“偏好设置”即可检查更新。确认安装后自动下载、校验、备份并重启。有备份时可在原位置回退。浏览器版提供发布页链接。
+1. 准备 Windows 10/11 x64、兼容的 NVIDIA RTX 30、40 或 50 系显卡及驱动。完整包包含 Python、FFmpeg、处理引擎和 NR 310.9.16.0。桌面版使用 Microsoft WebView2，缺少时可直接使用完整包内的微软离线安装程序。Maxine 超分与补帧组件需另行配置。
+2. 在首页查看设备、显存和可用编码，按需应用推荐设置。切换到图片或视频，点击“试用示例”导入本地样片，再开始处理。拖动分隔线或切换并排视图对比原片。
+3. 原地升级会保留素材、历史、预设、偏好及断点文件。请先完成运行中及暂停的任务。v1.5.0 改用静态链接的处理引擎，旧断点和预测缓存可能需要重算。要恢复更新前的版本，在桌面版“偏好设置”中点击“回退”。请保留原目录及其中的 `updates` 文件夹。
 
-原地更新保留本地素材、历史、断点文件、预设和偏好。请先完成运行中的任务，保留原目录和原片。新建安装目录会使用独立的数据，浏览器和桌面窗口各自记录偏好。若升级中断，关闭工作台并重新运行同一更新包。
+Windows 可执行文件尚未做代码签名，可能显示未知发布者。请从本项目发布页下载并核对同名 `.sha256` 文件。GitHub 自动生成的 Source code 仅供开发使用。
 
-安装程序与应用未做代码签名，Windows 可能显示未知发布者。请从本项目发布页下载并核对同名 `.sha256` 文件。GitHub 自动生成的 Source code 仅供开发使用。
-
-[预览版全部附件](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.14) · [正式版 v1.4.0](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.4.0) · [右方布局](docs/desktop.png) · [下方布局](docs/desktop-light.png) · [界面验收记录](design-qa.md)
+[正式版全部附件](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0) · [使用说明](使用说明.md) · [右方布局](docs/desktop.png) · [下方布局](docs/desktop-light.png) · [界面验收记录](design-qa.md)
 
 ## 使用 NVIDIA 超分和补帧
 
@@ -189,14 +189,14 @@ preview.2 修复了以下问题：
 
 ## 获取与运行
 
-当前预览版提供安装程序、完整便携包与小型更新包。以下为正式版 v1.4.0 的历史附件。
+v1.5.0 提供安装程序、完整便携包与小型更新包。以下为 v1.4.0 的历史附件。
 
 - [`DLSS-Studio-Windows-x64.zip`](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.4.0/DLSS-Studio-Windows-x64.zip)：包含 310.9.16.0 运行库的 v1.4.0 便携环境，不含预览版的超分或补帧入口。
 - [`DLSS-Studio-Windows-x64.zip.sha256`](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.4.0/DLSS-Studio-Windows-x64.zip.sha256)：ZIP SHA-256，见附件校验文件。
 
 本次没有模型增量包。旧版应用增量工具不替换模型 DLL，不能用旧应用增量包完成本次升级。GitHub 自动生成的 Source code 压缩包只有源码，不含可直接运行的完整环境。
 
-将完整包解压到可写目录，双击 `DLSS Studio.exe`。Python 与依赖已内置；独立窗口需要 Microsoft WebView2，缺少时可选择通过微软引导组件联网安装。不要在 ZIP 内直接运行或单独移动 EXE。
+将完整包解压到可写目录，双击 `DLSS Studio.exe`。Python 与依赖已内置；独立窗口需要 Microsoft WebView2，v1.5.0 完整包已附带微软离线安装程序。不要在 ZIP 内直接运行或单独移动 EXE。
 
 窗口右上角“浏览器”打开当前实例的实际地址，通常为 `http://127.0.0.1:7860/`。7860 被占用时，EXE 在 7860–7959 选择可用端口。服务只监听 `127.0.0.1`。外部浏览器与独立窗口各自保存工作台，共用处理服务；请保持 EXE 开启或最小化，关闭时会停止它启动的服务。手动 `start-web.bat` 默认使用 7860，优先复用同一目录的服务，端口被其他程序或另一工作台占用时自动避让。关闭桌面窗口时，任务忙碌或状态未知都会要求确认。
 
@@ -313,7 +313,7 @@ Copy-Item source/out/engine-build.json app/out/engine-build.json
 
 [本地迭代说明](docs/workbench-iteration.md)包含索引恢复、键盘操作、升级恢复及无头测试方法。
 
-构建脚本拒绝覆盖非空暂存目录；已有目录请换新路径。打包会获取固定 WebView2 SDK 并验证微软引导安装器签名。上述命令是构建说明，不代表本次运行库已通过运行测试。历史测试媒体与大型验证输出不进入发行 ZIP。
+构建脚本拒绝覆盖非空暂存目录；已有目录请换新路径。打包会获取固定 WebView2 SDK 并验证微软离线安装程序的签名。上述命令是构建说明，不代表本次运行库已通过运行测试。历史测试媒体与大型验证输出不进入发行 ZIP。
 
 ## 历史验证与限制
 

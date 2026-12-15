@@ -36,7 +36,7 @@
     $('#guide-driver').textContent=hardware?.driver_version||'未读取到版本';
     const component={rtx30:'30 系组件',rtx40:'40 系组件',rtx50:'50 系组件'}[hardware?.profile];
     $('#guide-runtime').textContent=(component?component+' · ':'')+(hardware?.message||'正在检测本机环境…');
-    $('#guide-encoders').textContent=encoders.length?encoders.join(' / ')+' · NVENC':'未检测到 NVENC，视频将使用 CPU 编码';
+    $('#guide-encoders').textContent=encoders.length?encoders.join(' / ')+' · NVENC':hardware?.ready?'未检测到 NVENC，视频将使用 CPU 编码':'未检测到 NVENC。CPU 编码无法代替 RTX 增强。';
     const warning=options.storage_warning||(!sessionReady?'正在连接处理服务…':
       !plan?'请确认系统使用 RTX 30、40 或 50 系显卡，并检查 NVIDIA 驱动及完整安装包。':
       locked()?'请在当前任务完成后应用推荐设置。':'');

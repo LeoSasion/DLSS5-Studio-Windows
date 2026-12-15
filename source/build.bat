@@ -47,8 +47,8 @@ if /i "%CFG%"=="debug" (
     set "OPT=/Od /Zi /MDd /D_DEBUG"
     set "NGXLIB=%ROOT%third_party\nvngx\lib\nvsdk_ngx_d_dbg.lib"
 ) else (
-    set "OPT=/O2 /MD /DNDEBUG"
-    set "NGXLIB=%ROOT%third_party\nvngx\lib\nvsdk_ngx_d.lib"
+    set "OPT=/O2 /MT /DNDEBUG"
+    set "NGXLIB=%ROOT%third_party\nvngx\lib\nvsdk_ngx_s.lib"
 )
 
 if not exist "!NGXLIB!" (

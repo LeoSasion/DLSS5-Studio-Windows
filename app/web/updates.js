@@ -26,7 +26,7 @@
     root.append(item);
     return item;
   }
-  let offered=false, current='工作台版本';
+  let offered='', current='工作台版本';
   const download=button('发布页',()=>bridge.postMessage('update-downloads'));
   const back=button('回退',()=>request('rollback'));
   const check=button('检查更新',()=>request(offered?'install':'check'));
@@ -44,17 +44,17 @@
     if(type!=='studio-update')return;
     check.disabled=back.disabled=false;
     if(result.error){
-      offered=false; check.textContent='重新检查'; download.hidden=false;
+      offered=''; check.textContent='重新检查'; download.hidden=false;
       show('更新未完成');
-      if(action!=='status')window.alert(result.error+'\n可在发布页下载完整包。');
+      if(action!=='status')window.alert(result.error.includes('发布页')?result.error:result.error+'\n可在发布页下载完整包。');
       return;
     }
     if(action==='status'){
       current=result.current;back.hidden=!result.rollback;show(current);
     }else if(action==='cancel'){
-      show(current);
+      show(offered||current);
     }else if(action==='check'){
-      offered=result.available&&!result.manual;
+      offered=result.available&&!result.manual?result.version:'';
       download.hidden=!result.manual;
       check.textContent=offered?'安装更新':'检查更新';
       show(result.available?(result.manual?'请下载完整包':result.version):current+' · 已是最新');

@@ -30,7 +30,7 @@
 
 本项目并非 NVIDIA 官方产品。MIT 许可不授予第三方商标权。
 
-- **Microsoft WebView2**：SDK 与运行时引导组件遵循微软各自的适用许可；便携包保留 `licenses/WebView2-LICENSE.txt` 和 `licenses/WebView2-NOTICE.txt`，不纳入本项目 MIT 授权。
+- **Microsoft WebView2**：SDK 与 [Evergreen 独立安装程序](https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution) 遵循微软各自的适用许可。便携包保留 `licenses/WebView2-LICENSE.txt` 和 `licenses/WebView2-NOTICE.txt`，不纳入本项目 MIT 授权。
 
 ## 自动显卡适配
 

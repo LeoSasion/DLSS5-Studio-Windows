@@ -50,6 +50,15 @@ class Updates(unittest.TestCase):
             "name": self.url.split("/")[-1], "browser_download_url": self.url,
             "digest": "sha256:" + hashlib.sha256(data).hexdigest(), "size": len(data)}]}
 
+    def test_offline_and_rate_limits_identify_the_next_step(self):
+        url = "https://api.github.com/"
+        for failure, expected in [(update.urllib.error.URLError("offline"), "检查网络"),
+                                  (TimeoutError(), "检查网络"),
+                                  (update.urllib.error.HTTPError(url, 429, "limit", {}, None), "稍后")]:
+            with mock.patch.object(update.urllib.request, "urlopen", side_effect=failure):
+                with self.assertRaisesRegex(ValueError, expected):
+                    update.get(url, 1024)
+
     def test_version_and_source(self):
         self.assertGreater(update.rank("v1.5.0"), update.rank(self.new))
         self.assertGreater(update.rank(self.new), update.rank("v1.5.0-preview.9"))

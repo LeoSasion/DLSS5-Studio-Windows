@@ -55,6 +55,36 @@ class RuntimeIdentityTests(unittest.TestCase):
             mapping.write_bytes(b"")
             self.assertFalse(identity.models()["stable"])
 
+    def test_driver_ota_rewrites_do_not_retire_the_installed_models(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("runtime_identity.time.sleep"):
+            root = Path(tmp)
+            models = root / "models"
+            tables = [models / path for path in sorted(OTA_CONFIGS)]
+            for table in tables:
+                table.parent.mkdir(parents=True, exist_ok=True)
+                table.write_bytes(b"active")
+            identity = RuntimeIdentity(root, [], [models])
+            original = identity.models()
+            self.assertTrue(original["stable"])
+            for i in (0, 1):
+                tables[i].write_bytes(b"")
+                tables[1-i].write_bytes(b"refreshed")
+                self.assertEqual(original, identity.models())
+            with patch.object(identity, "file", return_value={"unavailable": True}):
+                self.assertFalse(identity.models()["stable"])
+            tables[0].unlink()
+            self.assertNotEqual(original["digest"], identity.models()["digest"])
+            tables[0].write_bytes(b"")
+            # The same relative path inside the application is not driver metadata.
+            self.assertFalse(RuntimeIdentity(root, [], [root / "absent", models]).models()["stable"])
+            mapping = tables[0].with_name("nvngx_mapping.json")
+            mapping.write_bytes(b'{"model": 1}')
+            first = identity.models()
+            mapping.write_bytes(b'{"model": 2}')
+            self.assertNotEqual(first["digest"], identity.models()["digest"])
+            (models / "weights.bin").write_bytes(b"")
+            self.assertFalse(identity.models()["stable"])
+
     def test_post_only_selects_verified_frames_when_two_ota_files_alternate(self):
         a, b = sorted(OTA_CONFIGS)
         known = lambda name: {"name": name,"bytes": 4,"sha256": name}

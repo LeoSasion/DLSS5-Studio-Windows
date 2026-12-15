@@ -158,6 +158,15 @@ class RuntimeIdentity:
                                     pass
                             else:
                                 value = self.file(file)
+                                # These two NGX OTA tables advertise updates and are
+                                # repeatedly truncated even while the installed models
+                                # stay identical. Track presence and readability, not
+                                # their contents. Keep hashing mappings, weights, local
+                                # configs, renderer and driver binaries in full.
+                                if (index == 0 and file.relative_to(path).as_posix() in OTA_CONFIGS
+                                        and value.get("sha256")):
+                                    value = {"ota_metadata": True}
+                                    break
                                 if value.get("bytes", 0) > 0:
                                     break
                             if attempt < 14:

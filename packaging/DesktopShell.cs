@@ -121,6 +121,8 @@ internal sealed class DesktopShell : Form {
     readonly CancellationTokenSource startup = new CancellationTokenSource();
     readonly TableLayoutPanel loading = new TableLayoutPanel();
     readonly Label message = new Label();
+    readonly Button openLogs = new Button {Text="打开日志文件夹",Visible=false,AutoSize=true,
+        Anchor=AnchorStyles.None,Margin=new Padding(0,0,0,42),Padding=new Padding(12,5,12,5)};
     readonly ToolTip captionTips = new ToolTip();
     readonly CaptionButton loadingMaximize = new CaptionButton("maximize");
     readonly bool smoke;
@@ -142,6 +144,12 @@ internal sealed class DesktopShell : Form {
         message.Text="DLSS Studio\n\n正在准备工作台…";message.ForeColor=Color.White;
         message.Dock=DockStyle.Fill;message.TextAlign=ContentAlignment.MiddleCenter;
         message.Font=new Font(Font.FontFamily,19);message.Margin=Padding.Empty;loading.Controls.Add(message,0,1);
+        loading.RowCount=3;loading.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        loading.Controls.Add(openLogs,0,2);
+        openLogs.Click+=(s,e)=>{
+            try { Process.Start(new ProcessStartInfo(service.LogDir){UseShellExecute=true}); }
+            catch(Exception ex){MessageBox.Show(this,ex.Message,"无法打开日志文件夹");}
+        };
         var caption=new FlowLayoutPanel{Dock=DockStyle.Fill,Margin=Padding.Empty,Height=40,FlowDirection=FlowDirection.RightToLeft,BackColor=BackColor};
         var close=new CaptionButton("close");
         var minimize=new CaptionButton("minimize");
@@ -151,6 +159,14 @@ internal sealed class DesktopShell : Form {
         caption.Controls.Add(close);caption.Controls.Add(loadingMaximize);caption.Controls.Add(minimize);loading.Controls.Add(caption,0,0);
         caption.MouseDown+=(s,e)=>{if(e.Button==MouseButtons.Left)DragWindow();};
         Resize+=(s,e)=>UpdateWindowState();
+        Load+=(s,e)=>{
+            // The system maximum may extend outside the work area on small screens.
+            var area=Screen.FromControl(this).WorkingArea;
+            var available=new Size(Math.Max(1,area.Width-16),Math.Max(1,area.Height-16));
+            MinimumSize=new Size(Math.Min(MinimumSize.Width,available.Width),Math.Min(MinimumSize.Height,available.Height));
+            int w=Math.Min(Width,available.Width),h=Math.Min(Height,available.Height);
+            Bounds=new Rectangle(area.Left+(area.Width-w)/2,area.Top+(area.Height-h)/2,w,h);
+        };
         Shown+=async(s,e)=>{
             if(smoke){
                 using(var snapshot=new Bitmap(loading.Width,loading.Height)){
@@ -171,13 +187,22 @@ internal sealed class DesktopShell : Form {
             catch(WebView2RuntimeNotFoundException) { missingRuntime=true; }
             if(missingRuntime) {
                 if(smoke)throw new InvalidOperationException("WebView2 Runtime not installed");
-                var choice=MessageBox.Show(this,"独立窗口需要 Microsoft WebView2。现在安装此组件？首次安装需要联网。","安装浏览器组件",MessageBoxButtons.YesNo,MessageBoxIcon.Information);
+                var installer=Path.Combine(service.Root,"components","MicrosoftEdgeWebView2RuntimeInstallerX64.exe");
+                bool offline=File.Exists(installer);
+                // An in-place upgrade from a preview still has the online bootstrapper.
+                if(!offline)installer=Path.Combine(service.Root,"components","MicrosoftEdgeWebview2Setup.exe");
+                var choice=MessageBox.Show(this,"独立窗口需要 Microsoft WebView2。"+(offline?"现在使用随附的离线安装包安装吗？":"现在联网安装此组件吗？"),
+                    "安装浏览器组件",MessageBoxButtons.YesNo,MessageBoxIcon.Information);
                 if(choice!=DialogResult.Yes){allowClose=true;Close();return;}
-                message.Text="正在安装 WebView2…\n请保持网络连接";
-                var installer=Path.Combine(service.Root,"components","MicrosoftEdgeWebview2Setup.exe");
+                message.Text=offline?"正在安装 WebView2…\n正在使用本机安装包":"正在联网安装 WebView2…\n请保持网络连接";
                 using(var proc=Process.Start(new ProcessStartInfo(installer,"/silent /install"){UseShellExecute=false,CreateNoWindow=true})) {
-                    await Task.Run(()=>proc.WaitForExit());
-                    if(proc.ExitCode!=0)throw new IOException("WebView2 安装未完成，请检查网络后重试。");
+                    var watch=Stopwatch.StartNew();
+                    while(!proc.HasExited){
+                        await Task.Delay(500,startup.Token);
+                        if(watch.Elapsed.TotalSeconds>=20)
+                            message.Text="正在安装 WebView2…  "+(int)watch.Elapsed.TotalSeconds+" 秒\n可关闭窗口，安装将在后台继续。";
+                    }
+                    if(proc.ExitCode!=0)throw new IOException("WebView2 安装未完成（退出码 "+proc.ExitCode+"）。\n请使用完整包的 components 目录中的安装程序重试。");
                 }
             }
             startup.Token.ThrowIfCancellationRequested();
@@ -252,7 +277,11 @@ internal sealed class DesktopShell : Form {
             service.Stop();
             try{Directory.CreateDirectory(service.LogDir);File.AppendAllText(Path.Combine(service.LogDir,"desktop.log"),DateTime.Now+" "+ex+Environment.NewLine);}catch{}
             if(smoke){File.WriteAllText(Path.Combine(service.Root,"desktop-smoke-result.txt"),ex.ToString());allowClose=true;Close();}
-            else message.Text="无法打开工作台\n\n"+ex.Message+"\n\n详情见 logs/desktop.log";
+            else {
+                message.Text="无法打开工作台\n\n"+ex.Message;
+                openLogs.Visible=Directory.Exists(service.LogDir);
+                loading.Show();loading.BringToFront();
+            }
         } finally { starting=false; }
     }
     bool OwnOrigin(string value){Uri uri;return Uri.TryCreate(value,UriKind.Absolute,out uri)&&uri.Scheme=="http"&&uri.Host=="127.0.0.1"&&uri.Port==service.Port;}

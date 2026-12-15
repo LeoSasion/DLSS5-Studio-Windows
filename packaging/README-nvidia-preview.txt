@@ -1,8 +1,8 @@
-DLSS Studio v1.5.0-preview.14 — 安装与使用（Windows x64）
+DLSS Studio v1.5.0 — 安装与使用（Windows x64）
 
-双击 DLSS Studio.exe 打开工作台。首次使用可在首页查看设备、应用推荐设置，再点击示例试用图片或视频。完整包内置 Python、FFmpeg 和 NR 310.9.16.0。需要 Windows 10/11 x64、兼容的 NVIDIA RTX 显卡及驱动。缺少 WebView2 时，可通过内置引导联网安装。
+双击 DLSS Studio.exe 打开工作台。首次使用可在首页查看设备、应用推荐设置，再点击示例试用图片或视频。完整包内置 Python、FFmpeg 和 NR 310.9.16.0。需要 Windows 10/11 x64、兼容的 NVIDIA RTX 30、40 或 50 系显卡及驱动。缺少 WebView2 时，确认使用包内的微软离线安装程序即可。
 
-在桌面版的偏好设置里检查更新。关闭正在运行的任务后，确认安装即可自动下载、校验、备份并重启。原地更新保留素材、历史、预设和断点文件。有更新备份时可以回退。请勿移动单个程序文件或清理 updates 目录。
+在桌面版的偏好设置里检查更新。等待运行中的任务完成后，确认安装即可自动下载、校验、备份并重启。原地更新保留素材、历史、预设和断点文件。有更新备份时可以回退。请勿移动单个程序文件或清理 updates 目录。
 
 在“画面风格”旁打开“多层配方”，直接套用或逐层调整。可为每层独立选择模型、推理比例、风格、色调与融合。命名后应用即可保存到“我的设置”。模型为运行库偏好，B 和 C 可能输出相同画面。原尺寸多层视频可自动在显存中传递，减少临时文件。短片可复用逐层缓存，显存不足、改变输出尺寸或开启字幕保护等情况会改用逐层处理。串联时光流可视化及暂停近似预览不可用。
 
@@ -32,5 +32,5 @@ Maxine VSR/VFG 和 FRUC 不随本 ZIP 分发。启用 Maxine 时，请先退出�
 
 RTX 40/50 的补帧方案是 Maxine VFG；在 RTX PRO 6000 Blackwell 上验证了短样片，RTX 40 尚未实机验证；未进行长片压力测试。RTX 30 的 FRUC 仍是开发预览，需 NVIDIA Optical Flow SDK 5.0.7，尚未实机验证；不要将它视为已交付的补帧功能。
 
-发布页：https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.14
+发布页：https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0
 准备方法：https://github.com/LeoSasion/DLSS5-Studio-Windows#使用-nvidia-超分和补帧

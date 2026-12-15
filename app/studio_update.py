@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -30,10 +31,17 @@ def rank(tag):
 
 def get(url, limit):
     request = urllib.request.Request(url, headers={"User-Agent": "DLSS-Studio-Windows"})
-    with urllib.request.urlopen(request, timeout=30) as stream:
-        if not stream.url.startswith("https://"):
-            raise ValueError("更新连接不安全。")
-        data = stream.read(limit + 1)
+    try:
+        with urllib.request.urlopen(request, timeout=30) as stream:
+            if not stream.url.startswith("https://"):
+                raise ValueError("更新连接不安全。")
+            data = stream.read(limit + 1)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (403, 429):
+            raise ValueError("GitHub 暂时限制了请求，请稍后再检查更新。") from exc
+        raise ValueError(f"GitHub 暂时无法提供更新（HTTP {exc.code}），请稍后重试。") from exc
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+        raise ValueError("无法连接 GitHub。请检查网络后重试，或从发布页获取离线更新包。") from exc
     if len(data) > limit:
         raise ValueError("更新文件超过大小限制，请下载完整包。")
     return data

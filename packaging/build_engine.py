@@ -54,7 +54,7 @@ def main():
     build.mkdir(parents=True, exist_ok=True)
     includes = [source / p for p in ("third_party/nvngx/include", "third_party/stb",
                                      "third_party/nvof", "src", "forwarder")]
-    flags = ["/nologo", "/std:c++17", "/EHsc", "/W3", "/O2", "/MD", "/DNDEBUG",
+    flags = ["/nologo", "/std:c++17", "/EHsc", "/W3", "/O2", "/MT", "/DNDEBUG",
              "/utf-8", "/D_CRT_SECURE_NO_WARNINGS"]
     if args.rtx_video_sdk:
         sdk = args.rtx_video_sdk.resolve()
@@ -77,7 +77,7 @@ def main():
     include_flags = ["/I" + str(path) for path in includes]
     shared = [source / "src" / (name + ".cpp") for name in (
         "common", "image", "gpu", "dlss", "cli", "pipeline", "nr", "optflow", "optflow_nvof", "nr_gpu_post", "vsr", "slprobe")]
-    ngx = workspace / "source/third_party/nvngx/lib/nvsdk_ngx_d.lib"
+    ngx = workspace / "source/third_party/nvngx/lib/nvsdk_ngx_s.lib"
     if not ngx.is_file():
         raise RuntimeError("缺少 NVIDIA NGX import library。先运行 packaging/bootstrap_compiler.py。")
     ngx_sha = sha(ngx)
@@ -97,6 +97,12 @@ def main():
                    extra=["/LD"], link=["kernel32.lib"])
     if args.rtx_video_sdk:
         shutil.copy2(runtime, out / "nvngx_vsr.dll")
+    # A dev machine often has the VC redistributable, a fresh Windows install may not.
+    for name in ("video2dlssnr.exe", "nvngx.dll_dlssnr.dll"):
+        imports = subprocess.check_output([str(Path(compiler).with_name("dumpbin.exe")), "/dependents",
+                                           str(out / name)], env=env).lower()
+        if any(prefix in imports for prefix in (b"vcruntime", b"msvcp14", b"concrt14")):
+            raise RuntimeError(name + " 仍依赖外部 Visual C++ 运行库。")
     if args.tests:
         scene_test = source / "tests/scene_history_tests.cpp"
         if scene_test.is_file():

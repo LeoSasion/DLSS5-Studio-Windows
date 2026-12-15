@@ -60,7 +60,10 @@ function glass(enabled,persist=true){
 $('#glass-toggle').addEventListener('click',()=>glass(document.documentElement.dataset.glass!=='on'));
 glass(document.documentElement.dataset.glass==='on');
 
-function status(text,kind=''){ $('#status-text').textContent=text;$('.status-dot').className=`status-dot ${kind}`; }
+function status(text,kind=''){
+  if(text==='就绪'&&state.hardware&&!state.hardware.ready)text='仅可预览 · 需要兼容的 RTX 显卡';
+  $('#status-text').textContent=text;$('.status-dot').className=`status-dot ${kind}`;
+}
 function fitStage(){
   if(!state.sourceWidth||!state.sourceHeight)return;
   if(state.mode==='video'){videoPlayer.fit();return}

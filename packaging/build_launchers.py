@@ -10,15 +10,17 @@ def build_launchers(package, root, *, cache=None):
     cache = cache if cache is not None else root / "packaging/cache"
     cache.mkdir(parents=True, exist_ok=True)
     sdk_zip = cache / f"microsoft.web.webview2.{VERSION}.nupkg"
-    setup = cache / "MicrosoftEdgeWebview2Setup.exe"
+    setup = cache / "MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
     urls = {
         sdk_zip: f"https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/{VERSION}/microsoft.web.webview2.{VERSION}.nupkg",
-        setup: "https://go.microsoft.com/fwlink/p/?LinkId=2124703",
+        setup: "https://go.microsoft.com/fwlink/?linkid=2124701",
     }
     for file, url in urls.items():
         if not file.exists():
-            subprocess.run(["curl.exe", "-L", "--fail", "--retry", "2", "--output", str(file), url], check=True)
-    # Validate the bootstrapper's vendor signature without executing the installer.
+            partial = file.with_suffix(file.suffix + ".part")
+            subprocess.run(["curl.exe", "-L", "--fail", "--retry", "2", "--output", str(partial), url], check=True)
+            partial.replace(file)
+    # Validate the offline runtime's vendor signature without executing the installer.
     # Pass the file via an environment variable to avoid shell quoting of file paths.
     import os
     env = os.environ.copy()

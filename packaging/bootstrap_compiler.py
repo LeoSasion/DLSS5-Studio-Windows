@@ -74,10 +74,10 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
         records = list(pool.map(fetch, packages))
     (CACHE / "download-manifest.json").write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
-    ngx = ROOT / "source/third_party/nvngx/lib/nvsdk_ngx_d.lib"
-    sha = "bc43df9ec032004fde681d3e3afd01cde239e03a0125b822e88674c84287f99c"
+    ngx = ROOT / "source/third_party/nvngx/lib/nvsdk_ngx_s.lib"
+    sha = "7b9a5239c1145af5f645ab472aa066f9ea79db36ac819562312aae69d65f3765"
     if not ngx.exists() or hashlib.sha256(ngx.read_bytes()).hexdigest() != sha:
-        data = read_url("https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib")
+        data = read_url("https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/lib/Windows_x86_64/x64/nvsdk_ngx_s.lib")
         if hashlib.sha256(data).hexdigest() != sha:
             raise ValueError("NVIDIA NGX library hash mismatch")
         ngx.parent.mkdir(parents=True, exist_ok=True)

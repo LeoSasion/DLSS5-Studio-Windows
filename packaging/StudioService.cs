@@ -109,7 +109,7 @@ internal sealed class StudioService : IDisposable {
             process.BeginOutputReadLine(); process.BeginErrorReadLine();
             for(int i=0;i<120;i++) {
                 cancellation.ThrowIfCancellationRequested();
-                if(process.HasExited) throw new IOException("服务启动失败（退出码 "+process.ExitCode+"）。请点击“查看日志”。");
+                if(process.HasExited) throw new IOException("服务启动失败（退出码 "+process.ExitCode+"）。请查看 desktop-server.log 后重试。");
                 if(await Task.Run(()=>Ready())) {
                     File.WriteAllText(Path.Combine(LogDir,InstanceFile),new JavaScriptSerializer().Serialize(new {port=Port,instance=Identity}),Encoding.UTF8);
                     return;
