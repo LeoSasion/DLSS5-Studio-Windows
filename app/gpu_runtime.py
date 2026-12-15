@@ -124,6 +124,7 @@ class Selection:
     dll_dir: Path
     sha256: str
     nr_preset: int = 0
+    vram_mb: int | None = None
 
     def args(self):
         return ['--adapter', str(self.adapter), '--dll-dir', str(self.dll_dir), '--nr-sr-preset', 'default']
@@ -171,7 +172,8 @@ class GpuRuntime:
             nr_preset = info.get('default_nr_preset', 0)
             if type(nr_preset) is not int or nr_preset not in (0, 1, 2):
                 raise RuntimeError('DLSS 5 组件默认网络配置无效。')
-            self.selection = Selection(adapter['index'], adapter['name'], adapter['luid'], profile, dll.parent, info['sha256'], nr_preset)
+            self.selection = Selection(adapter['index'], adapter['name'], adapter['luid'], profile, dll.parent, info['sha256'],
+                                       nr_preset, adapter.get('vram_mb'))
             self.error = None
         except (OSError, ValueError, KeyError, RuntimeError) as exc:
             self.selection = None
@@ -210,6 +212,7 @@ class GpuRuntime:
             return {'model': 'DLSS 5', 'ready': bool(selected),
                     'gpu_name': selected.name if selected else None,
                     'profile': selected.profile if selected else None,
+                    'vram_mb': selected.vram_mb if selected else None,
                     'runtime_digest': identity.get('digest') if identity else None,
                     'driver_version': next((d.get('version') for d in identity.get('driver', []) if d.get('version')), None) if identity else None,
                     'capabilities': {**self.identities.capabilities(), 'continuous_validation': bool(identity and identity.get('digest') in self.continuous_verified), 'identity_schema': 1},

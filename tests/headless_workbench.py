@@ -356,10 +356,47 @@ def exercise(page, url, out, results, root):
     assert not results["errors"], results["errors"]
 
 
+def first_run(page, url, out, report, root):
+    """Use bundled media and the device recommendation with a real GPU."""
+    page.goto(url, wait_until="load", timeout=45000)
+    expect(page.locator("#try-sample")).to_be_enabled(timeout=30000)
+    page.screenshot(path=out / "start.png")
+    for mode in ("image", "video"):
+        if mode == "video":
+            page.locator("[data-mode=video]").click()
+        with page.expect_response(lambda res: res.url == url + "/api/upload", timeout=30000) as uploaded:
+            page.locator("#try-sample").click()
+        assert uploaded.value.ok, uploaded.value.text()
+        expect(page.locator("#start-button")).to_be_enabled(timeout=30000)
+        page.locator("#preferences-button").click()
+        version = json.loads((root / "app/web/version.json").read_bytes())["version"]
+        expect(page.locator("#studio-updates")).to_contain_text(version)
+        page.locator("#preferences-guide").click()
+        report[mode + "_recommendation"] = page.locator("#device-guide").inner_text()
+        page.screenshot(path=out / (mode + "-guide.png"))
+        page.locator("#guide-apply").click()
+        count = page.evaluate("state.layers.length")
+        assert count in (1, 2)
+        if mode == "video":
+            report["codec"] = page.locator("#codec").input_value()
+        with page.expect_response(lambda res: res.url == url + "/api/jobs" and res.request.method == "POST") as accepted:
+            page.locator("#start-button").click()
+        assert accepted.value.ok, accepted.value.text()
+        job_id = accepted.value.json()["id"]
+        page.wait_for_function("id=>state.output?.id===id&&!state.busy", arg=job_id, timeout=120000)
+        job = page.request.get(url + "/api/jobs/" + job_id).json()
+        assert len(job["settings"]["layers"]) == count
+        report[mode] = job["metrics"]
+        assert job["metrics"]["nr_evaluated_frames"] >= count
+        page.screenshot(path=out / (mode + "-result.png"))
+    assert not report["errors"], report["errors"]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--first-run", action="store_true", help="Test the device guide and both built-in samples")
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -402,19 +439,20 @@ def main():
                 page.on("console", lambda message: report["errors"].append(message.text)
                         if message.type == "error" else None)
                 try:
-                    exercise(page, url, out, report, root)
+                    (first_run if args.first_run else exercise)(page, url, out, report, root)
                 except Exception:
                     page.screenshot(path=out / "failure.png", animations="disabled", timeout=5000)
                     raise
                 finally:
                     browser.close()
-            # Call the legacy handlers directly, without launching a Gradio UI.
-            legacy = subprocess.check_output(
-                [root / "runtime/python.exe", "-X", "utf8", "-B", Path(__file__).resolve().with_name("gradio_outputs.py")],
-                cwd=out, env=dict(env, GRADIO_ANALYTICS_ENABLED="False"), stderr=log,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=120)
-            report["gradio"] = json.loads(legacy.decode("utf8").splitlines()[-1])
-            assert report["gradio"]["hashes"] == [entry["sha256"] for entry in report["jobs"][-2:]]
+            if not args.first_run:
+                # Call the legacy handlers directly, without launching a Gradio UI.
+                legacy = subprocess.check_output(
+                    [root / "runtime/python.exe", "-X", "utf8", "-B", Path(__file__).resolve().with_name("gradio_outputs.py")],
+                    cwd=out, env=dict(env, GRADIO_ANALYTICS_ENABLED="False"), stderr=log,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=120)
+                report["gradio"] = json.loads(legacy.decode("utf8").splitlines()[-1])
+                assert report["gradio"]["hashes"] == [entry["sha256"] for entry in report["jobs"][-2:]]
             report["passed"] = True
         finally:
             if service.poll() is None:

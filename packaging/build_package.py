@@ -138,6 +138,16 @@ result = subprocess.run([str(app / "out/ffmpeg.exe"), "-L"], capture_output=True
 from build_launchers import build_launchers
 build_launchers(PACKAGE, ROOT, cache=CACHE)
 (PACKAGE / "启动工作台.bat").write_bytes('@echo off\r\ncd /d "%~dp0"\r\nstart "" "DLSS Studio.exe"\r\n'.encode("ascii"))
+# The small update can only be applied when the unchanged runtime matches.
+import sys
+sys.path.insert(0, str(ROOT / "app"))
+from studio_update import REQUIRED, VERSION
+version_path = PACKAGE / VERSION
+metadata = json.loads(version_path.read_bytes())
+components = json.loads((app / "dlss5-components.json").read_bytes())
+required = set(REQUIRED) | {"app/" + v["path"] for v in components["profiles"].values()}
+metadata["requires"] = {name: hashlib.sha256((PACKAGE / name).read_bytes()).hexdigest() for name in sorted(required)}
+version_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 manifest = {}
 for file in sorted(PACKAGE.rglob("*")):
     if file.is_file():

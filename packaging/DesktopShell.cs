@@ -213,6 +213,12 @@ internal sealed class DesktopShell : Form {
                     try { Process.Start(new ProcessStartInfo(service.Url){UseShellExecute=true}); }
                     catch(Exception ex){MessageBox.Show(this,ex.Message,"无法打开浏览器");}
                 }
+                else if(action=="update-status" || action=="update-check" || action=="update-install" || action=="update-rollback")
+                    UpdateApplication(action.Substring(7));
+                else if(action=="update-downloads") {
+                    try { Process.Start(new ProcessStartInfo("https://github.com/LeoSasion/DLSS5-Studio-Windows/releases"){UseShellExecute=true}); }
+                    catch(Exception ex){MessageBox.Show(this,ex.Message,"无法打开发布页");}
+                }
                 else if(action=="close")Close();
                 else if(action=="drag")DragWindow();
                 else if(action=="maximize")ToggleMaximize();
@@ -250,6 +256,78 @@ internal sealed class DesktopShell : Form {
         } finally { starting=false; }
     }
     bool OwnOrigin(string value){Uri uri;return Uri.TryCreate(value,UriKind.Absolute,out uri)&&uri.Scheme=="http"&&uri.Host=="127.0.0.1"&&uri.Port==service.Port;}
+    bool updating;
+    string offeredVersion;
+    ProcessStartInfo Updater(string args, bool detached){
+        return new ProcessStartInfo(Path.Combine(service.Root,detached?"runtime/pythonw.exe":"runtime/python.exe"),
+            "-X utf8 -B \""+Path.Combine(service.AppDir,"studio_update.py")+"\" "+args){
+            WorkingDirectory=service.Root,UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=!detached
+        };
+    }
+    class UpdateResult {
+        public string current { get;set; }
+        public string version { get;set; }
+        public string sha { get;set; }
+        public string error { get;set; }
+        public bool available { get;set; }
+        public bool manual { get;set; }
+        public bool rollback { get;set; }
+    }
+    UpdateResult RunUpdater(string command){
+        using(var child=Process.Start(Updater(command,false))){
+            if(!child.WaitForExit(150000)){child.Kill();throw new TimeoutException("检查或下载超时，请稍后再试。");}
+            var result=new JavaScriptSerializer().Deserialize<UpdateResult>(child.StandardOutput.ReadToEnd());
+            if(result==null)throw new IOException("无法读取更新信息。");
+            if(!String.IsNullOrEmpty(result.error))throw new IOException(result.error);
+            if(child.ExitCode!=0)throw new IOException("更新检查未完成。");
+            return result;
+        }
+    }
+    void SendUpdate(string action,UpdateResult result){
+        if(!IsDisposed && !closing && web.CoreWebView2!=null)
+            web.CoreWebView2.PostWebMessageAsJson(new JavaScriptSerializer().Serialize(new {type="studio-update",action=action,result=result}));
+    }
+    async void UpdateApplication(string action){
+        if(closing || updating)return;
+        updating=true;
+        try{
+            if(action=="status" || action=="check"){
+                var result=await Task.Run(()=>RunUpdater(action));
+                if(action=="check")offeredVersion=result.available && !result.manual ? result.version : null;
+                SendUpdate(action,result);
+                return;
+            }
+            bool install=action=="install";
+            if(install && !System.Text.RegularExpressions.Regex.IsMatch(offeredVersion??"",@"\Av\d{1,5}\.\d{1,5}\.\d{1,5}(-preview\.\d{1,5})?\z"))
+                throw new IOException("请先检查更新。");
+            if(await Task.Run(()=>service.Busy())!=false)throw new IOException("请等待任务完成后再试。");
+            if(closing || IsDisposed)return;
+            string prompt=install?"下载并安装 "+offeredVersion+"？":"回退到上一次更新前的版本？";
+            if(MessageBox.Show(this,prompt+"\n工作台将自动重启。素材、设置和历史记录会保留。","DLSS Studio",
+                MessageBoxButtons.OKCancel,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.OK){
+                SendUpdate("cancel",new UpdateResult());return;
+            }
+            string token="rollback";
+            if(install){
+                token=(await Task.Run(()=>RunUpdater("prepare "+offeredVersion))).sha;
+                if(!System.Text.RegularExpressions.Regex.IsMatch(token??"","^[0-9a-f]{64}$"))throw new IOException("更新摘要无效。");
+            }
+            if(closing || IsDisposed)return;
+            if(await Task.Run(()=>service.Busy())!=false)throw new IOException("正在处理任务，本次未重启。");
+            if(closing || IsDisposed)return;
+            using(var helper=Process.Start(Updater("finish "+Process.GetCurrentProcess().Id+" "+token+" "+offeredVersion,true))){
+                if(helper==null)throw new IOException("无法启动更新程序。");
+            }
+            closing=true;
+            message.Text="正在关闭工作台，完成后将自动重启…";
+            loading.Show();loading.BringToFront();
+            await Task.Run((Action)service.Stop);
+            allowClose=true;
+            Close();
+        }catch(Exception ex){
+            SendUpdate(action,new UpdateResult{error=ex.Message});
+        }finally{updating=false;}
+    }
     void EnableDesktopTransparency(){
         // Keep per-pixel WebView alpha, including shadows, instead of removing a key color.
         var region=CreateRectRgn(0,0,-1,-1);

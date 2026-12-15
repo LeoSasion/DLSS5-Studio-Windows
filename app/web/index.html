@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN" data-theme="dark" data-dock="right">
-<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark light"><title>DLSS Studio · 影像增强</title><link rel="icon" href="/assets/robot.ico" sizes="16x16 20x20 24x24 32x32 40x40 48x48 64x64 96x96"><link rel="stylesheet" href="/studio.css"><script>if(window.__DLSS_DESKTOP__)document.documentElement.classList.add('desktop-shell');try{if(localStorage.getItem('dlss-dock')==='bottom')document.documentElement.dataset.dock='bottom';document.documentElement.dataset.theme=localStorage.getItem('dlss-theme')||'dark';document.documentElement.dataset.glass=localStorage.getItem('dlss-glass')||'off'}catch{}</script><link rel="stylesheet" href="/dark-polish.css?v=edge-review-4"><link rel="stylesheet" href="/desktop-shell.css?v=panel-blur-4"><link rel="stylesheet" href="/workspace.css?v=preview-9"><link rel="stylesheet" href="/glass-mode.css?v=panel-blur-4"><link rel="stylesheet" href="/video-player.css?v=preview-9"><link rel="stylesheet" href="/workbench.css?v=preview-9"><link rel="stylesheet" href="/product.css?v=preview-9"><link rel="stylesheet" href="/enhancements.css?v=preview-9"><link rel="stylesheet" href="/layout.css?v=preview-9"><link rel="stylesheet" href="/finishing.css?v=preview-9"><link rel="stylesheet" href="/layers.css?v=preview-10"><link rel="stylesheet" href="/live-preview.css?v=preview-13"></head>
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark light"><title>DLSS Studio · 影像增强</title><link rel="icon" href="/assets/robot.ico" sizes="16x16 20x20 24x24 32x32 40x40 48x48 64x64 96x96"><link rel="stylesheet" href="/studio.css"><script>if(window.__DLSS_DESKTOP__)document.documentElement.classList.add('desktop-shell');try{if(localStorage.getItem('dlss-dock')==='bottom')document.documentElement.dataset.dock='bottom';document.documentElement.dataset.theme=localStorage.getItem('dlss-theme')||'dark';document.documentElement.dataset.glass=localStorage.getItem('dlss-glass')||'off'}catch{}</script><link rel="stylesheet" href="/dark-polish.css?v=edge-review-4"><link rel="stylesheet" href="/desktop-shell.css?v=panel-blur-4"><link rel="stylesheet" href="/workspace.css?v=preview-9"><link rel="stylesheet" href="/glass-mode.css?v=panel-blur-4"><link rel="stylesheet" href="/video-player.css?v=preview-9"><link rel="stylesheet" href="/workbench.css?v=preview-9"><link rel="stylesheet" href="/product.css?v=preview-9"><link rel="stylesheet" href="/enhancements.css?v=preview-9"><link rel="stylesheet" href="/layout.css?v=preview-9"><link rel="stylesheet" href="/finishing.css?v=preview-9"><link rel="stylesheet" href="/layers.css?v=preview-10"><link rel="stylesheet" href="/live-preview.css?v=preview-13"><link rel="stylesheet" href="/onboarding.css?v=preview-14"><link rel="stylesheet" href="/updates.css?v=preview-14"></head>
 <body>
 <div class="studio">
  <header class="topbar glass">
@@ -53,7 +53,13 @@
       <button id="video-mute" class="video-mute icon-button" type="button" aria-pressed="false" aria-label="静音" title="静音"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4 6 8H3v8h3l5 4Z"/><path class="sound-on" d="M15 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/><path class="sound-off" d="m16 9 5 6m0-6-5 6"/></svg></button>
      </div>
     </div>
-    <div class="empty-state" id="empty-state"><img class="icon" src="/assets/icons/upload-simple.svg" alt=""><h2>把图片拖到这里</h2><p>支持 PNG、JPG、WebP 等常见格式</p><button type="button" class="glass-button" id="empty-upload">选择图片</button></div>
+    <div class="empty-state" id="empty-state"><img class="icon" src="/assets/icons/upload-simple.svg" alt=""><h2>把图片拖到这里</h2><p>支持 PNG、JPG、WebP 等常见格式</p>
+     <div class="empty-actions">
+      <button type="button" class="glass-button" id="empty-upload">选择图片</button>
+      <button type="button" class="glass-button" id="try-sample" disabled>试用示例</button>
+     </div>
+     <button type="button" id="empty-guide" aria-haspopup="dialog" aria-controls="device-guide">查看设备与推荐设置</button>
+    </div>
     <div class="drop-overlay" id="drop-overlay" hidden><img class="icon" src="/assets/icons/upload-simple.svg" alt=""><span>松开以上传素材</span></div>
    </div>
   </section>
@@ -147,8 +153,27 @@
  <div class="glass-preference">面板透明效果<button type="button" id="glass-toggle" aria-label="面板透明效果" class="glass-button glass-toggle" aria-pressed="false" title="开启面板透明">玻璃</button></div>
  <label class="check-row preview-option" title="连续掉帧时，在本机生成低分辨率的结果预览。导出文件保持原规格。"><input type="checkbox" id="smooth-playback" checked>对比卡顿时自动切换流畅预览</label>
  <label class="check-row preview-option" title="对已生成画面即时模拟融合与保护，正式结果以重新处理为准"><input type="checkbox" id="quick-enabled" checked>暂停时即时预览融合与保护</label>
+ <div id="studio-updates"></div>
  <p id="preferences-warning" role="status" hidden>无法写入本地偏好，本次选择仅在当前窗口有效。</p>
- <form method="dialog"><button class="glass-button done">完成</button></form>
+ <form method="dialog"><button type="button" class="glass-button" id="preferences-guide" aria-haspopup="dialog" aria-controls="device-guide">设备与使用引导</button><button class="glass-button done">完成</button></form>
+</dialog>
+<dialog id="device-guide" aria-labelledby="guide-title">
+ <div class="dialog-heading">
+  <h2 id="guide-title">设备与使用引导</h2>
+  <button type="button" id="guide-close" class="icon-button" aria-label="关闭引导"><img class="icon" src="/assets/icons/x.svg" alt=""></button>
+ </div>
+ <dl>
+  <dt>显卡</dt><dd id="guide-gpu"></dd>
+  <dt>驱动版本</dt><dd id="guide-driver"></dd>
+  <dt>DLSS 5</dt><dd id="guide-runtime"></dd>
+  <dt>硬件编码</dt><dd id="guide-encoders"></dd>
+ </dl>
+ <h3 id="guide-recommendation"></h3>
+ <p id="guide-tip"></p>
+ <p id="guide-warning" role="status" hidden></p>
+ <div class="guide-actions">
+  <button type="button" class="glass-button" id="guide-apply">应用推荐设置</button>
+ </div>
 </dialog>
 <input type="file" id="file-input" accept="image/png,image/jpeg,image/webp,image/bmp,image/tiff" hidden>
  <input type="file" id="batch-files" multiple hidden>
@@ -199,9 +224,11 @@
   </div>
  </dialog>
  <dialog id="log-dialog"><div class="dialog-heading"><h2>处理日志</h2><button type="button" id="close-log" class="icon-button" aria-label="关闭日志"><img class="icon" src="/assets/icons/x.svg" alt=""></button></div><div class="diagnostic-actions"><button type="button" class="glass-button" id="continuous-self-test" title="生成本地短样片，实际执行连续视频增强并检查结果">连续视频自检</button><button type="button" class="glass-button" id="copy-diagnostics">复制诊断</button></div><pre id="job-log">尚未开始处理。</pre><p id="diagnostic-status" role="status"></p></dialog>
-<script src="/workbench-core.js?v=preview-13" defer></script><script src="/preview-zoom.js?v=preview-9" defer></script><script src="/video-player.js?v=preview-9" defer></script><script src="/studio.js?v=preview-11" defer></script><script src="/product.js?v=preview-11" defer></script><script src="/workspace.js?v=preview-9" defer></script>
+<script src="/workbench-core.js?v=preview-13" defer></script><script src="/preview-zoom.js?v=preview-9" defer></script><script src="/video-player.js?v=preview-9" defer></script><script src="/studio.js?v=preview-14" defer></script><script src="/product.js?v=preview-11" defer></script><script src="/workspace.js?v=preview-9" defer></script>
  <script src="/history.js?v=preview-11" defer></script><script src="/enhancements.js?v=preview-13" defer></script><script src="/layout.js?v=preview-9" defer></script>
 <script src="/finishing.js?v=preview-12" defer></script><script src="/quick-preview.js?v=preview-9" defer></script>
 <script src="/layers.js?v=preview-10" defer></script>
 <script src="/live-preview.js?v=preview-13" defer></script>
+<script src="/onboarding.js?v=preview-14" defer></script>
+<script src="/updates.js?v=preview-14" defer></script>
 <script src="/desktop-shell.js?v=panel-blur-4"></script></body></html>

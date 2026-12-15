@@ -139,6 +139,7 @@ function refreshControls(){
   $('#start-button span').textContent=state.busy?(state.jobKind==='frame'?'正在测试…':'正在处理…'):state.uploading?'正在上传…':'开始处理';
   if(typeof refreshProduct==='function')refreshProduct();
   window.StudioEnhancements?.refresh();
+  window.StudioGuide?.refresh();
 }
 function showAsset(){
   if(!StudioCore.belongs(state.output,state.asset))state.output=null;

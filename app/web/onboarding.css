@@ -1,0 +1,33 @@
+.empty-actions{display:flex;justify-content:center;gap:10px}
+.empty-actions .glass-button{min-width:104px;height:40px;padding:0 16px;font-size:14px}
+#empty-guide{margin:12px auto 0;padding:6px 10px;color:var(--muted);font-size:13px;background:none;border:none}
+#empty-guide:hover,#empty-guide:focus-visible{color:var(--active-text);text-decoration:underline;text-underline-offset:4px}
+#preferences-guide{height:36px;padding:0 14px;margin-right:auto;font-size:14px}
+#device-guide{width:min(460px,calc(100vw - 28px));color:var(--text);background:var(--surface);font-size:14px;line-height:1.6}
+#device-guide dl{margin:0;display:grid;grid-template-columns:auto minmax(0,1fr);gap:10px 16px;padding:0 0 18px;border-bottom:1px solid var(--line)}
+#device-guide dt,#device-guide p{color:var(--muted)}
+#device-guide dd{margin:0;overflow-wrap:anywhere}
+#device-guide h3{font-size:15px;font-weight:600;margin:18px 0 6px}
+#device-guide p{margin:0}
+#device-guide #guide-warning{margin-top:10px;color:var(--text)}
+.guide-actions{margin-top:20px;display:flex;justify-content:flex-end}
+#device-guide #guide-apply{height:38px;padding:0 16px;background:var(--primary);color:var(--on-primary);border:0;font-weight:600}
+#device-guide #guide-apply:disabled{display:none}
+@media(max-height:540px){
+  #device-guide{padding:14px 18px}
+  #device-guide dl{gap:6px 14px;padding-bottom:12px}
+  #device-guide .dialog-heading{margin-bottom:12px}
+  .guide-actions,#device-guide h3{margin-top:12px}
+  #empty-state{padding:6px}
+  #empty-state>.icon{display:none}
+  #empty-state p{margin:4px 0 12px}
+  #empty-guide{margin-top:5px}
+}
+@media(min-width:520px) and (max-height:540px){
+  #preferences-dialog[open]{width:min(556px,calc(100vw - 24px));display:grid;grid-template-columns:1fr 1fr;align-items:center;column-gap:20px}
+  #preferences-dialog>*{grid-column:1/-1}
+  #preferences-dialog .theme-preference:not([hidden]){grid-column:1}
+  #preferences-dialog .theme-preference:not([hidden])+.glass-preference{grid-column:2;border-top:1px solid var(--line)}
+  #preferences-dialog .preview-option{grid-column:auto}
+  #preferences-dialog .dialog-heading{margin-bottom:4px}
+}

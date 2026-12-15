@@ -2,37 +2,24 @@
 
 面向 Windows 的本地 DLSS 图片与视频增强工作台，提供中文界面、深浅主题和无边框独立窗口。
 
-**[v1.5.0-preview.13 Windows x64 更新包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.13)** · [正式版 v1.4.0](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.4.0)
+## Windows x64 预览版 · v1.5.0-preview.14
 
-## 快速使用
+**第一次使用，下载 [Setup.exe 安装程序](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.5.0-preview.14/DLSS-Studio-v1.5.0-preview.14-Windows-x64-Setup.exe) 即可。** 默认安装到当前用户目录，创建开始菜单快捷方式。也可以选择以下方式。
 
-1. 首次使用预览版，请按下方步骤将更新包安装到新解压的 v1.4.0 完整包。只使用正式版时，直接解压 v1.4.0 即可。
-2. 双击 `DLSS Studio.exe`。包内提供 Python、依赖、FFmpeg 和处理引擎。Windows 10/11 x64 需要兼容的 NVIDIA 显卡和驱动。独立窗口使用 Microsoft WebView2，缺少时可通过包内引导程序安装。
-3. 选取图片或视频，设置输出分辨率、画面风格和增强强度。处理完成后选择分割或并排查看结果，点击“下载结果”保存。
-
-**本次预览版**新增暂停调参预览、双路播放诊断、低分辨率边缘重建、烧录字幕保护与 PNG 序列导出。支持在右上角齿轮的“偏好设置”里将功能区放在右方或下方。切换布局时保留当前素材、参数和播放位置。NR 运行库保持 **310.9.16.0**。
-
-[右方布局实测](docs/desktop.png) · [下方布局实测](docs/desktop-light.png) · [界面验收记录](design-qa.md)
+- [Portable.zip 完整便携包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.5.0-preview.14/DLSS-Studio-v1.5.0-preview.14-Windows-x64-Portable.zip) 适合免安装使用。请完整解压到可写的新目录，再双击 `DLSS Studio.exe`。
+- [Update.zip 小型更新包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.5.0-preview.14/DLSS-Studio-v1.5.0-preview.14-Update.zip) 供已安装 preview.13 的用户使用。先关闭工作台，将更新包解压到单独的文件夹，双击 `DLSS Studio Update.exe`，选择包含原 `DLSS Studio.exe` 的目录。以前的版本请保留原目录，另装完整包。
 
 ### 安装 Windows 预览版
 
-1. 将 [v1.4.0 Windows x64 完整包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.4.0/DLSS-Studio-Windows-x64.zip) 解压到一个新的可写目录。已有预览版的用户也请从新的 v1.4.0 副本开始，保留原目录。
-2. 在 [预览版发布页](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.13) 下载 `DLSS-Studio-v1.5.0-preview.13-Update.zip`，校验 SHA-256 后解压到刚准备的新目录，使 `apply-preview.py` 与 `DLSS Studio.exe` 同级。
-3. 先关闭工作台，在该目录打开 PowerShell，运行以下命令。更新程序会先下载并校验固定版本的 FFmpeg，再应用预览文件。安装完成后，双击 `DLSS Studio.exe`。
+1. 准备 Windows 10/11 x64、兼容的 NVIDIA RTX 显卡和驱动。安装程序和便携包均含 Python、FFmpeg、处理引擎和 NR 310.9.16.0。桌面窗口需要 Microsoft WebView2，缺少时可通过内置引导联网安装。Maxine 超分与补帧组件需另行配置。
+2. 打开工作台，在首页查看设备和推荐设置。可直接试用内置图片或短视频，点击开始增强，再用滑杆或并排视图对比。推荐参数需手动应用。
+3. 此后打开桌面版的“偏好设置”即可检查更新。确认安装后自动下载、校验、备份并重启。有备份时可在原位置回退。浏览器版提供发布页链接。
 
-   ```powershell
-   .\runtime\python.exe .\apply-preview.py
-   ```
+原地更新保留本地素材、历史、断点文件、预设和偏好。请先完成运行中的任务，保留原目录和原片。新建安装目录会使用独立的数据，浏览器和桌面窗口各自记录偏好。若升级中断，关闭工作台并重新运行同一更新包。
 
-**旧断点兼容性。** 本版更新了引擎及处理脚本。已完成的文件仍可在旧目录中使用，旧任务的分段和预测缓存可能需要重新计算。建议在旧安装中完成在途任务，保留旧目录和成片，并在新目录安装预览版。
+安装程序与应用未做代码签名，Windows 可能显示未知发布者。请从本项目发布页下载并核对同名 `.sha256` 文件。GitHub 自动生成的 Source code 仅供开发使用。
 
-如果更新提示文件被占用，关闭工作台后在同一目录重新运行更新命令即可。
-
-若自动下载失败，从[固定 FFmpeg 构建](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-04-30-13-44)手动下载同名 ZIP，再运行以下命令。将示例路径换成文件的实际位置。
-
-```powershell
-.\runtime\python.exe .\apply-preview.py --ffmpeg-archive 'D:\Downloads\ffmpeg-N-124278-gcc3ca17127-win64-lgpl.zip'
-```
+[预览版全部附件](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0-preview.14) · [正式版 v1.4.0](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.4.0) · [右方布局](docs/desktop.png) · [下方布局](docs/desktop-light.png) · [界面验收记录](design-qa.md)
 
 ## 使用 NVIDIA 超分和补帧
 
@@ -202,7 +189,7 @@ preview.2 修复了以下问题：
 
 ## 获取与运行
 
-上方链接为当前预览更新包。正式版 v1.4.0 的完整附件为：
+当前预览版提供安装程序、完整便携包与小型更新包。以下为正式版 v1.4.0 的历史附件。
 
 - [`DLSS-Studio-Windows-x64.zip`](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.4.0/DLSS-Studio-Windows-x64.zip)：包含 310.9.16.0 运行库的 v1.4.0 便携环境，不含预览版的超分或补帧入口。
 - [`DLSS-Studio-Windows-x64.zip.sha256`](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.4.0/DLSS-Studio-Windows-x64.zip.sha256)：ZIP SHA-256，见附件校验文件。

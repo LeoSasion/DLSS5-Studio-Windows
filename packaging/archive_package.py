@@ -8,7 +8,11 @@ root = Path(__file__).resolve().parent.parent
 parser=argparse.ArgumentParser()
 parser.add_argument("--package",type=Path,default=root/"packaging/build/DLSS-Studio-Portable")
 parser.add_argument("--output",type=Path,default=root/"outputs/DLSS-Studio-Windows-x64.zip")
+parser.add_argument("--folder", help="Top-level directory inside the archive")
 args=parser.parse_args()
+folder = args.folder or args.package.resolve().name
+if not folder or folder in {".", ".."} or Path(folder).name != folder or ":" in folder:
+    parser.error("Invalid archive folder")
 package=args.package.resolve()
 manifest = {}
 for file in sorted(package.rglob("*")):
@@ -28,7 +32,7 @@ target = args.output.resolve()
 target.parent.mkdir(parents=True,exist_ok=True)
 with zipfile.ZipFile(target,"w",compression=zipfile.ZIP_DEFLATED,compresslevel=6) as archive:
     for name in sorted([*manifest,"manifest.json"]):
-        archive.write(package/name,Path(package.name)/name)
+        archive.write(package/name,Path(folder)/name)
 digest=hashlib.sha256(target.read_bytes()).hexdigest()
 (target.parent / (target.name+".sha256")).write_text(digest+"  "+target.name+"\n",encoding="ascii")
 print(json.dumps({"zip":str(target),"bytes":target.stat().st_size,"sha256":digest,"payload_files":len(manifest)}),flush=True)
