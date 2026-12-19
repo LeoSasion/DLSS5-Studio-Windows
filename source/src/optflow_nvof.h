@@ -26,6 +26,11 @@ public:
     // On reset (first frame / scene cut) the motion is zeroed and the history restarts.
     void Compute(GpuContext& gpu, GpuTexture& curColor, GpuTexture& motion, bool reset);
 
+    // Schedules optical flow on the hardware queue. Resolve before reusing
+    // this instance's surfaces, or before consuming this frame's motion.
+    void Submit(GpuContext& gpu, GpuTexture& curColor, bool reset);
+    void Resolve(GpuContext& gpu, GpuTexture& motion);
+
     bool Ok() const { return m_ok; }
 
 private:
@@ -63,5 +68,6 @@ private:
 
     int m_cur = 0;
     bool m_hasPrev = false;
+    bool m_pending = false;
     bool m_resetHints = true;
 };

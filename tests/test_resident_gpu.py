@@ -46,6 +46,29 @@ class ResidentPixels(unittest.TestCase):
             _, changed = render("auto")
             self.assertEqual(changed["nr_evaluated_frames"], frames)
 
+    def test_packed_pipeline_stops_on_broken_frame_or_output(self):
+        from gpu_runtime import GpuRuntime
+        engine = Path(os.environ["STUDIO_TEST_VIDEO_ENGINE"]).resolve()
+        gpu = GpuRuntime(os.environ["STUDIO_TEST_RUNTIME_APP"]).prepare()
+        args = [engine, "--nr-video", "--nr-in", "1280x720", "--nr-pixel-format", "rgba64le",
+                "--nr-fps", "24", *gpu.args()]
+        flags = dict(cwd=engine.parent, creationflags=subprocess.CREATE_NO_WINDOW)
+        source = bytes(1280 * 720 * 8 * 6)
+        partial = subprocess.run(args, input=source[:-1], capture_output=True, timeout=60, **flags)
+        self.assertNotEqual(partial.returncode, 0)
+        self.assertIn(b"truncated raw video frame", partial.stderr)
+        with tempfile.TemporaryFile() as frames:
+            frames.write(source)
+            frames.seek(0)
+            with subprocess.Popen(args, stdin=frames, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, **flags) as child:
+                child.stdout.close()
+                try:
+                    self.assertNotEqual(child.wait(timeout=60), 0)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+
     def test_separate_model_parameters_history_and_color(self):
         from gpu_runtime import GpuRuntime
         engine = Path(os.environ["STUDIO_TEST_VIDEO_ENGINE"]).resolve()
@@ -74,7 +97,7 @@ class ResidentPixels(unittest.TestCase):
             self.assertEqual(result.returncode, 0, logs)
             data = next(json.loads(s[9:]) for s in logs.splitlines() if s.startswith("NRMETRIC "))
             self.assertEqual(len(result.stdout), len(inp))
-            self.assertEqual(data["nr_evaluated_frames"], frames * len(rows))
+            self.assertEqual(data["nr_evaluated_frames"], len(inp) // pattern.nbytes * len(rows))
             return result.stdout, data
 
         for transfer in ("pq", "hlg", "sdr"):
@@ -89,3 +112,7 @@ class ResidentPixels(unittest.TestCase):
                 self.assertEqual(stats["stack_temp_bytes"], 0)
                 self.assertEqual([p["reset_count"] for p in stats["nr_layers"]], resets)
                 self.assertTrue(reference == actual, "resident feedback changed RGBA16 pixels")
+                # EOF can arrive before the first frame reaches the final layer.
+                short = source[:2 * pattern.nbytes]
+                prefix, _ = render(short, layers, transfer)
+                self.assertTrue(prefix == reference[:len(short)], "lost or reordered frames at EOF")

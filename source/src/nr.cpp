@@ -1456,9 +1456,9 @@ public:
         notEmpty_.notify_one();
         return true;
     }
-    bool pop(T& out) {
+    bool pop(T& out, bool wait=true) {
         std::unique_lock<std::mutex> l(m_);
-        notEmpty_.wait(l, [&] { return !q_.empty() || closed_; });
+        if (wait) notEmpty_.wait(l, [&] { return !q_.empty() || closed_; });
         if (q_.empty()) return false;
         out = std::move(q_.front());
         q_.pop_front();

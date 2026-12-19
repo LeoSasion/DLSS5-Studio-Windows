@@ -122,10 +122,9 @@ void NrGpuPost::Prepare(const std::vector<float>& anchor,GpuTexture* modelInput)
     gpu_.UploadRgbaFloat(anchor_,anchor);
     PrepareInput(modelInput,false);
 }
-void NrGpuPost::PreparePacked(const std::vector<uint8_t>& pixels,GpuTexture* modelInput) {
-    CHECK(decodeLut_.res && pixels.size()==static_cast<size_t>(anchor_.w)*anchor_.h*(settings_.pixelFormat=="rgba64le"?8:4));
-    auto input=gpu_.StagePackedRgba(pixels);
-    PrepareInput(modelInput,true,input.Get());
+void NrGpuPost::PreparePacked(ID3D12Resource* input,GpuTexture* modelInput) {
+    CHECK(decodeLut_.res && input && input->GetDesc().Width>=static_cast<size_t>(anchor_.w)*anchor_.h*(settings_.pixelFormat=="rgba64le"?8:4));
+    PrepareInput(modelInput,true,input);
 }
 void NrGpuPost::PrepareResident(GpuTexture* modelInput) {
     PrepareInput(modelInput,true);

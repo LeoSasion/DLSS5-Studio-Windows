@@ -116,14 +116,18 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
     // with the frame. Count the packet owned by the writer in this allowance.
     const size_t inputBudget=deferCache?outputBudget:2*outputBudget;
     const size_t slots=deferCache?2*outputBudget/(packedBytes+cacheBytes)-1:outputBudget/packedBytes;
-    struct Frame {ImageF image;std::vector<uint8_t> packed;NrVideoCache::Digest source{};bool reset=false;};
+    using Upload=ComPtr<ID3D12Resource>;
+    struct Frame {ImageF image;Upload upload;NrVideoCache::Digest source{};bool reset=false;};
     const size_t prefetch=std::clamp<size_t>(inputBudget/std::max<size_t>(1,inPixels*16),1,4);
     FrameQueue<Frame> inputQueue(prefetch);
-    // A buffer goes from reader to GPU upload, then is reused for readback
-    // and returned by the writer. At 4K this avoids a fresh 63 MiB per frame.
-    FrameQueue<std::vector<uint8_t>> packedPool(prefetch+2);
-    if(packedInput) for(size_t i=0;i<prefetch+2;++i)
-        packedPool.push(std::vector<uint8_t>(inputBytes));
+    // Two upload slots alternate between the reader and GPU. No upload
+    // buffer is handed back until the shader and sparse scene copy finish.
+    FrameQueue<Upload> uploads(2);
+    FrameQueue<std::vector<uint8_t>> packedPool(2);
+    if(packedInput) for(int i=0;i<2;++i){
+        uploads.push(gpu.TakeUploadBuffer(inputBytes));
+        packedPool.push(std::vector<uint8_t>(packedBytes));
+    }
     struct OutputFrame {
         std::vector<uint8_t> bytes;
         NrVideoCache::Digest source{};
@@ -132,6 +136,13 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
     FrameQueue<OutputFrame> outputQueue(std::clamp<size_t>(slots,1,4));
     std::atomic<bool> cacheWritable{writeCache};
     std::atomic<bool> ioFailed{false};
+    // On an I/O error the other workers may be waiting for a free buffer.
+    auto closeQueues=[&]{
+        uploads.close();
+        packedPool.close();
+        inputQueue.close();
+        outputQueue.close();
+    };
     std::atomic<uint64_t> unpackNs{0},writeNs{0},cacheNs{0};
     const double initialization=elapsed(start);
     SceneHistory scenes;
@@ -144,19 +155,36 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
                 alpha[i]=static_cast<float>(i)/(levels-1);
                 decode[i]=NrPost::Decode(alpha[i],post.transfer);
             }
-            std::vector<uint8_t> bytes(packedInput?0:inputBytes);
+            // Hash cached inputs in normal memory. Upload heaps may be
+            // write-combined and should never be read back by the CPU.
+            const bool direct=packedInput && !replay && !writeCache;
+            std::vector<uint8_t> bytes(direct?0:inputBytes);
             while(!ioFailed.load()){
-                if (packedInput && !packedPool.pop(bytes)) break;
+                Frame frame;
+                uint8_t* mapped=nullptr;
+                if(packedInput){
+                    if(!uploads.pop(frame.upload))break;
+                    const D3D12_RANGE noRead{0,0};
+                    CHECK_HR(frame.upload->Map(0,&noRead,reinterpret_cast<void**>(&mapped)));
+                }
+                auto* dest=direct?mapped:bytes.data();
                 size_t got=0;
-                while(got<inputBytes&&!ioFailed.load()){const size_t n=std::fread(bytes.data()+got,1,inputBytes-got,stdin);if(!n)break;got+=n;}
-                if(got==0)break;
+                while(got<inputBytes&&!ioFailed.load()){
+                    const size_t n=std::fread(dest+got,1,inputBytes-got,stdin);
+                    if(!n)break;
+                    got+=n;
+                }
+                if(packedInput){
+                    if(!direct && got==inputBytes)memcpy(mapped,bytes.data(),got);
+                    const D3D12_RANGE written{0,got};
+                    frame.upload->Unmap(0,&written);
+                }
+                if(!got && !std::ferror(stdin))break;
                 if(got!=inputBytes){ioFailed=true;LogErr("truncated raw video frame (%zu/%zu bytes)",got,inputBytes);break;}
                 const auto t=Clock::now();
-                Frame frame;
                 if(nativeSize && (replay || cacheWritable.load()))
                     frame.source=NrVideoCache::SourceDigest(bytes);
                 if (packedInput) {
-                    frame.packed.swap(bytes);
                     if (!inputQueue.push(std::move(frame))) break;
                     continue;
                 }
@@ -183,14 +211,15 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
                 if(!inputQueue.push(std::move(frame)))break;
             }
         }catch(const std::exception& e){ioFailed=true;LogErr("video reader: %s",e.what());}
-        inputQueue.close();
+        if(ioFailed.load())closeQueues();
+        else inputQueue.close();
     });
     std::thread writer([&]{
         OutputFrame packet;
         while(outputQueue.pop(packet)&&!ioFailed.load()){
             const auto t=Clock::now();
             const auto& bytes=packet.bytes;
-            if(std::fwrite(bytes.data(),1,bytes.size(),stdout)!=bytes.size()){ioFailed=true;inputQueue.close();outputQueue.close();break;}
+            if(std::fwrite(bytes.data(),1,bytes.size(),stdout)!=bytes.size()){ioFailed=true;closeQueues();break;}
             writeNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-t).count()));
             if(!packet.prediction.empty()&&!ioFailed.load()){
                 const auto cacheStart=Clock::now();
@@ -210,18 +239,24 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
     bool failed=false;
     Frame frame;
     try {
-        while(inputQueue.pop(frame)){
+        while(true){
+            // Drain existing work even when the producer is waiting for a result.
+            const bool input=inputQueue.pop(frame,!stack.pending);
+            if(!input && !stack.pending)break;
             if(ioFailed.load()){failed=true;break;}
             OutputFrame packet;
             auto& bytes=packet.bytes;
-            bytes.swap(frame.packed);
+            if(packedInput && (!resident || stack.HasOutput()) && !packedPool.pop(bytes)){failed=true;break;}
             if (resident) {
-                stack.Run(motionOn,bytes);
+                const bool output=stack.Advance(motionOn,input?frame.upload.Get():nullptr,bytes);
+                if(input)uploads.push(std::move(frame.upload));
+                if(!output)continue;
             } else {
                 auto t=Clock::now();
                 ImageF anchor;
                 if(packedInput) {
-                    gpuPost->PreparePacked(bytes,needsModel?&color:nullptr);
+                    gpuPost->PreparePacked(frame.upload.Get(),needsModel?&color:nullptr);
+                    uploads.push(std::move(frame.upload));
                     frame.reset=scenes.Update(gpuPost->SceneGray(),gw,gh,post.fps);
                 } else {
                     if(vsr->Available())anchor=vsr->Upscale(frame.image);
@@ -300,7 +335,7 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
         }
     }catch(const std::exception& e){failed=true;LogErr("video pipeline: %s",e.what());}
     if(failed)ioFailed=true;
-    packedPool.close();inputQueue.close();outputQueue.close();
+    closeQueues();
     if(ioFailed.load()){
         CancelSynchronousIo(reader.native_handle());CancelSynchronousIo(writer.native_handle());
     }

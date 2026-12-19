@@ -703,18 +703,12 @@ ComPtr<ID3D12Resource> GpuContext::TransferBuffer(UINT64 bytes,bool readback) {
     return buffer;
 }
 
-ComPtr<ID3D12Resource> GpuContext::StagePackedRgba(const std::vector<uint8_t>& pixels) {
-    CHECK(!m_listOpen && !pixels.empty() && pixels.size() % 4 == 0);
-    // A typed buffer SRV reads the upload heap directly in GENERIC_READ.
-    // The shader touches each pixel once, without a padded texture or copy pass.
-    auto staging = TransferBuffer(pixels.size(), false);
-    void* dst = nullptr;
-    const D3D12_RANGE noRead{0, 0};
-    CHECK_HR(staging->Map(0, &noRead, &dst));
-    memcpy(dst, pixels.data(), pixels.size());
-    const D3D12_RANGE written{0, pixels.size()};
-    staging->Unmap(0, &written);
-    return staging;
+ComPtr<ID3D12Resource> GpuContext::TakeUploadBuffer(size_t bytes) {
+    CHECK(!m_listOpen && bytes);
+    auto buffer = TransferBuffer(bytes, false);
+    m_uploadBuffer.Reset();
+    m_uploadCapacity = 0;
+    return buffer;
 }
 
 void GpuContext::UploadRgbaFloat(GpuTexture& tex, const std::vector<float>& rgba) {

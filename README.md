@@ -2,24 +2,28 @@
 
 面向 Windows 的本地 DLSS 图片与视频增强工作台，提供中文界面、深浅主题和无边框独立窗口。
 
-## DLSS Studio v1.5.0 正式版 · Windows x64
+## DLSS Studio v1.5.1 正式版 · Windows x64
 
-**新用户下载 [Setup.exe 安装程序](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.5.0/DLSS-Studio-v1.5.0-Windows-x64-Setup.exe) 即可。** 按提示安装到当前用户目录，从开始菜单打开 DLSS Studio。安装程序可选桌面快捷方式。
+**新用户下载 [Setup.exe 安装程序](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.5.1/DLSS-Studio-v1.5.1-Windows-x64-Setup.exe) 即可。** 按提示安装到当前用户目录，从开始菜单打开 DLSS Studio。安装程序可选桌面快捷方式。
 
-- 想免安装，下载 [Portable.zip 完整便携包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.5.0/DLSS-Studio-v1.5.0-Windows-x64-Portable.zip)，完整解压到可写的新目录，再双击 `DLSS Studio.exe`。
-- 使用 preview.14，可在桌面版的“偏好设置”中点击“检查更新”，确认后自动下载、校验、安装并重启。
-- 使用 preview.13 或 preview.14，也可以下载 [Update.zip 小型更新包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.5.0/DLSS-Studio-v1.5.0-Update.zip)。关闭工作台，将更新包解压到单独的文件夹，双击 `DLSS Studio Update.exe`，选择包含原 `DLSS Studio.exe` 的目录。
+- 想免安装，下载 [Portable.zip 完整便携包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.5.1/DLSS-Studio-v1.5.1-Windows-x64-Portable.zip)，完整解压到可写的新目录，再双击 `DLSS Studio.exe`。
+- 使用 v1.5.0 或 preview.14，可在桌面版的“偏好设置”中点击“检查更新”，确认后自动下载、校验、安装并重启。
+- 使用 v1.5.0、preview.13 或 preview.14，也可以下载 [Update.zip 小型更新包](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.5.1/DLSS-Studio-v1.5.1-Update.zip)。关闭工作台，将更新包解压到单独的文件夹，双击 `DLSS Studio Update.exe`，选择包含原 `DLSS Studio.exe` 的目录。
 - 使用 v1.4.0 或更早的预览版，请保留原目录和素材，另装完整包。不同目录的数据相互独立。
+
+### v1.5.1 视频处理提速
+
+多层增强在不同帧之间并行安排光流估计与模型计算，单层和多层处理都减少了原始帧的搬运。默认设置保留原有光流精度、模型和每层推理比例。追求原画质时，请保持光流为自动。可选的快速光流会降低运动估计分辨率，可能改变细节。
 
 ### 安装与首次使用
 
 1. 准备 Windows 10/11 x64、兼容的 NVIDIA RTX 30、40 或 50 系显卡及驱动。完整包包含 Python、FFmpeg、处理引擎和 NR 310.9.16.0。桌面版使用 Microsoft WebView2，缺少时可直接使用完整包内的微软离线安装程序。Maxine 超分与补帧组件需另行配置。
 2. 在首页查看设备、显存和可用编码，按需应用推荐设置。切换到图片或视频，点击“试用示例”导入本地样片，再开始处理。拖动分隔线或切换并排视图对比原片。
-3. 原地升级会保留素材、历史、预设、偏好及断点文件。请先完成运行中及暂停的任务。v1.5.0 改用静态链接的处理引擎，旧断点和预测缓存可能需要重算。要恢复更新前的版本，在桌面版“偏好设置”中点击“回退”。请保留原目录及其中的 `updates` 文件夹。
+3. 原地升级会保留素材、历史、预设、偏好及断点文件。请先完成运行中及暂停的任务。v1.5.1 更新了处理引擎和缓存格式，旧断点和预测缓存可能需要重算。要恢复更新前的版本，在桌面版“偏好设置”中点击“回退”。请保留原目录及其中的 `updates` 文件夹。
 
 Windows 可执行文件尚未做代码签名，可能显示未知发布者。请从本项目发布页下载并核对同名 `.sha256` 文件。GitHub 自动生成的 Source code 仅供开发使用。
 
-[正式版全部附件](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.0) · [使用说明](使用说明.md) · [右方布局](docs/desktop.png) · [下方布局](docs/desktop-light.png) · [界面验收记录](design-qa.md)
+[正式版全部附件](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.1) · [使用说明](使用说明.md) · [右方布局](docs/desktop.png) · [下方布局](docs/desktop-light.png) · [界面验收记录](design-qa.md)
 
 ## 使用 NVIDIA 超分和补帧
 
@@ -189,14 +193,14 @@ preview.2 修复了以下问题：
 
 ## 获取与运行
 
-v1.5.0 提供安装程序、完整便携包与小型更新包。以下为 v1.4.0 的历史附件。
+v1.5.1 提供安装程序、完整便携包与小型更新包。以下为 v1.4.0 的历史附件。
 
 - [`DLSS-Studio-Windows-x64.zip`](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.4.0/DLSS-Studio-Windows-x64.zip)：包含 310.9.16.0 运行库的 v1.4.0 便携环境，不含预览版的超分或补帧入口。
 - [`DLSS-Studio-Windows-x64.zip.sha256`](https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/download/v1.4.0/DLSS-Studio-Windows-x64.zip.sha256)：ZIP SHA-256，见附件校验文件。
 
 本次没有模型增量包。旧版应用增量工具不替换模型 DLL，不能用旧应用增量包完成本次升级。GitHub 自动生成的 Source code 压缩包只有源码，不含可直接运行的完整环境。
 
-将完整包解压到可写目录，双击 `DLSS Studio.exe`。Python 与依赖已内置；独立窗口需要 Microsoft WebView2，v1.5.0 完整包已附带微软离线安装程序。不要在 ZIP 内直接运行或单独移动 EXE。
+将完整包解压到可写目录，双击 `DLSS Studio.exe`。Python 与依赖已内置；独立窗口需要 Microsoft WebView2，v1.5.1 完整包已附带微软离线安装程序。不要在 ZIP 内直接运行或单独移动 EXE。
 
 窗口右上角“浏览器”打开当前实例的实际地址，通常为 `http://127.0.0.1:7860/`。7860 被占用时，EXE 在 7860–7959 选择可用端口。服务只监听 `127.0.0.1`。外部浏览器与独立窗口各自保存工作台，共用处理服务；请保持 EXE 开启或最小化，关闭时会停止它启动的服务。手动 `start-web.bat` 默认使用 7860，优先复用同一目录的服务，端口被其他程序或另一工作台占用时自动避让。关闭桌面窗口时，任务忙碌或状态未知都会要求确认。
 

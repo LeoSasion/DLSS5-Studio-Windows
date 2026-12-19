@@ -317,6 +317,12 @@ void NvofFlow::RunPass(ID3D12GraphicsCommandList* cl, ID3D12PipelineState* pso,
 }
 
 void NvofFlow::Compute(GpuContext& gpu, GpuTexture& curColor, GpuTexture& motion, bool reset) {
+    Submit(gpu, curColor, reset);
+    Resolve(gpu, motion);
+}
+
+void NvofFlow::Submit(GpuContext& gpu, GpuTexture& curColor, bool reset) {
+    CHECK(!m_pending);
     GpuTexture& in = m_in[m_cur];
     // 1) current colour -> OF input surface (downscaled, ABGR8), left in COMMON for the engine.
     {
@@ -348,16 +354,22 @@ void NvofFlow::Compute(GpuContext& gpu, GpuTexture& curColor, GpuTexture& motion
         const auto status = m_api.nvOFExecuteD3D12(m_hOF, &ei, &eo);
         if (status == NV_OF_SUCCESS) {
             m_ofaVal = done.value;
-            CHECK_HR(m_queue->Wait(m_ofaFence.Get(), m_ofaVal));
         } else {
             zero = true;
             LogWarn("NVOFA execute failed (status %d); zeroing motion this frame", static_cast<int>(status));
         }
     }
 
+    m_resetHints = zero;
+    m_pending = true;
+}
+
+void NvofFlow::Resolve(GpuContext& gpu, GpuTexture& motion) {
+    CHECK(m_pending);
+    if (!m_resetHints) CHECK_HR(m_queue->Wait(m_ofaFence.Get(), m_ofaVal));
     auto* cl = gpu.Begin();
     gpu.Transition(motion, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    if (zero) {
+    if (m_resetHints) {
         gpu.RecordClearUav(motion);
     } else {
         Consts c{};
@@ -374,7 +386,7 @@ void NvofFlow::Compute(GpuContext& gpu, GpuTexture& curColor, GpuTexture& motion
     gpu.EndAndWait();
     m_cur ^= 1;
     m_hasPrev = true;
-    m_resetHints = zero;
+    m_pending = false;
 }
 
 void NvofFlow::Shutdown() {
@@ -409,7 +421,7 @@ void NvofFlow::Shutdown() {
     // Do not FreeLibrary(nvofapi64.dll): the driver module keeps worker threads and unloading it
     // mid-process access-violates. Leaking the handle for the life of the process is harmless.
     m_ok = false;
-    m_cur=0;m_hasPrev=false;m_resetHints=true;m_appVal=0;m_ofaVal=0;
+    m_cur=0;m_hasPrev=false;m_pending=false;m_resetHints=true;m_appVal=0;m_ofaVal=0;
     m_grid=1;
     m_device=nullptr;m_queue=nullptr;
 }

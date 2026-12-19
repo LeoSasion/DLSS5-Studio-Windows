@@ -87,21 +87,34 @@ struct ResidentLayer {
         if (!feature) throw ToolError("resident NR feature creation failed");
     }
 
-    void Run(bool motionOn,const std::vector<uint8_t>* first,
-             ResidentLayer* next,std::vector<uint8_t>& output) {
+    bool reset=false;
+    void Prepare(ID3D12Resource* first=nullptr) {
         const auto begin=StackClock::now();
-        if (first) post.PreparePacked(*first,&color);
+        if (first) post.PreparePacked(first,&color);
         else post.PrepareResident(&color);
-        const bool reset=scenes.Update(post.SceneGray(),gw,gh,params.post.fps);
-        prepMs+=StackMs(begin);
+        reset=scenes.Update(post.SceneGray(),gw,gh,params.post.fps);
+        const double ms=StackMs(begin);
+        prepMs+=ms;
+        wallMs+=ms;
+    }
+    void Submit() {
         const auto flowStart=StackClock::now();
-        if (useNvof) nvof.Compute(gpu,post.Proxy(),motion,reset);
+        if (useNvof) nvof.Submit(gpu,post.Proxy(),reset);
         else if (flowEnabled) {
             auto* cmd=gpu.Begin();
             flow.Record(cmd,post.Proxy(),motion,reset);
             gpu.EndAndWait();
         }
-        flowMs+=StackMs(flowStart);
+        const double ms=StackMs(flowStart);
+        flowMs+=ms;
+        wallMs+=ms;
+    }
+    void Finish(bool motionOn, ResidentLayer* next, std::vector<uint8_t>& output) {
+        const auto begin=StackClock::now();
+        if (useNvof) {
+            nvof.Resolve(gpu,motion);
+            flowMs+=StackMs(begin);
+        }
         auto* cmd=gpu.Begin();
         gpu.Transition(color,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         gpu.Transition(prediction,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -152,11 +165,29 @@ struct ResidentStack {
             passes.push_back(std::move(pass));
         }
     }
-    void Run(bool motionOn,std::vector<uint8_t>& pixels) {
-        for (size_t i=0;i<passes.size();++i) {
-            passes[i]->Run(motionOn,i?nullptr:&pixels,
-                           i+1<passes.size()?passes[i+1].get():nullptr,pixels);
+    // Each bit represents one input already stored in that layer's GPU anchor.
+    // Walk backwards so each downstream layer finishes reading its previous
+    // frame before an upstream layer writes its next one. Only optical flow
+    // overlaps other passes. NGX calls and per-layer histories stay ordered.
+    unsigned pending=0;
+    bool HasOutput() const {return (pending & (1u << (passes.size()-1)))!=0;}
+    bool Advance(bool motionOn,ID3D12Resource* input,std::vector<uint8_t>& pixels) {
+        const bool output=HasOutput();
+        const unsigned active=pending | unsigned(input!=nullptr);
+        auto finish=[&](size_t i) {
+            passes[i]->Finish(motionOn,i+1<passes.size()?passes[i+1].get():nullptr,pixels);
+        };
+        size_t previous=passes.size();
+        for (size_t i=passes.size(); i-- > 0;) {
+            if (!(active & (1u<<i))) continue;
+            passes[i]->Prepare(i ? nullptr : input);
+            passes[i]->Submit();
+            if (previous!=passes.size()) finish(previous);
+            previous=i;
         }
+        finish(previous);
+        pending=(active<<1) & ((1u<<passes.size())-1);
+        return output;
     }
 
     void Metrics(uint64_t frames,double init,double wall,double unpack,double write) const {

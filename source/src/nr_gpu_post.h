@@ -10,7 +10,7 @@ public:
     NrGpuPost(GpuContext& gpu,int w,int h,int nw,int nh,const NrPostSettings& settings,
               bool intermediate=false,bool packedSource=false);
     void Prepare(const std::vector<float>& anchor,GpuTexture* modelInput);
-    void PreparePacked(const std::vector<uint8_t>& pixels,GpuTexture* modelInput);
+    void PreparePacked(ID3D12Resource* input,GpuTexture* modelInput);
     void PrepareResident(GpuTexture* modelInput);
     std::vector<float> SceneGray() const;
     GpuTexture& Proxy() {return aliasProxy_?anchor_:proxy_;}
