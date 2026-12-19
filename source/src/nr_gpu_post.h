@@ -8,7 +8,7 @@ class NrGpuPost {
 public:
     // Intermediate passes write directly to the next pass and own no packed frame.
     NrGpuPost(GpuContext& gpu,int w,int h,int nw,int nh,const NrPostSettings& settings,
-              bool intermediate=false);
+              bool intermediate=false,bool packedSource=false);
     void Prepare(const std::vector<float>& anchor,GpuTexture* modelInput);
     void PreparePacked(const std::vector<uint8_t>& pixels,GpuTexture* modelInput);
     void PrepareResident(GpuTexture* modelInput);
@@ -16,15 +16,17 @@ public:
     GpuTexture& Proxy() {return aliasProxy_?anchor_:proxy_;}
     double LastGpuMs() const {return lastGpuMs_;}
     std::vector<uint8_t> Process(const std::vector<float>& anchor,
-        GpuTexture& neural,GpuTexture& motion,bool reset,float detail,float colour,bool batchNr);
+        GpuTexture& neural,GpuTexture& motion,bool reset,float detail,float colour,bool batchNr,
+        std::vector<uint8_t> reuse={});
     void ProcessTo(NrGpuPost& next,GpuTexture& neural,GpuTexture& motion,
                    bool reset,float detail,float colour,bool batchNr);
 private:
     void PrepareInput(GpuTexture* modelInput,bool sampleScene,ID3D12Resource* packedInput=nullptr);
     std::vector<uint8_t> Compose(GpuTexture* nextAnchor,GpuTexture& neural,GpuTexture& motion,
-                                 bool reset,float detail,float colour,bool batchNr);
+                                 bool reset,float detail,float colour,bool batchNr,std::vector<uint8_t> result={});
+    struct Constants;
     void Dispatch(ID3D12PipelineState* pso,const std::vector<GpuTexture*>& inputs,GpuTexture& output,
-                  const std::vector<uint32_t>& constants,ID3D12Resource* packedInput=nullptr);
+                  const Constants& constants,ID3D12Resource* packedInput=nullptr);
     GpuContext& gpu_;
     NrPostSettings settings_;
     GpuTexture anchor_,proxy_,previousProxy_,delta_,history_[2],packed_,decodeLut_;

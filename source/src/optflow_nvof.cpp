@@ -140,8 +140,20 @@ void NvofFlow::WaitFence(ID3D12Fence* fence, uint64_t value) {
     }
 }
 
-bool NvofFlow::Init(GpuContext& gpu, int inW, int inH, int targetW, int targetH) {
+bool NvofFlow::Init(GpuContext& gpu, int inW, int inH, int targetW, int targetH, bool fast) {
     Shutdown();
+    // Only the optical-flow inputs shrink. The model and its motion texture keep
+    // their original dimensions. Avoid falling below the hardware minimum.
+    const int longest = std::max(inW, inH);
+    if (fast && longest > 1280) {
+        const int w = (inW * 1280 + longest/2) / longest;
+        const int h = (inH * 1280 + longest/2) / longest;
+        if (w >= 160 && h >= 160) {
+            inW = w;
+            inH = h;
+            LogInfo("NVOFA fast: %dx%d -> %dx%d motion", w, h, targetW, targetH);
+        }
+    }
     try {
         const bool ready=InitImpl(gpu,inW,inH,targetW,targetH);
         if(!ready)Shutdown();
@@ -197,21 +209,6 @@ bool NvofFlow::InitImpl(GpuContext& gpu,int inW,int inH,int targetW,int targetH)
             LogInfo("NVOFA output grid: %dx%d (supported: %s)", m_grid, m_grid, gl.c_str());
         }
 
-        // Confidence (cost) output, used to gate low-confidence vectors (kills flicker).
-        uint32_t costCount = 0;
-        if (m_api.nvOFGetSurfaceFormatCountD3D12(m_hOF, NV_OF_BUFFER_USAGE_COST,
-                                                 NV_OF_MODE_OPTICALFLOW, &costCount) ==
-                NV_OF_SUCCESS &&
-            costCount > 0) {
-            std::vector<DXGI_FORMAT> cf(costCount);
-            m_api.nvOFGetSurfaceFormatD3D12(m_hOF, NV_OF_BUFFER_USAGE_COST, NV_OF_MODE_OPTICALFLOW,
-                                            cf.data());
-            if (std::find(cf.begin(), cf.end(), DXGI_FORMAT_R8_UINT) != cf.end())
-                m_costFmt = DXGI_FORMAT_R8_UINT;
-            else
-                m_costFmt = cf[0];
-        }
-
         NV_OF_INIT_PARAMS ip{};
         ip.width = static_cast<uint32_t>(inW);
         ip.height = static_cast<uint32_t>(inH);
@@ -220,7 +217,7 @@ bool NvofFlow::InitImpl(GpuContext& gpu,int inW,int inH,int targetW,int targetH)
         ip.mode = NV_OF_MODE_OPTICALFLOW;
         ip.perfLevel = NV_OF_PERF_LEVEL_MEDIUM;
         ip.enableExternalHints = NV_OF_FALSE;
-        ip.enableOutputCost = (m_costFmt != DXGI_FORMAT_UNKNOWN) ? NV_OF_TRUE : NV_OF_FALSE;
+        ip.enableOutputCost = NV_OF_FALSE;
         ip.hPrivData = nullptr;
         ip.disparityRange = NV_OF_STEREO_DISPARITY_RANGE_UNDEFINED;
         ip.enableRoi = NV_OF_FALSE;
@@ -234,9 +231,6 @@ bool NvofFlow::InitImpl(GpuContext& gpu,int inW,int inH,int targetW,int targetH)
         m_in[0] = gpu.CreateTexture(inW, inH, DXGI_FORMAT_B8G8R8A8_UNORM, true, L"nvofIn0");
         m_in[1] = gpu.CreateTexture(inW, inH, DXGI_FORMAT_B8G8R8A8_UNORM, true, L"nvofIn1");
         m_out = gpu.CreateTexture(outW, outH, DXGI_FORMAT_R16G16_SINT, true, L"nvofOut");
-        if (m_costFmt != DXGI_FORMAT_UNKNOWN)
-            m_cost = gpu.CreateTexture(outW, outH, m_costFmt, true, L"nvofCost");
-
         CHECK_HR(m_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_appFence)));
         CHECK_HR(m_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_ofaFence)));
         m_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -245,9 +239,7 @@ bool NvofFlow::InitImpl(GpuContext& gpu,int inW,int inH,int targetW,int targetH)
         if (!RegisterTex(m_in[0], &m_hIn[0]) || !RegisterTex(m_in[1], &m_hIn[1]) ||
             !RegisterTex(m_out, &m_hOut))
             return false;
-        if (m_cost.res && !RegisterTex(m_cost, &m_hCost)) return false;
 
-        // Compute plumbing: root constants + table [1 SRV, 1 UAV].
         D3D12_DESCRIPTOR_RANGE ranges[2]{};
         ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
         ranges[0].NumDescriptors = 4;
@@ -275,7 +267,7 @@ bool NvofFlow::InitImpl(GpuContext& gpu,int inW,int inH,int targetW,int targetH)
 
         D3D12_DESCRIPTOR_HEAP_DESC hd{};
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        hd.NumDescriptors = 8;
+        hd.NumDescriptors = 5;
         hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         CHECK_HR(m_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&m_heap)));
         m_descSize =
@@ -290,9 +282,9 @@ bool NvofFlow::InitImpl(GpuContext& gpu,int inW,int inH,int targetW,int targetH)
 }
 
 void NvofFlow::RunPass(ID3D12GraphicsCommandList* cl, ID3D12PipelineState* pso,
-                       const GpuTexture& srv0, const GpuTexture& srv1, const GpuTexture& uav,
+                       const GpuTexture& srv0, const GpuTexture& uav,
                        const void* constants) {
-    // Fixed table: flow, cost, current input, previous input, then output.
+    // Fixed table: flow, reserved cost, current input, previous input, then output.
     auto cpu = [&](int i) {
         D3D12_CPU_DESCRIPTOR_HANDLE h = m_heap->GetCPUDescriptorHandleForHeapStart();
         h.ptr += static_cast<SIZE_T>(i) * m_descSize;
@@ -304,8 +296,9 @@ void NvofFlow::RunPass(ID3D12GraphicsCommandList* cl, ID3D12PipelineState* pso,
     sd.Texture2D.MipLevels = 1;
     sd.Format = srv0.fmt;
     m_device->CreateShaderResourceView(srv0.res.Get(), &sd, cpu(0));
-    sd.Format = pso==m_psoMotion.Get() && !m_cost.res ? DXGI_FORMAT_R8_UINT : srv1.fmt;
-    m_device->CreateShaderResourceView(pso==m_psoMotion.Get() && !m_cost.res ? nullptr : srv1.res.Get(), &sd, cpu(1));
+    // Preserve the shader layout and arithmetic. The confidence gate is off.
+    sd.Format = DXGI_FORMAT_R8_UINT;
+    m_device->CreateShaderResourceView(nullptr, &sd, cpu(1));
     sd.Format=m_in[m_cur].fmt;
     m_device->CreateShaderResourceView(m_in[m_cur].res.Get(),&sd,cpu(2));
     m_device->CreateShaderResourceView(m_in[m_cur^1].res.Get(),&sd,cpu(3));
@@ -325,13 +318,6 @@ void NvofFlow::RunPass(ID3D12GraphicsCommandList* cl, ID3D12PipelineState* pso,
 
 void NvofFlow::Compute(GpuContext& gpu, GpuTexture& curColor, GpuTexture& motion, bool reset) {
     GpuTexture& in = m_in[m_cur];
-    auto motionInputs=[&](bool readable) {
-        const auto state=readable?D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE:D3D12_RESOURCE_STATE_COMMON;
-        gpu.Transition(m_out,state);
-        if(m_cost.res)gpu.Transition(m_cost,state);
-        gpu.Transition(m_in[m_cur],state);gpu.Transition(m_in[m_cur^1],state);
-    };
-
     // 1) current colour -> OF input surface (downscaled, ABGR8), left in COMMON for the engine.
     {
         ID3D12GraphicsCommandList* cl = gpu.Begin();
@@ -340,84 +326,55 @@ void NvofFlow::Compute(GpuContext& gpu, GpuTexture& curColor, GpuTexture& motion
         Consts c{};
         c.dstW = static_cast<uint32_t>(m_inW);
         c.dstH = static_cast<uint32_t>(m_inH);
-        RunPass(cl, m_psoColor.Get(), curColor, curColor, in, &c);
+        RunPass(cl, m_psoColor.Get(), curColor, in, &c);
         gpu.Transition(in, D3D12_RESOURCE_STATE_COMMON);
         gpu.EndAndWait();
     }
-    m_queue->Signal(m_appFence.Get(), ++m_appVal);
-
-    if (reset || !m_hasPrev) {
-        // No valid history: zero the motion and start accumulating from this frame.
-        ID3D12GraphicsCommandList* cl = gpu.Begin();
-        gpu.Transition(motion, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        Consts c{};
-        c.dstW = static_cast<uint32_t>(m_tW);
-        c.dstH = static_cast<uint32_t>(m_tH);
-        c.reset = 1;
-        motionInputs(true);
-        RunPass(cl, m_psoMotion.Get(), m_out, m_cost.res ? m_cost : m_out, motion, &c);
-        motionInputs(false);
-        gpu.EndAndWait();
-        m_cur ^= 1;
-        m_hasPrev = true;
-        m_resetHints = true;
-        return;
+    // A reset or a failed optical-flow submission always starts a new history.
+    bool zero = reset || !m_hasPrev;
+    if (!zero) {
+        CHECK_HR(m_queue->Signal(m_appFence.Get(), ++m_appVal));
+        NV_OF_FENCE_POINT ready{m_appFence.Get(), m_appVal};
+        NV_OF_FENCE_POINT done{m_ofaFence.Get(), m_ofaVal + 1};
+        NV_OF_EXECUTE_INPUT_PARAMS_D3D12 ei{};
+        ei.inputFrame = m_hIn[m_cur];
+        ei.referenceFrame = m_hIn[m_cur ^ 1];
+        ei.disableTemporalHints = m_resetHints ? NV_OF_TRUE : NV_OF_FALSE;
+        ei.numFencePoints = 1;
+        ei.fencePoint = &ready;
+        NV_OF_EXECUTE_OUTPUT_PARAMS_D3D12 eo{};
+        eo.outputBuffer = m_hOut;
+        eo.fencePoint = &done;
+        const auto status = m_api.nvOFExecuteD3D12(m_hOF, &ei, &eo);
+        if (status == NV_OF_SUCCESS) {
+            m_ofaVal = done.value;
+            CHECK_HR(m_queue->Wait(m_ofaFence.Get(), m_ofaVal));
+        } else {
+            zero = true;
+            LogWarn("NVOFA execute failed (status %d); zeroing motion this frame", static_cast<int>(status));
+        }
     }
 
-    // 2) hardware optical flow: cur (input) vs prev (reference) -> S10.5 grid in m_out.
-    NV_OF_EXECUTE_INPUT_PARAMS_D3D12 ei{};
-    ei.inputFrame = m_hIn[m_cur];
-    ei.referenceFrame = m_hIn[m_cur ^ 1];
-    ei.disableTemporalHints = m_resetHints ? NV_OF_TRUE : NV_OF_FALSE;
-    NV_OF_FENCE_POINT inFp{m_appFence.Get(), m_appVal};
-    ei.numFencePoints = 1;
-    ei.fencePoint = &inFp;
-
-    NV_OF_EXECUTE_OUTPUT_PARAMS_D3D12 eo{};
-    eo.outputBuffer = m_hOut;
-    eo.outputCostBuffer = m_hCost;  // null when cost is unavailable
-    NV_OF_FENCE_POINT outFp{m_ofaFence.Get(), m_ofaVal+1};
-    eo.fencePoint = &outFp;
-
-    NV_OF_STATUS s = m_api.nvOFExecuteD3D12(m_hOF, &ei, &eo);
-    if (s != NV_OF_SUCCESS) {
-        m_resetHints = true;
-        LogWarn("NVOFA execute failed (status %d); zeroing motion this frame", static_cast<int>(s));
-        ID3D12GraphicsCommandList* cl = gpu.Begin();
-        gpu.Transition(motion, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    auto* cl = gpu.Begin();
+    gpu.Transition(motion, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (zero) {
+        gpu.RecordClearUav(motion);
+    } else {
         Consts c{};
-        c.dstW = static_cast<uint32_t>(m_tW);
-        c.dstH = static_cast<uint32_t>(m_tH);
-        c.reset = 1;
-        motionInputs(true);
-        RunPass(cl, m_psoMotion.Get(), m_out, m_cost.res ? m_cost : m_out, motion, &c);
-        motionInputs(false);
-        gpu.EndAndWait();
-        m_cur ^= 1;
-        return;
-    }
-    m_ofaVal=outFp.value;
-    m_resetHints = false;
-
-    // 3) wait for the engine (GPU-side), then flow grid -> target-resolution motion.
-    m_queue->Wait(m_ofaFence.Get(), m_ofaVal);
-    {
-        ID3D12GraphicsCommandList* cl = gpu.Begin();
-        gpu.Transition(motion, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        Consts c{};
-        c.dstW = static_cast<uint32_t>(m_tW);
-        c.dstH = static_cast<uint32_t>(m_tH);
+        c.dstW = m_tW;
+        c.dstH = m_tH;
         c.sx = static_cast<float>(m_tW) / m_inW / 32.0f;
         c.sy = static_cast<float>(m_tH) / m_inH / 32.0f;
-        // Confidence gate disabled (costLo==costHi==0 -> shader keeps every vector). The cost
-        // buffer is still produced by the engine; re-enable by setting c.costLo/c.costHi.
-        motionInputs(true);
-        RunPass(cl, m_psoMotion.Get(), m_out, m_cost.res ? m_cost : m_out, motion, &c);
-        motionInputs(false);
-        gpu.EndAndWait();
+        for (auto* tex : {&m_out, &m_in[0], &m_in[1]})
+            gpu.Transition(*tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        RunPass(cl, m_psoMotion.Get(), m_out, motion, &c);
+        for (auto* tex : {&m_out, &m_in[0], &m_in[1]})
+            gpu.Transition(*tex, D3D12_RESOURCE_STATE_COMMON);
     }
+    gpu.EndAndWait();
     m_cur ^= 1;
     m_hasPrev = true;
+    m_resetHints = zero;
 }
 
 void NvofFlow::Shutdown() {
@@ -426,30 +383,17 @@ void NvofFlow::Shutdown() {
     // violates in the driver - hence this exact order.
     if (m_ofaFence && m_event) WaitFence(m_ofaFence.Get(), m_ofaVal);
     if (m_hOF && m_api.nvOFUnregisterResourceD3D12) {
-        for (int i = 0; i < 2; ++i)
-            if (m_hIn[i]) {
-                NV_OF_UNREGISTER_RESOURCE_PARAMS_D3D12 up{};
-                up.hOFGpuBuffer = m_hIn[i];
-                m_api.nvOFUnregisterResourceD3D12(&up);
-                m_hIn[i] = nullptr;
-            }
-        if (m_hOut) {
+        for (auto* handle : {&m_hIn[0], &m_hIn[1], &m_hOut}) {
+            if (!*handle) continue;
             NV_OF_UNREGISTER_RESOURCE_PARAMS_D3D12 up{};
-            up.hOFGpuBuffer = m_hOut;
+            up.hOFGpuBuffer = *handle;
             m_api.nvOFUnregisterResourceD3D12(&up);
-            m_hOut = nullptr;
-        }
-        if (m_hCost) {
-            NV_OF_UNREGISTER_RESOURCE_PARAMS_D3D12 up{};
-            up.hOFGpuBuffer = m_hCost;
-            m_api.nvOFUnregisterResourceD3D12(&up);
-            m_hCost = nullptr;
+            *handle = nullptr;
         }
     }
     m_in[0] = GpuTexture{};
     m_in[1] = GpuTexture{};
     m_out = GpuTexture{};
-    m_cost = GpuTexture{};
     if (m_hOF && m_api.nvOFDestroy) m_api.nvOFDestroy(m_hOF);
     m_hOF = nullptr;
     m_psoColor.Reset();
@@ -466,6 +410,6 @@ void NvofFlow::Shutdown() {
     // mid-process access-violates. Leaking the handle for the life of the process is harmless.
     m_ok = false;
     m_cur=0;m_hasPrev=false;m_resetHints=true;m_appVal=0;m_ofaVal=0;
-    m_costFmt=DXGI_FORMAT_UNKNOWN;m_grid=1;
+    m_grid=1;
     m_device=nullptr;m_queue=nullptr;
 }

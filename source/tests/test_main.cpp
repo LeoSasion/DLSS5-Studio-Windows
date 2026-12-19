@@ -524,7 +524,7 @@ static void Test_VideoCachePrefix() {
     const auto directory = TempDir() / ("nrvc-" + std::to_string(GetCurrentProcessId()) +
                                         "-" + std::to_string(GetTickCount64()));
     const auto file = directory / "model.nrvc";
-    const std::vector<float> source(4, .5f);
+    const auto source = NrVideoCache::SourceDigest(std::vector<uint8_t>{3, 5, 7, 11});
     const std::vector<uint16_t> pixels(4, 17);
     {
         NrVideoCache::Store writer(directory.wstring(), 1, 1, 2, 42);
@@ -551,6 +551,17 @@ static void Test_VideoCachePrefix() {
         NrVideoCache::Store reader(directory.wstring(), 1, 1, 2, 42);
         EXPECT_TRUE(reader.ReadHalf(source) == pixels);
         EXPECT_THROWS(reader.ReadHalf(source));
+    }
+    EXPECT_TRUE(!fs::exists(file));
+    {
+        NrVideoCache::Store writer(directory.wstring(), 1, 1, 1, 42);
+        writer.WriteHalf(source, pixels);
+        writer.Finish(true);
+    }
+    {
+        NrVideoCache::Store reader(directory.wstring(), 1, 1, 1, 42);
+        const auto other = NrVideoCache::SourceDigest(std::vector<uint8_t>{3, 5, 7, 12});
+        EXPECT_THROWS(reader.ReadHalf(other));
     }
     EXPECT_TRUE(!fs::exists(file));
     fs::remove(directory);

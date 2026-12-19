@@ -21,6 +21,9 @@ import time
 from pathlib import Path
 
 
+MOTION_ENGINES = ("auto", "nvof", "nvof-fast", "lk")
+
+
 # ----------------------------------------------------------------------------- encoders
 
 # name -> (ffmpeg encoder, family). Families: nvenc (GPU), sw (CPU), prores, ffv1 (lossless).
@@ -474,8 +477,8 @@ def build_parser():
     g.add_argument("--nr-ui-correction", type=int, default=0, help="DLSSNR.UICorrection (0/1)")
     g.add_argument("--nr-auto-mask", action="store_true", help="enable DLSSNR.UseAutoMask")
     g.add_argument("--nr-motion", type=int, default=1, help="optical-flow motion vectors for NR (0/1)")
-    g.add_argument("--nr-motion-engine", choices=["auto", "nvof", "lk"], default="auto",
-                   help="flow backend: auto (NVOFA else LK) / nvof (hardware) / lk (Lucas-Kanade)")
+    g.add_argument("--nr-motion-engine", choices=MOTION_ENGINES, default="auto",
+                   help="flow backend: auto (NVOFA else LK) / nvof (hardware) / nvof-fast (1280px flow input) / lk (Lucas-Kanade)")
     g.add_argument("--nr-motion-vis", action="store_true",
                    help="output the flow visualisation instead of the NR result (debug)")
     g.add_argument("--frames", type=int, default=0, help="cap frames (0 = whole clip)")

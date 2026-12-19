@@ -62,7 +62,7 @@ struct ResidentLayer {
     void Init(const std::wstring& snippet,const std::wstring& dataPath,
               bool motionOn,int engine) {
         if (flowEnabled) {
-            useNvof=engine!=2 && nvof.Init(gpu,nw,nh,nw,nh);
+            useNvof=engine!=2 && nvof.Init(gpu,nw,nh,nw,nh,engine==3);
             if (!useNvof) flow.Init(gpu,nw,nh);
             motion=gpu.CreateTexture(nw,nh,DXGI_FORMAT_R16G16_FLOAT,true,L"stackMotion");
         }
@@ -114,7 +114,7 @@ struct ResidentLayer {
             throw ToolError("resident NR evaluation failed, code "+std::to_string(result));
         }
         if (next) post.ProcessTo(next->post,prediction,motion,reset,params.detail,params.colour,true);
-        else output=post.Process({},prediction,motion,reset,params.detail,params.colour,true);
+        else output=post.Process({},prediction,motion,reset,params.detail,params.colour,true,std::move(output));
         gpuNr+=gpu.LastGpuMs();
         gpuPost+=post.LastGpuMs();
         ++frames;
@@ -152,10 +152,10 @@ struct ResidentStack {
             passes.push_back(std::move(pass));
         }
     }
-    void Run(bool motionOn,const std::vector<uint8_t>& first,std::vector<uint8_t>& output) {
+    void Run(bool motionOn,std::vector<uint8_t>& pixels) {
         for (size_t i=0;i<passes.size();++i) {
-            passes[i]->Run(motionOn,i?nullptr:&first,
-                           i+1<passes.size()?passes[i+1].get():nullptr,output);
+            passes[i]->Run(motionOn,i?nullptr:&pixels,
+                           i+1<passes.size()?passes[i+1].get():nullptr,pixels);
         }
     }
 

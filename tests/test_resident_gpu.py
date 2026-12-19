@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 
 import numpy as np
@@ -16,6 +17,35 @@ from video_pipeline import resident_args
 @unittest.skipUnless(os.getenv("STUDIO_TEST_VIDEO_ENGINE") and os.getenv("STUDIO_TEST_RUNTIME_APP"),
                      "requires the matching Windows engine, GPU and runtime")
 class ResidentPixels(unittest.TestCase):
+    def test_packed_rgba_replay_and_motion_selection(self):
+        from gpu_runtime import GpuRuntime
+        engine = Path(os.environ["STUDIO_TEST_VIDEO_ENGINE"]).resolve()
+        gpu = GpuRuntime(os.environ["STUDIO_TEST_RUNTIME_APP"]).prepare()
+        # The width exercises row padding in both the upload and readback paths.
+        width, height, frames = 1442, 810, 6
+        source = np.random.default_rng(42).integers(0, 256, (frames, height, width, 4), np.uint8)
+        with tempfile.TemporaryDirectory() as cache:
+            def render(mode):
+                args = [engine, "--nr-video", "--nr-in", f"{width}x{height}", "--nr-pixel-format", "rgba",
+                        "--nr-cache-dir", cache, "--nr-cache-frames", str(frames), "--nr-motion-engine", mode,
+                        "--nr-fps", "24", "--nr-stability", "0", "--nr-cache-key", "packed-replay", *gpu.args()]
+                proc = subprocess.run(args, cwd=engine.parent, input=source.tobytes(), capture_output=True,
+                                      creationflags=subprocess.CREATE_NO_WINDOW, timeout=90)
+                logs = proc.stderr.decode("utf8", "replace")
+                self.assertEqual(proc.returncode, 0, logs)
+                metrics = next(json.loads(line[9:]) for line in logs.splitlines() if line.startswith("NRMETRIC "))
+                self.assertEqual(len(proc.stdout), source.nbytes)
+                return proc.stdout, metrics
+
+            initial, first = render("nvof-fast")
+            cached, replay = render("nvof-fast")
+            self.assertEqual(first["nr_evaluated_frames"], frames)
+            self.assertEqual(replay["cached_nr_frames"], frames)
+            self.assertEqual(replay["nr_evaluated_frames"], 0)
+            self.assertTrue(initial == cached, "cache replay changed packed output")
+            _, changed = render("auto")
+            self.assertEqual(changed["nr_evaluated_frames"], frames)
+
     def test_separate_model_parameters_history_and_color(self):
         from gpu_runtime import GpuRuntime
         engine = Path(os.environ["STUDIO_TEST_VIDEO_ENGINE"]).resolve()

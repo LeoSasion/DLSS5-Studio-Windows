@@ -16,32 +16,73 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Literal, get_args
 
-from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, ConfigDict, model_validator
-from PIL import Image, ImageOps, UnidentifiedImageError
 import render_engine as engine
 import nvidia_video
 import nr_video
-import studio_storage
-import studio_cleanup
-from studio_cleanup import folder_bytes
-import studio_cache
-import studio_diagnostics
-import image_normalization
-import studio_previews
-import live_preview
-import studio_sequence
-import studio_vram
-import studio_layers
-import studio_stack_image
 from gpu_runtime import GpuRuntime
-from process_runner import ProcessGroup, RenderCancelled
-from runtime_identity import pending_ota_only
-from video_pipeline import EXPORT_PARTIAL_PREFIX, source_timeline_window, stream_supported
 
+
+def check_nvenc(codec):
+    try:
+        ffmpeg = engine.find_tool("ffmpeg")
+        if not ffmpeg:
+            return False
+        pixel = "nv12" if codec == "h264_nvenc" else "p010le"
+        return subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i",
+            "color=s=640x360:r=24:d=0.05", "-frames:v", "1", "-pix_fmt", pixel, "-c:v", codec, "-f", "null", "-"],
+            capture_output=True, timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def probe_encoders():
+    codecs = [key for key in engine.CONTAINERS if key.endswith("_nvenc")]
+    # Independent one-frame probes. A busy driver can reject concurrent
+    # sessions, so retry failures alone when another codec succeeded.
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="nvenc-probe") as probes:
+        available = dict(zip(codecs, probes.map(check_nvenc, codecs)))
+    if any(available.values()):
+        for codec, ready in available.items():
+            if not ready:
+                available[codec] = check_nvenc(codec)
+    return available
+
+
+# Overlap the driver/model checks and isolated encoder probes with loading
+# the API. Both checks must finish before we accept any requests or jobs.
 ROOT = Path(__file__).parent.resolve()
+with ThreadPoolExecutor(max_workers=2, thread_name_prefix="studio-startup") as startup:
+    encoder_probe = startup.submit(probe_encoders)
+    gpu_probe = startup.submit(GpuRuntime, ROOT)
+
+    from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
+    from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+    from fastapi.staticfiles import StaticFiles
+    from pydantic import BaseModel, Field, ConfigDict, model_validator
+    from PIL import Image, ImageOps, UnidentifiedImageError
+    import studio_storage
+    import studio_cleanup
+    from studio_cleanup import folder_bytes
+    import studio_cache
+    import studio_diagnostics
+    import image_normalization
+    import studio_previews
+    import live_preview
+    import studio_sequence
+    import studio_vram
+    import studio_layers
+    import studio_stack_image
+    from process_runner import ProcessGroup, RenderCancelled
+    from runtime_identity import pending_ota_only
+    from video_pipeline import EXPORT_PARTIAL_PREFIX, source_timeline_window, stream_supported
+
+    GPU = gpu_probe.result()
+    ENCODER_AVAILABLE = encoder_probe.result()
+
+NVENC_AVAILABLE = ENCODER_AVAILABLE["h264_nvenc"]
+WINDOWS_BUILD = engine.windows_build()
+DEFAULT_CODEC = engine.default_video_codec(WINDOWS_BUILD, ENCODER_AVAILABLE)
 UPLOADS, OUTPUTS = ROOT / "uploads", ROOT / "ui_out"
 STATE_FILE = ROOT / "studio-state.json"
 UPLOADS.mkdir(exist_ok=True)
@@ -289,44 +330,6 @@ def attach_coverage(result):
             result.update(coverage=[], resumable=False)
 
 
-def check_nvenc(codec):
-    try:
-        ffmpeg = engine.find_tool("ffmpeg")
-        if not ffmpeg:
-            return False
-        pixel = "nv12" if codec == "h264_nvenc" else "p010le"
-        return subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i",
-            "color=s=640x360:r=24:d=0.05", "-frames:v", "1", "-pix_fmt", pixel, "-c:v", codec, "-f", "null", "-"],
-            capture_output=True, timeout=15,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
-def probe_encoders():
-    codecs = [key for key in engine.CONTAINERS if key.endswith("_nvenc")]
-    # Independent one-frame probes. A busy driver can reject concurrent
-    # sessions, so retry failures alone when another codec succeeded.
-    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="nvenc-probe") as probes:
-        available = dict(zip(codecs, probes.map(check_nvenc, codecs)))
-    if any(available.values()):
-        for codec, ready in available.items():
-            if not ready:
-                available[codec] = check_nvenc(codec)
-    return available
-
-
-# The encoder checks start isolated FFmpeg processes. Their startup can
-# overlap the one-time verification of the local renderer and model files.
-with ThreadPoolExecutor(max_workers=1, thread_name_prefix="studio-startup") as startup:
-    encoder_probe = startup.submit(probe_encoders)
-    GPU = GpuRuntime(ROOT)
-    ENCODER_AVAILABLE = encoder_probe.result()
-NVENC_AVAILABLE = ENCODER_AVAILABLE["h264_nvenc"]
-WINDOWS_BUILD = engine.windows_build()
-DEFAULT_CODEC = engine.default_video_codec(WINDOWS_BUILD, ENCODER_AVAILABLE)
-
-
 @api.get("/api/health")
 async def health_endpoint():
     return health()
@@ -435,7 +438,7 @@ def validate_settings(s):
             raise HTTPException(400, "保护区域超出画面范围。")
     for value, allowed in [(s.size, engine.SIZES), (s.style, engine.STYLES),
                            (s.preset, engine.PRESETS),
-                           (s.codec, engine.CONTAINERS), (s.motion_engine, ["auto", "nvof", "lk"]),
+                           (s.codec, engine.CONTAINERS), (s.motion_engine, nr_video.MOTION_ENGINES),
                            (s.audio, engine.AUDIO), (s.prores_profile, engine.PRORES_PROFILES),
                            (s.enc_preset, [f"p{i}" for i in range(1, 8)]), (s.bit_depth, [8, 10])]:
         if value not in allowed:

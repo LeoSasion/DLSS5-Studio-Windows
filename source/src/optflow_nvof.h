@@ -19,7 +19,7 @@ public:
     NvofFlow() = default;
     NvofFlow(const NvofFlow&) = delete;
     NvofFlow& operator=(const NvofFlow&) = delete;
-    bool Init(GpuContext& gpu, int inW, int inH, int targetW, int targetH);
+    bool Init(GpuContext& gpu, int inW, int inH, int targetW, int targetH, bool fast=false);
     void Shutdown();
 
     // Colour(cur) -> OF input, run NVOFA against the previous frame, flow grid -> target motion.
@@ -31,7 +31,7 @@ public:
 private:
     bool InitImpl(GpuContext& gpu,int inW,int inH,int targetW,int targetH);
     void RunPass(ID3D12GraphicsCommandList* cl, ID3D12PipelineState* pso, const GpuTexture& srv0,
-                 const GpuTexture& srv1, const GpuTexture& uav, const void* constants);
+                 const GpuTexture& uav, const void* constants);
     bool RegisterTex(GpuTexture& tex, NvOFGPUBufferHandle* outHandle);
     void WaitFence(ID3D12Fence* fence, uint64_t value);
 
@@ -49,10 +49,6 @@ private:
     NvOFGPUBufferHandle m_hIn[2]{nullptr, nullptr};
     GpuTexture m_out;
     NvOFGPUBufferHandle m_hOut = nullptr;
-    GpuTexture m_cost;  // per-cell confidence (higher = less reliable); gates flicker
-    NvOFGPUBufferHandle m_hCost = nullptr;
-    DXGI_FORMAT m_costFmt = DXGI_FORMAT_UNKNOWN;
-
     ComPtr<ID3D12Fence> m_appFence;  // app signals after writing the OF input
     ComPtr<ID3D12Fence> m_ofaFence;  // OF signals after the flow is ready
     uint64_t m_appVal = 0;
@@ -64,7 +60,6 @@ private:
     ComPtr<ID3D12PipelineState> m_psoMotion;  // S10.5 flow grid -> RG16F target motion
     ComPtr<ID3D12DescriptorHeap> m_heap;
     UINT m_descSize = 0;
-    int m_descNext = 0;
 
     int m_cur = 0;
     bool m_hasPrev = false;

@@ -503,10 +503,8 @@ def monitor_pipeline(commands, total, offset, warm, overall, args, interpolation
             for index, (name, command) in enumerate(zip(names, commands)):
                 if index == len(commands) - 1:
                     reader, sink = None, output_stream if output_stream is not None else subprocess.DEVNULL
-                elif getattr(args, "_stack_mode", None) == "resident":
-                    reader, sink = frame_pipe(pipes)
                 else:
-                    reader, sink = None, subprocess.PIPE
+                    reader, sink = frame_pipe(pipes)
                 process = subprocess.Popen(command, stdin=source, stderr=subprocess.PIPE,
                                            creationflags=CREATE_FLAGS, stdout=sink)
                 processes.append(process)
@@ -1231,14 +1229,23 @@ def restore_stream_tail(args, src, timeline, previous, work, ffmpeg, ffprobe, ra
     return restored["metrics"]
 
 
-def sdr_proxy_filter(src, rgb_input=True):
+def sdr_proxy_filter(src, rgb_input=True, *, bounds=None):
     """Explicit HDR-to-SDR conversion; never attach HDR tags to an 8-bit proxy."""
     if src.get("trc") not in {"smpte2084", "arib-std-b67"}:
         return ""
     primaries = src.get("primaries") if src.get("primaries") != "unknown" else "bt2020"
     matrix = "gbr" if rgb_input else nv.colour_tags(src)[0]
     source_range = "full" if rgb_input or src.get("range") == "pc" else "limited"
-    return (f"zscale=pin={primaries}:tin={src['trc']}:min={matrix}:rin={source_range}:p={primaries}:m=gbr:t=linear:npl=100,"
+    # Only disposable display proxies opt in. Resize during conversion to
+    # linear light, before the expensive full-float gamut and tone mapping.
+    resize = ""
+    if bounds:
+        w, h = src["w"], src["h"]
+        scale = min(1, bounds[0] / w, bounds[1] / h)
+        width, height = (max(2, int(side * scale) // 2 * 2) for side in (w, h))
+        if (width, height) != (w, h):
+            resize = f":w={width}:h={height}:filter=bicubic"
+    return (f"zscale=pin={primaries}:tin={src['trc']}:min={matrix}:rin={source_range}:p={primaries}:m=gbr:t=linear:npl=100{resize},"
             "format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=mobius:desat=0,"
             "zscale=t=bt709:m=bt709:r=limited")
 

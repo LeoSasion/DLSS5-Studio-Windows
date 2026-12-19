@@ -217,7 +217,7 @@ with gr.Blocks(title="DLSS 影像增强工作台") as demo:
                     v_size = size_controls("4K (3840×2160)")
                     v_nr = nr_controls()
                     with gr.Accordion("运动与时序 · 减少帧间闪烁", open=False):
-                        v_engine = gr.Dropdown([("自动选择（推荐）", "auto"), ("NVIDIA 光流", "nvof"), ("LK 光流", "lk")], value="auto", label="运动估计引擎")
+                        v_engine = gr.Dropdown([("自动选择（推荐）", "auto"), ("NVIDIA 光流", "nvof"), ("NVIDIA 快速光流（长边 1280）", "nvof-fast"), ("LK 光流", "lk")], value="auto", label="运动估计引擎")
                         with gr.Row():
                             v_motion = gr.Checkbox(value=True, label="启用运动补偿")
                             v_vis = gr.Checkbox(value=False, label="显示光流（调试）")

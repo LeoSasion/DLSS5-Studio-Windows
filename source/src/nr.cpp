@@ -1119,6 +1119,20 @@ int RecomposeNeuralRendering(const std::string& stageFile,const std::string& out
     return 0;
 }
 
+// An explicit side preserves aspect ratio unless both sides were specified.
+static std::pair<unsigned, unsigned> NrTargetSize(unsigned w, unsigned h, float scale,
+                                                  unsigned targetW, unsigned targetH) {
+    if (!targetW && !targetH) {
+        targetW = static_cast<unsigned>(std::llround(static_cast<double>(w) * scale));
+        targetH = static_cast<unsigned>(std::llround(static_cast<double>(h) * scale));
+    } else if (!targetH) {
+        targetH = static_cast<unsigned>(std::llround(static_cast<double>(h) * targetW / w));
+    } else if (!targetW) {
+        targetW = static_cast<unsigned>(std::llround(static_cast<double>(w) * targetH / h));
+    }
+    return {std::max(1u, targetW), std::max(1u, targetH)};
+}
+
 int RunNeuralRendering(const std::string& dllDir, int adapter, const std::string& inPath,
                        const std::string& outDir, const NrModelParams& model, float detail,
                        float colour, bool hdr, float scale, unsigned outWReq, unsigned outHReq,
@@ -1344,33 +1358,16 @@ int RunNeuralRendering(const std::string& dllDir, int adapter, const std::string
         const unsigned w = static_cast<unsigned>(img.w);
         const unsigned h = static_cast<unsigned>(img.h);
 
-        // Target (output) resolution. --nr-out W x H wins (0 on a side = keep aspect);
-        // otherwise --nr-scale; otherwise 1:1 (native, DLAA).
-        unsigned tW, tH;
-        if (outWReq || outHReq) {
-            if (outWReq && outHReq) {
-                tW = outWReq;
-                tH = outHReq;
-            } else if (outWReq) {
-                tW = outWReq;
-                tH = static_cast<unsigned>(std::llround(static_cast<double>(h) * outWReq / w));
-            } else {
-                tH = outHReq;
-                tW = static_cast<unsigned>(std::llround(static_cast<double>(w) * outHReq / h));
-            }
-        } else {
-            tW = static_cast<unsigned>(std::llround(static_cast<double>(w) * scale));
-            tH = static_cast<unsigned>(std::llround(static_cast<double>(h) * scale));
-        }
-        if (tW < 1) tW = 1;
-        if (tH < 1) tH = 1;
-
+        const auto [tW, tH] = NrTargetSize(w, h, scale, outWReq, outHReq);
         const bool isUpscale = (tW != w || tH != h);
         // Upscale with real DLSS Super Resolution first (chaining passes for any ratio), then
         // run NR at the target resolution (1:1) on that frame - the game order: DLSS upscales,
         // NR posts.
         t0 = Clock::now();
-        ImageF work = isUpscale ? UpscaleTo(gpu, ngx, srCache, img, tW, tH, hdr, srPreset) : img;
+        ImageF work;
+        if (isUpscale) work = UpscaleTo(gpu, ngx, srCache, img, tW, tH, hdr, srPreset);
+        else if (writeDiff || writeOrig) work = img;
+        else work = std::move(img);
         tUpscale += ms(t0, Clock::now());
         NrStage stage;
         size_t index = 0;
@@ -1399,7 +1396,7 @@ int RunNeuralRendering(const std::string& dllDir, int adapter, const std::string
         // its outputs are wanted - the diff/orig and the metric all use it.
         double psnr = 0, ssim = 0, maxd = 0;
         if (writeDiff || writeOrig) {
-            ImageF ref = isUpscale ? ResizeBilinear(img, tW, tH) : img;
+            ImageF ref = isUpscale ? ResizeBilinear(img, tW, tH) : std::move(img);
             if (writeOrig) SavePng8(base + "_orig.png", ref);
             if (writeDiff) {
                 const DiffStats dstat = SaveDiffPng(base + "_nr_diff.png", ref, result, 8.0f);
@@ -1490,7 +1487,7 @@ private:
 // the ffmpeg pipes, so it stays saturated. The feature is built once for the whole stream.
 static int RunNeuralRenderingVideoLegacy(const std::string& dllDir, int adapter, unsigned inW, unsigned inH,
                             const NrModelParams& model, float detail, float colour, bool hdr,
-                            float scale, unsigned outWReq, unsigned outHReq, bool motionOn,
+                            unsigned tW, unsigned tH, bool motionOn,
                             bool motionVis, int motionEngine, unsigned srPreset, bool verbose, float fps) {
     using VideoClock=std::chrono::steady_clock;
     const auto totalStart=VideoClock::now();
@@ -1501,24 +1498,6 @@ static int RunNeuralRenderingVideoLegacy(const std::string& dllDir, int adapter,
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
 
-    unsigned tW, tH;
-    if (outWReq || outHReq) {
-        if (outWReq && outHReq) {
-            tW = outWReq;
-            tH = outHReq;
-        } else if (outWReq) {
-            tW = outWReq;
-            tH = static_cast<unsigned>(std::llround(static_cast<double>(inH) * outWReq / inW));
-        } else {
-            tH = outHReq;
-            tW = static_cast<unsigned>(std::llround(static_cast<double>(inW) * outHReq / inH));
-        }
-    } else {
-        tW = static_cast<unsigned>(std::llround(static_cast<double>(inW) * scale));
-        tH = static_cast<unsigned>(std::llround(static_cast<double>(inH) * scale));
-    }
-    if (tW < 1) tW = 1;
-    if (tH < 1) tH = 1;
     const bool isUpscale = (tW != inW || tH != inH);
     LogInfo("video: %ux%u -> %ux%u, style %u, intensity %.2f, detail %.2f (pipelined)", inW, inH,
             tW, tH, model.style, model.intensity, detail);
@@ -1557,12 +1536,9 @@ static int RunNeuralRenderingVideoLegacy(const std::string& dllDir, int adapter,
                                           L"nrMotion");
     GpuTexture out = gpu.CreateTexture((int) tW, (int) tH, DXGI_FORMAT_R16G16B16A16_FLOAT, true,
                                        L"nrOutput");
-    std::vector<float> flatDepth(static_cast<size_t>(tW) * tH, 0.0f);
-    gpu.UploadR32Float(depth, flatDepth);
     gpu.Begin();
     gpu.Transition(color, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    gpu.Transition(depth, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    gpu.Transition(motion, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    gpu.RecordClearUav(depth);
     gpu.RecordClearUav(motion);
     gpu.Transition(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     gpu.EndAndWait();
@@ -1622,7 +1598,7 @@ static int RunNeuralRenderingVideoLegacy(const std::string& dllDir, int adapter,
     bool nvofActive = false;
     if (flowEnabled) {
         const bool wantNvof = (motionEngine != 2);
-        if (wantNvof) nvofActive = nvof.Init(gpu, (int) inW, (int) inH, (int) tW, (int) tH);
+        if (wantNvof) nvofActive = nvof.Init(gpu, inW, inH, tW, tH, motionEngine == 3);
         if (!nvofActive) flow.Init(gpu, (int) tW, (int) tH);
         const char* label =
             nvofActive ? "NVIDIA NVOFA (hardware)"
@@ -1729,7 +1705,7 @@ static int RunNeuralRenderingVideoLegacy(const std::string& dllDir, int adapter,
         } else {
             // No upscale, or an extreme ratio that needs the chained (CPU) path: land the
             // upscaled frame in a GPU texture and sRGB-encode it into the NR input.
-            ImageF up = isUpscale ? UpscaleTo(gpu, ngx, srCache, img, tW, tH, hdr, srPreset) : img;
+            ImageF up = isUpscale ? UpscaleTo(gpu, ngx, srCache, img, tW, tH, hdr, srPreset) : std::move(img);
             gpu.UploadRgbaFloat(origTex, up.px);
             gpu.Begin();
             gpu.Transition(origTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -1758,10 +1734,7 @@ static int RunNeuralRenderingVideoLegacy(const std::string& dllDir, int adapter,
             gpu.Transition(motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             gpu.Transition(finalU8, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             gpu.RecordFlowVis(motion, finalU8, motionVisMax);
-            gpu.EndAndWait();
-            gpu.Begin();
             gpu.Transition(motion, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            gpu.EndAndWait();
             bytes = gpu.ReadbackRgba8(finalU8);
         } else {
             stageStart=VideoClock::now();

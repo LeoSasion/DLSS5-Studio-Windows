@@ -1,6 +1,5 @@
 // Complete, bounded half-precision NR output cache. Model stages never alias postprocessing.
 #pragma once
-#include <DirectXPackedVector.h>
 #include <bcrypt.h>
 #include <array>
 #include <filesystem>
@@ -24,6 +23,14 @@ inline bool Sha256(const void* data,size_t size,Digest& result){
                       static_cast<PUCHAR>(const_cast<void*>(data)),static_cast<ULONG>(size),
                       result.data(),static_cast<ULONG>(result.size()))>=0;
 }
+template<class T>
+Digest SourceDigest(const std::vector<T>& pixels) {
+    Digest hash{};
+    if (!Sha256(pixels.data(), pixels.size()*sizeof(T), hash))
+        throw ToolError("unable to verify NR source frame");
+    return hash;
+}
+
 inline bool Eligible(unsigned w,unsigned h,uint32_t frames){
     if(!w||!h||!frames)return false;
     return static_cast<uint64_t>(w)*h*8+sizeof(FrameDigests) <= (Budget-64)/frames;
@@ -68,41 +75,28 @@ public:
     }
     bool Replay()const{return replay_&&enabled_;}
     bool Enabled()const{return enabled_;}
-    std::vector<uint16_t> ReadHalf(const std::vector<float>& source){
+    std::vector<uint16_t> ReadHalf(const Digest& source){
         if(!Replay()||count_>=header_[4])throw ToolError("NR cache identity mismatch: frame count");
-        FrameDigests saved{},actual{};
+        FrameDigests saved{};
+        Digest payload{};
         stream_.read(reinterpret_cast<char*>(&saved),sizeof(saved));
         std::vector<uint16_t> half(values_);stream_.read(reinterpret_cast<char*>(half.data()),half.size()*2);
-        if(!stream_||!Sha256(source.data(),source.size()*sizeof(float),actual.source)||saved.source!=actual.source||
-           !Sha256(half.data(),half.size()*2,actual.payload)||saved.payload!=actual.payload){
+        if(!stream_||saved.source!=source||
+           !Sha256(half.data(),half.size()*2,payload)||saved.payload!=payload){
             stream_.close();std::error_code ec;std::filesystem::remove(path_,ec);
             throw ToolError("NR cache identity mismatch: source or payload");
         }
         ++count_;return half;
     }
-    void WriteHalf(const std::vector<float>& source,const std::vector<uint16_t>& half){
+    void WriteHalf(const Digest& source,const std::vector<uint16_t>& half){
         if(!enabled_||replay_)return;
         if(count_>=header_[4]||half.size()!=values_){enabled_=false;return;}
-        FrameDigests marker{};
-        if(!Sha256(source.data(),source.size()*sizeof(float),marker.source)||
-           !Sha256(half.data(),half.size()*2,marker.payload)){enabled_=false;return;}
+        FrameDigests marker{source,{}};
+        if(!Sha256(half.data(),half.size()*2,marker.payload)){enabled_=false;return;}
         stream_.write(reinterpret_cast<const char*>(&marker),sizeof(marker));
         stream_.write(reinterpret_cast<const char*>(half.data()),half.size()*2);
         if(!stream_){enabled_=false;return;}
         ++count_;
-    }
-    // Preserve the host interface for callers that actually need float pixels.
-    std::vector<float> Read(const std::vector<float>& source){
-        const auto half=ReadHalf(source);std::vector<float> output(half.size());
-        for(size_t i=0;i<half.size();++i)output[i]=DirectX::PackedVector::XMConvertHalfToFloat(half[i]);
-        return output;
-    }
-    void Write(const std::vector<float>& source,const std::vector<float>& output){
-        if(!enabled_||replay_)return;
-        if(output.size()!=values_){enabled_=false;return;}
-        std::vector<uint16_t> half(output.size());
-        for(size_t i=0;i<output.size();++i)half[i]=DirectX::PackedVector::XMConvertFloatToHalf(output[i]);
-        WriteHalf(source,half);
     }
     void Finish(bool success){
         if(!enabled_||replay_)return;

@@ -49,9 +49,9 @@ public:
     // Uploads linear RGBA float data, converting to the texture's half format.
     void UploadRgbaFloat(GpuTexture& tex, const std::vector<float>& rgba);
     void UploadRgbaHalf(GpuTexture& tex,const std::vector<uint16_t>& rgba);
-    // A tightly packed RGBA64LE shader input. Complete the consuming submission
+    // A tightly packed RGBA8/16 shader input. Complete the consuming submission
     // before reusing this context's upload buffer for another transfer.
-    ComPtr<ID3D12Resource> StagePackedRgba16(const std::vector<uint8_t>& pixels);
+    ComPtr<ID3D12Resource> StagePackedRgba(const std::vector<uint8_t>& pixels);
     std::vector<uint16_t> ReadbackRgbaHalf(GpuTexture& tex);
     // Reads a half-float RGBA texture back as linear RGBA float.
     std::vector<float> ReadbackRgbaFloat(GpuTexture& tex);
@@ -61,7 +61,7 @@ public:
     // assert on what the downsample pass actually wrote.
     std::vector<float> ReadbackR32Float(GpuTexture& tex);
     std::vector<float> ReadbackRg16Float(GpuTexture& tex);  // two floats per pixel
-    std::vector<uint8_t> ReadbackPackedRgba(GpuTexture& tex); // UINT RGBA8/16, raw little-endian
+    std::vector<uint8_t> ReadbackPackedRgba(GpuTexture& tex, std::vector<uint8_t> reuse); // UINT RGBA8/16, raw little-endian
     std::vector<uint8_t> ReadbackRgba8(GpuTexture& tex);    // R8G8B8A8_UNORM, 4 bytes/pixel
 
     ID3D12GraphicsCommandList* Begin();
@@ -102,7 +102,8 @@ private:
     std::vector<uint8_t> ReadbackBytes(GpuTexture& tex, D3D12_PLACED_SUBRESOURCE_FOOTPRINT* fp);
     // With a null footprint, copy directly to the caller's tightly packed rows.
     template<class T>
-    std::vector<T> ReadbackRows(GpuTexture& tex, D3D12_PLACED_SUBRESOURCE_FOOTPRINT* fp);
+    std::vector<T> ReadbackRows(GpuTexture& tex, D3D12_PLACED_SUBRESOURCE_FOOTPRINT* fp,
+                                std::vector<T> bytes = {});
     int AllocDescriptor();
     D3D12_CPU_DESCRIPTOR_HANDLE CpuHandle(int index) const;
     D3D12_GPU_DESCRIPTOR_HANDLE GpuHandle(int index) const;

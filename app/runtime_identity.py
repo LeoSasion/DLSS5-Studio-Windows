@@ -111,9 +111,11 @@ class RuntimeIdentity:
                     cached = self.checked.get(path)
                     if cached is None or cached[0] != key:
                         value = hashlib.sha256()
-                        with path.open("rb") as stream:
-                            for block in iter(lambda: stream.read(1024 * 1024), b""):
-                                value.update(block)
+                        # Reuse one block for large drivers, models and media tools.
+                        block = memoryview(bytearray(max(65536, min(info.st_size, 1024 * 1024))))
+                        with path.open("rb", buffering=0) as stream:
+                            while count := stream.readinto(block):
+                                value.update(block[:count])
                         if self._stamp(path.lstat()) != key:
                             continue
                         cached = self.checked[path] = (key, value.hexdigest())

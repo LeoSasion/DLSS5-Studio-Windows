@@ -135,11 +135,16 @@ def make_preview(out, runner=None, nvenc=True, progress=None, destination=None, 
     from nr_video import probe, colour_tags
     from video_pipeline import sdr_proxy_filter
     info = probe(find_tool("ffprobe"), out)
-    tone_map = sdr_proxy_filter(info, rgb_input=info.get("matrix") == "gbr")
-    matrix, primaries, transfer = colour_tags(info)
-    conversion = tone_map or f"zscale=pin={primaries}:tin={transfer}:min={'gbr' if info.get('matrix') == 'gbr' else matrix}:rin={'full' if info.get('range') == 'pc' else 'limited'}:p=bt709:t=bt709:m=bt709:r=limited"
     width, height = (1280, 720) if playback else (1920, 1080)
-    filters = [conversion, f"scale='min({width},iw)':'min({height},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bicubic", "format=yuv420p", "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"]
+    rgb = info.get("matrix") == "gbr"
+    conversion = sdr_proxy_filter(info, rgb_input=rgb, bounds=(width, height))
+    if not conversion:
+        matrix, primaries, transfer = colour_tags(info)
+        conversion = (f"zscale=pin={primaries}:tin={transfer}:min={'gbr' if rgb else matrix}:"
+                      f"rin={'full' if info.get('range') == 'pc' else 'limited'}:p=bt709:t=bt709:m=bt709:r=limited,"
+                      f"scale='min({width},iw)':'min({height},ih)':force_original_aspect_ratio=decrease:"
+                      "force_divisible_by=2:flags=bicubic")
+    filters = [conversion, "format=yuv420p", "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"]
     # The comparison result is always muted. Preserve every frame timestamp.
     strict = ["-xerror"] if playback else []
     audio_map = ["-an"] if playback else ["-map", "0:a:0?"]

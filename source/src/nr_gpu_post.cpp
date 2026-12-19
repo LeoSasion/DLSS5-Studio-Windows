@@ -9,15 +9,15 @@ namespace {
 constexpr int kSrvCount = 6; // t0..t4 textures and t5 packed input buffer
 constexpr int kDescriptorsPerPass = kSrvCount + 3; // u0..u2
 constexpr int kDescriptorCount = 4 * kDescriptorsPerPass;
-struct Constants {
+}
+struct NrGpuPost::Constants {
     uint32_t size[2],model[2];float detail,colour,stability,weight;
     uint32_t reset,transfer,gamut,sixteen;float protect[4],skin,highlights;uint32_t guided,resident;
 };
-static_assert(sizeof(Constants)==80,"HLSL settings layout");
-}
 NrGpuPost::NrGpuPost(GpuContext& gpu,int w,int h,int nw,int nh,const NrPostSettings& settings,
-                     bool intermediate)
+                     bool intermediate,bool packedSource)
     :gpu_(gpu),settings_(settings) {
+    static_assert(sizeof(Constants)==80,"HLSL settings layout");
     const auto fp=DXGI_FORMAT_R32G32B32A32_FLOAT;
     // Both surfaces can become the next writable anchor after a history swap.
     anchor_=gpu.CreateTexture(w,h,fp,true,L"postAnchor");
@@ -28,18 +28,20 @@ NrGpuPost::NrGpuPost(GpuContext& gpu,int w,int h,int nw,int nh,const NrPostSetti
         previousProxy_=gpu.CreateTexture(nw,nh,fp,true,L"postPreviousSource");
         for(auto& t:history_)t=gpu.CreateTexture(nw,nh,fp,true,L"postHistory");
     }
-    if (intermediate) {
-        // Match the RGBA64LE reader's float division and transfer exactly. Keep
-        // alpha in its own channel because it never undergoes a transfer curve.
-        std::vector<float> lut(65536 * 4);
-        for (int i = 0; i < 65536; ++i) {
-            const float signal = static_cast<float>(i) / 65535;
+    if (intermediate || packedSource) {
+        // Use the same signal division and transfer as the CPU reader. The
+        // second component stores alpha without applying the transfer curve.
+        const int levels = settings.pixelFormat=="rgba64le" ? 65536 : 256;
+        std::vector<float> lut(levels * 4);
+        for (int i = 0; i < levels; ++i) {
+            const float signal = static_cast<float>(i) / (levels-1);
             lut[4*i] = NrPost::Decode(signal, settings.transfer);
             lut[4*i+1] = signal;
         }
-        decodeLut_ = gpu.CreateTexture(256,256,fp,false,L"postDecode16");
+        decodeLut_=gpu.CreateTexture(256,levels/256,fp,false,L"postDecode");
         gpu.UploadRgbaFloat(decodeLut_,lut);
-    } else {
+    }
+    if (!intermediate) {
         const auto format = settings.pixelFormat=="rgba64le" ? DXGI_FORMAT_R16G16B16A16_UINT
                                                              : DXGI_FORMAT_R8G8B8A8_UINT;
         packed_=gpu.CreateTexture(w,h,format,true,L"postPacked");
@@ -79,8 +81,8 @@ NrGpuPost::NrGpuPost(GpuContext& gpu,int w,int h,int nw,int nh,const NrPostSetti
     stride_=gpu.Device()->GetDescriptorHandleIncrementSize(hd.Type);
 }
 void NrGpuPost::Dispatch(ID3D12PipelineState* pso,const std::vector<GpuTexture*>& inputs,
-                         GpuTexture& output,const std::vector<uint32_t>& constants,ID3D12Resource* packedInput) {
-    CHECK(!inputs.empty()&&inputs.size()<=5&&constants.size()==sizeof(Constants)/4);
+                         GpuTexture& output,const Constants& constants,ID3D12Resource* packedInput) {
+    CHECK(!inputs.empty()&&inputs.size()<=5);
     CHECK(descriptorNext_+kDescriptorsPerPass<=kDescriptorCount);
     const int base=descriptorNext_;descriptorNext_+=kDescriptorsPerPass;
     // Each pass keeps its own descriptors until the one final fence completes.
@@ -92,7 +94,7 @@ void NrGpuPost::Dispatch(ID3D12PipelineState* pso,const std::vector<GpuTexture*>
         gpu_.Device()->CreateShaderResourceView(t?t->res.Get():nullptr,&d,cpu(i));
     }
     D3D12_SHADER_RESOURCE_VIEW_DESC raw{};
-    raw.Format=DXGI_FORMAT_R16G16B16A16_UINT;
+    raw.Format=settings_.pixelFormat=="rgba64le"?DXGI_FORMAT_R16G16B16A16_UINT:DXGI_FORMAT_R8G8B8A8_UINT;
     raw.ViewDimension=D3D12_SRV_DIMENSION_BUFFER;
     raw.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     raw.Buffer.NumElements=packedInput?static_cast<UINT>(anchor_.w)*anchor_.h:1;
@@ -110,7 +112,7 @@ void NrGpuPost::Dispatch(ID3D12PipelineState* pso,const std::vector<GpuTexture*>
     // Begin/End belong to the caller; this pass only records commands.
     auto* cmd=gpu_.CommandList();cmd->SetDescriptorHeaps(1,heaps);
     cmd->SetComputeRootSignature(signature_.Get());cmd->SetPipelineState(pso);
-    cmd->SetComputeRoot32BitConstants(0,static_cast<UINT>(constants.size()),constants.data(),0);
+    cmd->SetComputeRoot32BitConstants(0,sizeof(Constants)/4,&constants,0);
     auto table=heap_->GetGPUDescriptorHandleForHeapStart();table.ptr+=static_cast<UINT64>(base)*stride_;
     cmd->SetComputeRootDescriptorTable(1,table);
     cmd->Dispatch((output.w+7)/8,(output.h+7)/8,1);
@@ -121,8 +123,8 @@ void NrGpuPost::Prepare(const std::vector<float>& anchor,GpuTexture* modelInput)
     PrepareInput(modelInput,false);
 }
 void NrGpuPost::PreparePacked(const std::vector<uint8_t>& pixels,GpuTexture* modelInput) {
-    CHECK(decodeLut_.res && pixels.size()==static_cast<size_t>(anchor_.w)*anchor_.h*8);
-    auto input=gpu_.StagePackedRgba16(pixels);
+    CHECK(decodeLut_.res && pixels.size()==static_cast<size_t>(anchor_.w)*anchor_.h*(settings_.pixelFormat=="rgba64le"?8:4));
+    auto input=gpu_.StagePackedRgba(pixels);
     PrepareInput(modelInput,true,input.Get());
 }
 void NrGpuPost::PrepareResident(GpuTexture* modelInput) {
@@ -138,17 +140,14 @@ void NrGpuPost::PrepareInput(GpuTexture* modelInput,bool sampleScene,ID3D12Resou
     Constants c{};c.size[0]=anchor_.w;c.size[1]=anchor_.h;c.model[0]=Proxy().w;c.model[1]=Proxy().h;
     c.transfer=settings_.transfer=="pq"?1:settings_.transfer=="hlg"?2:0;
     c.gamut=c.transfer?(settings_.primaries=="smpte432"?2:settings_.primaries=="bt709"?0:1):0;
-    std::vector<uint32_t> words(sizeof(c)/4);memcpy(words.data(),&c,sizeof(c));
     descriptorNext_=0;gpu_.Begin();
     if(packedInput) {
         // Decode the full canvas before proxy reduction and sparse sampling.
         Constants unpack=c;
         unpack.sixteen=1;
-        std::vector<uint32_t> decodeWords(sizeof(unpack)/4);
-        memcpy(decodeWords.data(),&unpack,sizeof(unpack));
-        Dispatch(prepare_.Get(),{nullptr,nullptr,&decodeLut_},anchor_,decodeWords,packedInput);
+        Dispatch(prepare_.Get(),{nullptr,nullptr,&decodeLut_},anchor_,unpack,packedInput);
     }
-    if(!aliasProxy_)Dispatch(prepare_.Get(),{&anchor_},proxy_,words);
+    if(!aliasProxy_)Dispatch(prepare_.Get(),{&anchor_},proxy_,c);
     if(modelInput) {
         gpu_.Transition(Proxy(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         gpu_.Transition(*modelInput,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -159,8 +158,7 @@ void NrGpuPost::PrepareInput(GpuTexture* modelInput,bool sampleScene,ID3D12Resou
         // reader. Append the small copy to the existing preparation submission.
         c.resident=1;
         c.model[0]=sceneGrid_.w/3;c.model[1]=sceneGrid_.h;
-        memcpy(words.data(),&c,sizeof(c));
-        Dispatch(prepare_.Get(),{&anchor_},sceneGrid_,words);
+        Dispatch(prepare_.Get(),{&anchor_},sceneGrid_,c);
         sceneRgb_=gpu_.ReadbackR32Float(sceneGrid_);
     } else gpu_.EndAndWait();
 }
@@ -178,11 +176,12 @@ std::vector<float> NrGpuPost::SceneGray() const {
     return gray;
 }
 std::vector<uint8_t> NrGpuPost::Process(const std::vector<float>& anchor,
-    GpuTexture& neural,GpuTexture& motion,bool reset,float detail,float colour,bool batchNr) {
+    GpuTexture& neural,GpuTexture& motion,bool reset,float detail,float colour,bool batchNr,
+    std::vector<uint8_t> reuse) {
     lastGpuMs_=0;
     if(detail==0)return NrPost::Pack(anchor,settings_); // retain exact host round trip
     CHECK(packed_.res);
-    return Compose(nullptr,neural,motion,reset,detail,colour,batchNr);
+    return Compose(nullptr,neural,motion,reset,detail,colour,batchNr,std::move(reuse));
 }
 void NrGpuPost::ProcessTo(NrGpuPost& next,GpuTexture& neural,GpuTexture& motion,
                           bool reset,float detail,float colour,bool batchNr) {
@@ -192,7 +191,7 @@ void NrGpuPost::ProcessTo(NrGpuPost& next,GpuTexture& neural,GpuTexture& motion,
     Compose(&next.anchor_,neural,motion,reset,detail,colour,batchNr);
 }
 std::vector<uint8_t> NrGpuPost::Compose(GpuTexture* nextAnchor,GpuTexture& neural,GpuTexture& motion,
-                                        bool reset,float detail,float colour,bool batchNr) {
+                                        bool reset,float detail,float colour,bool batchNr,std::vector<uint8_t> result) {
     Constants c{};c.size[0]=anchor_.w;c.size[1]=anchor_.h;c.model[0]=Proxy().w;c.model[1]=Proxy().h;
     c.detail=detail;c.colour=colour;c.stability=settings_.stability;
     c.weight=std::min(.90f,std::exp(-1.0f/(std::max(1.0f,settings_.fps)*.08f))*settings_.stability);
@@ -202,30 +201,28 @@ std::vector<uint8_t> NrGpuPost::Compose(GpuTexture* nextAnchor,GpuTexture& neura
     c.sixteen=c.resident||settings_.pixelFormat=="rgba64le";
     c.guided=settings_.Guided(anchor_.w,anchor_.h,Proxy().w,Proxy().h);
     std::copy(settings_.protect.begin(),settings_.protect.end(),c.protect);c.skin=settings_.protectSkin;c.highlights=settings_.protectHighlights;
-    std::vector<uint32_t> words(sizeof(c)/4);memcpy(words.data(),&c,sizeof(c));
     descriptorNext_=0;
     if(!batchNr)gpu_.Begin();
     const unsigned timestampSlot=batchNr?1:0;
     gpu_.RecordTimestampBegin(timestampSlot);
     GpuTexture* correction=&delta_;
     if(settings_.stability>0) {
-        Dispatch(stabilize_.Get(),{&neural,&Proxy(),&previousProxy_,&history_[current_^1],&motion},history_[current_],words);
+        Dispatch(stabilize_.Get(),{&neural,&Proxy(),&previousProxy_,&history_[current_^1],&motion},history_[current_],c);
         correction=&history_[current_];
         if(c.guided) {
             // Previous proxy has just had its last read. Reuse it for packed
             // gains before the normal proxy swap, keeping history linear.
-            Dispatch(correction_.Get(),{correction,&Proxy()},previousProxy_,words);
+            Dispatch(correction_.Get(),{correction,&Proxy()},previousProxy_,c);
             correction=&previousProxy_;
         }
-    } else Dispatch(correction_.Get(),{&neural,&Proxy()},delta_,words);
-    if(nextAnchor)Dispatch(compose_.Get(),{&anchor_,correction,&decodeLut_},*nextAnchor,words);
-    else Dispatch(compose_.Get(),{&anchor_,correction},packed_,words);
+    } else Dispatch(correction_.Get(),{&neural,&Proxy()},delta_,c);
+    if(nextAnchor)Dispatch(compose_.Get(),{&anchor_,correction,&decodeLut_},*nextAnchor,c);
+    else Dispatch(compose_.Get(),{&anchor_,correction},packed_,c);
     gpu_.RecordTimestampEnd(timestampSlot);
     // Only the final pass appends a packed copy. Both paths submit the same
     // timestamp slots and advance the layer's own history after completion.
-    std::vector<uint8_t> result;
     if(nextAnchor)gpu_.EndAndWait();
-    else result=gpu_.ReadbackPackedRgba(packed_);
+    else result=gpu_.ReadbackPackedRgba(packed_,std::move(result));
     lastGpuMs_=gpu_.LastGpuMs(timestampSlot);
     if(settings_.stability>0) {
         if(aliasProxy_)std::swap(anchor_,previousProxy_);

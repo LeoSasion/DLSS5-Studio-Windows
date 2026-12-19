@@ -1161,6 +1161,31 @@ class VideoPipelineTests(unittest.TestCase):
             pixels=np.frombuffer(raw,np.uint8).reshape(-1,64,64,3)
             self.assertEqual(pixels[:,0,0,0].tolist(),[0,85,170,255])
 
+    def test_single_layer_uses_buffered_frame_pipes_and_forwards_eof(self):
+        # Transfer more than a pipe buffer, then read to EOF on both edges.
+        copy = [sys.executable, "-c", "import sys,shutil;shutil.copyfileobj(sys.stdin.buffer,sys.stdout.buffer)"]
+        data = bytes(range(256)) * 20000
+        with tempfile.TemporaryFile() as src, tempfile.TemporaryFile() as dst, \
+                patch.object(video_pipeline, "frame_pipe", wraps=video_pipeline.frame_pipe) as pipes:
+            src.write(data)
+            src.seek(0)
+            video_pipeline.monitor_pipeline([copy] * 3, 1, 0, 0, 1, SimpleNamespace(stall_timeout=10),
+                                            input_stream=src, output_stream=dst)
+            self.assertEqual(pipes.call_count, 2)
+            dst.seek(0)
+            self.assertTrue(dst.read() == data)
+
+    def test_hdr_proxy_resize_is_display_only_and_preserves_aspect(self):
+        src = dict(w=3840, h=2160, trc="smpte2084", primaries="bt2020", matrix="bt2020nc", range="tv")
+        proxy = video_pipeline.sdr_proxy_filter(src, bounds=(1280, 720))
+        self.assertLess(proxy.index(":w=1280:h=720"), proxy.index("tonemap="))
+        portrait = dict(src, w=2160, h=3840, trc="arib-std-b67")
+        self.assertIn(":w=404:h=720", video_pipeline.sdr_proxy_filter(portrait, bounds=(1280, 720)))
+        self.assertNotIn(":w=", video_pipeline.sdr_proxy_filter(src))
+        small = dict(src, w=640, h=360)
+        self.assertEqual(video_pipeline.sdr_proxy_filter(small),
+                         video_pipeline.sdr_proxy_filter(small, bounds=(1280, 720)))
+
     def test_hdr_source_display_proxy_preserves_vfr_pts_and_reports_real_progress(self):
         source=self.root/"hdr-vfr.mkv"
         self.command(["-itsoffset","0.125","-f","lavfi","-i","nullsrc=s=256x64:r=20:d=2.5,format=gbrp16le,geq=r='X/W*65535':g='X/W*32767':b='X/W*16383'",

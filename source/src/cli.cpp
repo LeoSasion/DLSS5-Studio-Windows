@@ -310,7 +310,8 @@ Options ParseArgs(int argc, char** argv, bool* wantHelp) {
             if (e == "auto") o.nrMotionEngine = 0;
             else if (e == "nvof") o.nrMotionEngine = 1;
             else if (e == "lk") o.nrMotionEngine = 2;
-            else throw ToolError("--nr-motion-engine must be auto, nvof or lk");
+            else if (e == "nvof-fast") o.nrMotionEngine = 3;
+            else throw ToolError("--nr-motion-engine must be auto, nvof, nvof-fast or lk");
         } else if (a == "--nr-scale") {
             o.nrScale = toFloat(need(i, "--nr-scale"), "--nr-scale");
         } else if (a == "--nr-width") {

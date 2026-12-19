@@ -5,8 +5,8 @@
 #include "nr_resident_stack.inc"
 namespace {
 int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned inH,
-                    const NrModelParams& model,float detail,float colour,bool hdr,float scale,
-                    unsigned outWReq,unsigned outHReq,bool motionOn,bool motionVis,int motionEngine,
+                    const NrModelParams& model,float detail,float colour,bool hdr,
+                    unsigned tW,unsigned tH,bool motionOn,bool motionVis,int motionEngine,
                     unsigned srPreset,bool verbose,const NrPostSettings& post,
                     const std::vector<NrImageLayer>& layers) {
     const bool resident=!layers.empty();
@@ -18,13 +18,6 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
     const bool signalHdr=post.transfer!="sdr";
     const bool wide=signalHdr&&post.primaries!="bt709";
     const bool p3=signalHdr&&post.primaries=="smpte432";
-    unsigned tW=outWReq,tH=outHReq;
-    if(tW&&!tH)tH=static_cast<unsigned>(std::llround(static_cast<double>(inH)*tW/inW));
-    else if(tH&&!tW)tW=static_cast<unsigned>(std::llround(static_cast<double>(inW)*tH/inH));
-    else if(!tW&&!tH){tW=static_cast<unsigned>(std::llround(inW*scale));tH=static_cast<unsigned>(std::llround(inH*scale));}
-    tW=std::max(1u,tW);tH=std::max(1u,tH);
-    if(tW>16384 || tH>16384 || static_cast<uint64_t>(tW)*tH>100000000)
-        throw ToolError("video output exceeds the supported resource budget");
     const unsigned nW=std::max(1u,static_cast<unsigned>(std::lround(tW*post.renderScale)));
     const unsigned nH=std::max(1u,static_cast<unsigned>(std::lround(tH*post.renderScale)));
     GpuContext gpu;gpu.Initialize(false,adapter);
@@ -36,7 +29,7 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
     const bool flowEnabled=!resident&&(motionOn||motionVis||post.stability>0);
     OpticalFlow flow;NvofFlow nvof;bool nvofActive=false;
     if(flowEnabled){
-        if(motionEngine!=2)nvofActive=nvof.Init(gpu,nW,nH,nW,nH);
+        if(motionEngine!=2)nvofActive=nvof.Init(gpu,nW,nH,nW,nH,motionEngine==3);
         if(!nvofActive)flow.Init(gpu,nW,nH);
     }
     uint64_t signature=NrVideoCache::Hash(post.cacheKey.data(),post.cacheKey.size());
@@ -44,7 +37,10 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
         model.uiCorrection,static_cast<unsigned>(motionOn),static_cast<unsigned>(motionEngine),srPreset,static_cast<unsigned>(hdr)};
     const float controls[]={model.intensity,model.localStructure,model.localTone,model.skinStructure,model.globalTone};
     signature=NrVideoCache::Hash(identity,sizeof(identity),signature);
-    const uint32_t algorithm[]={7,static_cast<uint32_t>(vsr->Available()),motionOn?(nvofActive?1u:2u):0u};
+    // Native-size inputs are checked before unpacking. Keep the old hash of
+    // the actual upscaled pixels when an external upscaler supplies the anchor.
+    const bool nativeSize=tW==inW && tH==inH;
+    const uint32_t algorithm[]={nativeSize?8u:7u,static_cast<uint32_t>(vsr->Available()),motionOn?(nvofActive?1u:2u):0u};
     signature=NrVideoCache::Hash(algorithm,sizeof(algorithm),signature);
     signature=NrVideoCache::Hash(controls,sizeof(controls),signature);
     signature=NrVideoCache::Hash(&post.fps,sizeof(post.fps),signature);
@@ -74,12 +70,11 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
     if(needsModel) {
         color=gpu.CreateTexture(nW,nH,DXGI_FORMAT_R16G16B16A16_FLOAT,true,L"nrProxy");
         depth=gpu.CreateTexture(nW,nH,DXGI_FORMAT_R32_FLOAT,true,L"nrDepth");
-        gpu.UploadR32Float(depth,std::vector<float>(static_cast<size_t>(nW)*nH,0));
     }
     if(flowEnabled)motion=gpu.CreateTexture(nW,nH,DXGI_FORMAT_R16G16_FLOAT,true,L"nrMotion");
     if(needsModel&&!motionOn)zeroMotion=gpu.CreateTexture(nW,nH,DXGI_FORMAT_R16G16_FLOAT,true,L"nrZeroMotion");
     gpu.Begin();
-    if(needsModel)gpu.Transition(depth,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if(needsModel)gpu.RecordClearUav(depth);
     if(motion.res)gpu.RecordClearUav(motion);
     if(zeroMotion.res)gpu.RecordClearUav(zeroMotion);
     gpu.EndAndWait();
@@ -100,9 +95,11 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
     std::vector<std::unique_ptr<SrStage>> srCache;
     ResidentStack stack;
     std::unique_ptr<NrGpuPost> gpuPost;
+    // Subtitle masks and diagnostics still consume a CPU anchor.
+    const bool packedInput=resident || (nativeSize && !motionVis && !post.protectSubtitles && detail!=0);
     if(resident) {
         stack.Init(gpu,ngx,fwd,snippet,dataPath,layers,tW,tH,motionOn,motionEngine);
-    } else gpuPost=std::make_unique<NrGpuPost>(gpu,tW,tH,nW,nH,post);
+    } else gpuPost=std::make_unique<NrGpuPost>(gpu,tW,tH,nW,nH,post,false,packedInput);
     LogInfo("post backend: GPU FP32 residual, cubic history, gain-compensated trust");
     const bool sixteen=post.pixelFormat=="rgba64le";
     const size_t inPixels=static_cast<size_t>(inW)*inH;
@@ -112,23 +109,24 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
     constexpr size_t outputBudget=64ull*1024*1024;
     const size_t targetPixels=static_cast<size_t>(tW)*tH;
     const size_t packedBytes=targetPixels*4*(sixteen?2:1);
-    const size_t cacheBytes=targetPixels*4*sizeof(float)+static_cast<size_t>(nW)*nH*4*sizeof(uint16_t);
+    const size_t cacheBytes=sizeof(NrVideoCache::Digest)+static_cast<size_t>(nW)*nH*4*sizeof(uint16_t);
     const bool writeCache=!replay&&!motionVis&&cache&&cache->Enabled();
     const bool deferCache=writeCache&&packedBytes+cacheBytes<=outputBudget;
     // Shift 64 MiB of input prefetch to output when predictions travel
     // with the frame. Count the packet owned by the writer in this allowance.
     const size_t inputBudget=deferCache?outputBudget:2*outputBudget;
     const size_t slots=deferCache?2*outputBudget/(packedBytes+cacheBytes)-1:outputBudget/packedBytes;
-    struct Frame {ImageF image;std::vector<uint8_t> packed;bool reset=false;};
+    struct Frame {ImageF image;std::vector<uint8_t> packed;NrVideoCache::Digest source{};bool reset=false;};
     const size_t prefetch=std::clamp<size_t>(inputBudget/std::max<size_t>(1,inPixels*16),1,4);
     FrameQueue<Frame> inputQueue(prefetch);
-    // One for the reader, one in flight, plus the bounded prefetch queue.
+    // A buffer goes from reader to GPU upload, then is reused for readback
+    // and returned by the writer. At 4K this avoids a fresh 63 MiB per frame.
     FrameQueue<std::vector<uint8_t>> packedPool(prefetch+2);
-    if(resident) for(size_t i=0;i<prefetch+2;++i)
+    if(packedInput) for(size_t i=0;i<prefetch+2;++i)
         packedPool.push(std::vector<uint8_t>(inputBytes));
     struct OutputFrame {
         std::vector<uint8_t> bytes;
-        std::vector<float> source;
+        NrVideoCache::Digest source{};
         std::vector<uint16_t> prediction;
     };
     FrameQueue<OutputFrame> outputQueue(std::clamp<size_t>(slots,1,4));
@@ -136,31 +134,33 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
     std::atomic<bool> ioFailed{false};
     std::atomic<uint64_t> unpackNs{0},writeNs{0},cacheNs{0};
     const double initialization=elapsed(start);
+    SceneHistory scenes;
+    const int gw=std::max(1u,64*inW/std::max(inW,inH)),gh=std::max(1u,64*inH/std::max(inW,inH));
     std::thread reader([&]{
         try {
-            const int levels=resident?0:(sixteen?65536:256);
+            const int levels=packedInput?0:(sixteen?65536:256);
             std::vector<float> decode(levels),alpha(levels);
             for(int i=0;i<levels;++i){
                 alpha[i]=static_cast<float>(i)/(levels-1);
                 decode[i]=NrPost::Decode(alpha[i],post.transfer);
             }
-            std::vector<uint8_t> bytes(resident?0:inputBytes);
-            SceneHistory scenes;
-            const int gw=std::max(1,static_cast<int>(64ull*inW/std::max(inW,inH))),gh=std::max(1,static_cast<int>(64ull*inH/std::max(inW,inH)));
+            std::vector<uint8_t> bytes(packedInput?0:inputBytes);
             while(!ioFailed.load()){
-                if (resident && !packedPool.pop(bytes)) break;
+                if (packedInput && !packedPool.pop(bytes)) break;
                 size_t got=0;
                 while(got<inputBytes&&!ioFailed.load()){const size_t n=std::fread(bytes.data()+got,1,inputBytes-got,stdin);if(!n)break;got+=n;}
                 if(got==0)break;
                 if(got!=inputBytes){ioFailed=true;LogErr("truncated raw video frame (%zu/%zu bytes)",got,inputBytes);break;}
                 const auto t=Clock::now();
-                if (resident) {
-                    Frame pending;
-                    pending.packed.swap(bytes);
-                    if (!inputQueue.push(std::move(pending))) break;
+                Frame frame;
+                if(nativeSize && (replay || cacheWritable.load()))
+                    frame.source=NrVideoCache::SourceDigest(bytes);
+                if (packedInput) {
+                    frame.packed.swap(bytes);
+                    if (!inputQueue.push(std::move(frame))) break;
                     continue;
                 }
-                Frame frame;frame.image.w=inW;frame.image.h=inH;frame.image.px.resize(inPixels*4);
+                frame.image.w=inW;frame.image.h=inH;frame.image.px.resize(inPixels*4);
                 auto unpack=[&](auto sample){
                     float* dst=frame.image.px.data();
                     for(size_t i=0;i<inPixels*4;i+=4){
@@ -198,6 +198,7 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
                 cacheNs+=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-cacheStart).count();
                 if(!cache->Enabled())cacheWritable=false;
             }
+            if(packedInput)packedPool.push(std::move(packet.bytes));
             packet=OutputFrame{};
         }
         if(std::fflush(stdout)!=0)ioFailed=true;
@@ -213,23 +214,33 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
             if(ioFailed.load()){failed=true;break;}
             OutputFrame packet;
             auto& bytes=packet.bytes;
+            bytes.swap(frame.packed);
             if (resident) {
-                stack.Run(motionOn,frame.packed,bytes);
-                packedPool.push(std::move(frame.packed));
+                stack.Run(motionOn,bytes);
             } else {
                 auto t=Clock::now();
-                ImageF anchor=vsr->Available()?vsr->Upscale(frame.image):((tW!=inW||tH!=inH)?UpscaleTo(gpu,ngx,srCache,frame.image,tW,tH,signalHdr||hdr,srPreset):std::move(frame.image));
-                gpuPost->Prepare(anchor.px,(!replay&&!motionVis)?&color:nullptr);
+                ImageF anchor;
+                if(packedInput) {
+                    gpuPost->PreparePacked(bytes,needsModel?&color:nullptr);
+                    frame.reset=scenes.Update(gpuPost->SceneGray(),gw,gh,post.fps);
+                } else {
+                    if(vsr->Available())anchor=vsr->Upscale(frame.image);
+                    else if(tW!=inW||tH!=inH)anchor=UpscaleTo(gpu,ngx,srCache,frame.image,tW,tH,signalHdr||hdr,srPreset);
+                    else anchor=std::move(frame.image);
+                    if(!nativeSize && (replay || cacheWritable.load()))
+                        frame.source=NrVideoCache::SourceDigest(anchor.px);
+                    gpuPost->Prepare(anchor.px,needsModel?&color:nullptr);
+                }
                 uploadMs+=elapsed(t);
                 t=Clock::now();
-                if(flowEnabled){
+                if(flowEnabled && (!replay || post.stability>0)){
                     if(nvofActive)nvof.Compute(gpu,gpuPost->Proxy(),motion,frame.reset);
                     else {auto* cmd=gpu.Begin();flow.Record(cmd,gpuPost->Proxy(),motion,frame.reset);gpu.EndAndWait();}
                 }
                 flowMs+=elapsed(t);
                 std::vector<uint16_t> nrPixels;
                 if(!motionVis&&replay){
-                    t=Clock::now();nrPixels=cache->ReadHalf(anchor.px);readbackMs+=elapsed(t);++cachedFrames;
+                    t=Clock::now();nrPixels=cache->ReadHalf(frame.source);readbackMs+=elapsed(t);++cachedFrames;
                 }else if(!motionVis){
                     t=Clock::now();
                     auto* cmd=gpu.Begin();
@@ -252,7 +263,7 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
                         gpuNrMs+=gpu.LastGpuMs();
                         if(!deferCache){
                             const auto cacheStart=Clock::now();
-                            cache->WriteHalf(anchor.px,nrPixels);
+                            cache->WriteHalf(frame.source,nrPixels);
                             cacheNs+=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-cacheStart).count();
                             cacheWritable=cache->Enabled();
                         }
@@ -272,14 +283,14 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
                     bytes=NrPost::Pack(result,post);
                 } else {
                     if(replay)gpu.UploadRgbaHalf(output,nrPixels);
-                    bytes=gpuPost->Process(anchor.px,output,motion,frame.reset,detail,colour,batchNr);
+                    bytes=gpuPost->Process(anchor.px,output,motion,frame.reset,detail,colour,batchNr,std::move(bytes));
                     if(batchNr)gpuNrMs+=gpu.LastGpuMs();
                     gpuPostMs+=gpuPost->LastGpuMs();
                     if(post.protectSubtitles&&detail!=0)NrPost::RestoreSubtitles(anchor.px,tW,tH,post,bytes);
                 }
                 composeMs+=elapsed(t);
                 if(deferCache&&!nrPixels.empty()){
-                    packet.source=std::move(anchor.px);
+                    packet.source=frame.source;
                     packet.prediction=std::move(nrPixels);
                 }
             }
@@ -321,18 +332,16 @@ int RunNeuralRenderingVideo(const std::string& dllDir,int adapter,unsigned inW,u
     // excessive geometry must never enter the stream-copy fast path.
     if(!inW||!inH||inW>16384||inH>16384||static_cast<uint64_t>(inW)*inH>100000000)
         throw ToolError("invalid video source dimensions");
-    unsigned targetW=outWReq,targetH=outHReq;
-    if(targetW&&!targetH)targetH=static_cast<unsigned>(std::llround(static_cast<double>(inH)*targetW/inW));
-    else if(targetH&&!targetW)targetW=static_cast<unsigned>(std::llround(static_cast<double>(inW)*targetH/inH));
-    else if(!targetW&&!targetH){targetW=static_cast<unsigned>(std::llround(inW*scale));targetH=static_cast<unsigned>(std::llround(inH*scale));}
-    targetW=std::max(1u,targetW);targetH=std::max(1u,targetH);
+    const auto [targetW,targetH]=NrTargetSize(inW,inH,scale,outWReq,outHReq);
+    if(targetW>16384 || targetH>16384 || static_cast<uint64_t>(targetW)*targetH>100000000)
+        throw ToolError("video output exceeds the supported resource budget");
     if (!layers.empty()) {
         if (targetW!=inW || targetH!=inH || layers.size()<2 || layers.size()>5 || motionVis ||
             post.pixelFormat!="rgba64le" || post.protectSubtitles || !post.cacheDir.empty())
             throw ToolError("unsupported resident stack geometry or controls");
         try {
             const auto& first=layers.front();
-            return RunVideoQuality(dllDir,adapter,inW,inH,first.model,first.detail,first.colour,hdr,scale,
+            return RunVideoQuality(dllDir,adapter,inW,inH,first.model,first.detail,first.colour,hdr,
                                    targetW,targetH,motionOn,false,motionEngine,srPreset,verbose,first.post,layers);
         } catch(const std::exception& e) {
             // Initialisation failed before the raw reader/writer started.
@@ -344,12 +353,8 @@ int RunNeuralRenderingVideo(const std::string& dllDir,int adapter,unsigned inW,u
         return CopyRawVideo(inW,inH,post.pixelFormat=="rgba64le");
     NrPostSettings effective=post;
     if(!post.cacheDir.empty()){
-        unsigned w=outWReq,h=outHReq;
-        if(w&&!h)h=static_cast<unsigned>(std::llround(static_cast<double>(inH)*w/inW));
-        else if(h&&!w)w=static_cast<unsigned>(std::llround(static_cast<double>(inW)*h/inH));
-        else if(!w&&!h){w=static_cast<unsigned>(std::llround(inW*scale));h=static_cast<unsigned>(std::llround(inH*scale));}
-        w=std::max(1u,static_cast<unsigned>(std::lround(w*post.renderScale)));
-        h=std::max(1u,static_cast<unsigned>(std::lround(h*post.renderScale)));
+        const auto w=std::max(1L,std::lround(targetW*post.renderScale));
+        const auto h=std::max(1L,std::lround(targetH*post.renderScale));
         if(!NrVideoCache::Eligible(w,h,post.cacheFrames)||motionVis){
             effective.cacheDir.clear();effective.cacheFrames=0;
             LogInfo("NR cache: not eligible (complete stage exceeds 1 GiB or diagnostic mode)");
@@ -358,7 +363,7 @@ int RunNeuralRenderingVideo(const std::string& dllDir,int adapter,unsigned inW,u
     const bool tryVsr=VideoVsr::Built() && !hdr && post.transfer=="sdr" && post.pixelFormat=="rgba" &&
         ((outWReq>inW)||(outHReq>inH)||(!outWReq&&!outHReq&&scale>1));
     if(!effective.Enabled()&&!tryVsr)return RunNeuralRenderingVideoLegacy(dllDir,adapter,inW,inH,model,detail,colour,hdr,
-        scale,outWReq,outHReq,motionOn,motionVis,motionEngine,srPreset,verbose,post.fps);
-    return RunVideoQuality(dllDir,adapter,inW,inH,model,detail,colour,hdr,scale,outWReq,outHReq,
+        targetW,targetH,motionOn,motionVis,motionEngine,srPreset,verbose,post.fps);
+    return RunVideoQuality(dllDir,adapter,inW,inH,model,detail,colour,hdr,targetW,targetH,
         motionOn,motionVis,motionEngine,srPreset,verbose,effective,layers);
 }

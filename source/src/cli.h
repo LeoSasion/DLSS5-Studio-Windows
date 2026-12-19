@@ -64,7 +64,7 @@ struct Options {
     bool nrOrig = false;   // also write <name>_orig.png
     bool nrMotion = true;     // video: estimate optical-flow motion vectors for NR (on by default)
     bool nrMotionVis = false; // video: output the flow visualisation instead of the NR result
-    int nrMotionEngine = 0;   // video flow backend: 0 auto (NVOFA else LK), 1 nvof, 2 lk
+    int nrMotionEngine = 0;   // video flow backend: 0 auto (NVOFA else LK), 1 nvof, 2 lk, 3 nvof-fast
     unsigned nrSrPreset = 0;  // DLSS SR model preset for the upscale stage (0 = driver default,
                               // 1..15 = A..O; J/K/L/M are the transformer presets)
     unsigned slFeature = 1004;
