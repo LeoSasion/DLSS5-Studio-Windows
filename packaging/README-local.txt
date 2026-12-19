@@ -1,4 +1,4 @@
-DLSS Studio · Windows x64 · v1.5.1 · 正式版
+DLSS Studio · Windows x64 · v1.5.2 · 正式版
 
 双击 DLSS Studio.exe 打开工作台。首次使用可在首页查看设备、应用推荐设置，再点击示例试用图片或视频。完整包内置 Python、FFmpeg 和 NR 310.9.16.0。需要 Windows 10/11 x64、兼容的 NVIDIA RTX 30、40 或 50 系显卡及驱动。缺少 WebView2 时，确认使用包内的微软离线安装程序即可。
 
@@ -28,4 +28,4 @@ DLSS Studio · Windows x64 · v1.5.1 · 正式版
 
 本地构建包含工作台、内置 Python、FFmpeg、原生引擎及按显卡选用的 NR 组件。需要兼容的 NVIDIA 显卡与驱动。可选 Maxine 与 FRUC 运行库未随此包分发，相关功能依本机可用组件而定。第三方说明见 licenses 和 THIRD-PARTY-NOTICES.md。根目录 manifest.json 供文件完整性核对使用。
 
-公开更新包及校验文件见 https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.1
+公开更新包及校验文件见 https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.2

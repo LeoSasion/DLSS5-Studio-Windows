@@ -1195,29 +1195,64 @@ class VideoPipelineTests(unittest.TestCase):
             self.assertTrue(dst.read() == data)
 
     @unittest.skipUnless(os.name == "nt", "buffered Windows frame pipes")
-    def test_prepared_engine_consumes_once_or_closes_on_pause(self):
+    def test_prepared_segment_consumes_once_or_closes_on_pause(self):
         args = SimpleNamespace(stall_timeout=10)
         command = ["video2dlssnr.exe", "--nr-video"]
+        decode = ["ffmpeg.exe", "-i", "input.mp4"]
+        generate = [sys.executable, "-c", "import sys;sys.stdout.buffer.write(bytes(range(256))*20000)"]
         copy = [sys.executable, "-c", "import sys,shutil;shutil.copyfileobj(sys.stdin.buffer,sys.stdout.buffer)"]
         spawn = subprocess.Popen
-        self.addCleanup(video_pipeline.discard_prepared_engine, args)
-        with patch.object(subprocess, "Popen", side_effect=lambda cmd, **kw: spawn(copy, **kw)) as start:
-            video_pipeline.prepare_next_engine(args, copy)
+        self.addCleanup(video_pipeline.discard_prepared_segment, args)
+        with patch.object(subprocess, "Popen", side_effect=lambda cmd, **kw: spawn(generate if cmd==decode else copy, **kw)) as start:
+            video_pipeline.prepare_next_segment(args, decode, copy)
             start.assert_not_called()
-            video_pipeline.prepare_next_engine(args, command)
-            pending = args._prepared_engine[1]
-            video_pipeline.discard_prepared_engine(args)
-            self.assertIsNotNone(pending.poll())
-            video_pipeline.prepare_next_engine(args, command)
-        with tempfile.TemporaryFile() as src, tempfile.TemporaryFile() as dst:
-            data = bytes(range(256)) * 20000
-            src.write(data)
-            src.seek(0)
-            video_pipeline.monitor_pipeline([copy, command, copy], 1, 0, 0, 1, args,
-                                            input_stream=src, output_stream=dst)
+            video_pipeline.prepare_next_segment(args, decode, command)
+            pending = args._prepared_segment[1]
+            video_pipeline.discard_prepared_segment(args)
+            self.assertTrue(all(p.poll() is not None and p.stderr.closed for p in pending))
+            video_pipeline.prepare_next_segment(args, decode, command)
+        with tempfile.TemporaryFile() as dst:
+            metrics = video_pipeline.monitor_pipeline([decode, command, copy], 1, 0, 0, 1, args, output_stream=dst)
+            self.assertTrue(metrics["prepared_input"])
             dst.seek(0)
-            self.assertTrue(dst.read() == data)
-        self.assertFalse(hasattr(args, "_prepared_engine"))
+            self.assertTrue(dst.read() == bytes(range(256)) * 20000)
+        self.assertFalse(hasattr(args, "_prepared_segment"))
+
+    @unittest.skipUnless(os.name == "nt", "buffered Windows frame pipes")
+    def test_prepared_segment_rejects_changed_seek(self):
+        args = SimpleNamespace(stall_timeout=10)
+        engine = ["video2dlssnr.exe"]
+        seek = ["ffmpeg.exe", "-ss", "0"]
+        copy = [sys.executable, "-c", "import sys,shutil;shutil.copyfileobj(sys.stdin.buffer,sys.stdout.buffer)"]
+        spawn = subprocess.Popen
+
+        def launch(cmd, **kwargs):
+            if cmd[0] == "ffmpeg.exe":
+                return spawn([sys.executable, "-c", "import sys;sys.stdout.write(sys.argv[1])", cmd[-1]], **kwargs)
+            return spawn(copy, **kwargs)
+
+        self.addCleanup(video_pipeline.discard_prepared_segment, args)
+        with patch.object(subprocess, "Popen", side_effect=launch), tempfile.TemporaryFile() as dst:
+            video_pipeline.prepare_next_segment(args, seek, engine)
+            stale = args._prepared_segment[1]
+            commands = [["ffmpeg.exe", "-ss", "1"], engine, copy]
+            metrics = video_pipeline.monitor_pipeline(commands, 1, 0, 0, 1, args, output_stream=dst)
+            self.assertFalse(metrics["prepared_input"])
+            self.assertTrue(all(p.poll() is not None and p.stderr.closed for p in stale))
+            dst.seek(0)
+            self.assertEqual(dst.read(), b"1")
+
+    @unittest.skipUnless(os.name == "nt", "buffered Windows frame pipes")
+    def test_prepared_segment_partial_launch_reaps_decoder(self):
+        args = SimpleNamespace()
+        decoder = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(20)"],
+                                   stderr=subprocess.PIPE, creationflags=video_pipeline.CREATE_FLAGS)
+        self.addCleanup(decoder.kill)
+        with patch.object(subprocess, "Popen", side_effect=[decoder, OSError("busy")]):
+            video_pipeline.prepare_next_segment(args, ["ffmpeg.exe"], ["video2dlssnr.exe"])
+        self.assertFalse(hasattr(args, "_prepared_segment"))
+        self.assertIsNotNone(decoder.poll())
+        self.assertTrue(decoder.stderr.closed)
 
     def test_hdr_proxy_resize_is_display_only_and_preserves_aspect(self):
         src = dict(w=3840, h=2160, trc="smpte2084", primaries="bt2020", matrix="bt2020nc", range="tv")

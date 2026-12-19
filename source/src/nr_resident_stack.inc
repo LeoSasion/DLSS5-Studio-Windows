@@ -165,7 +165,7 @@ struct ResidentStack {
             passes.push_back(std::move(pass));
         }
     }
-    // Each bit represents one input already stored in that layer's GPU anchor.
+    // Each bit represents a prepared layer with motion already submitted.
     // Walk backwards so each downstream layer finishes reading its previous
     // frame before an upstream layer writes its next one. Only optical flow
     // overlaps other passes. NGX calls and per-layer histories stay ordered.
@@ -174,18 +174,21 @@ struct ResidentStack {
     bool Advance(bool motionOn,ID3D12Resource* input,std::vector<uint8_t>& pixels) {
         const bool output=HasOutput();
         const unsigned active=pending | unsigned(input!=nullptr);
-        auto finish=[&](size_t i) {
-            passes[i]->Finish(motionOn,i+1<passes.size()?passes[i+1].get():nullptr,pixels);
-        };
-        size_t previous=passes.size();
+        if (input) {
+            passes.front()->Prepare(input);
+            passes.front()->Submit();
+        }
         for (size_t i=passes.size(); i-- > 0;) {
             if (!(active & (1u<<i))) continue;
-            passes[i]->Prepare(i ? nullptr : input);
-            passes[i]->Submit();
-            if (previous!=passes.size()) finish(previous);
-            previous=i;
+            auto* next=i+1<passes.size()?passes[i+1].get():nullptr;
+            passes[i]->Finish(motionOn,next,pixels);
+            // The next layer has consumed its prior frame. Its new anchor
+            // is ready now, so start flow before returning to the input queue.
+            if (next) {
+                next->Prepare();
+                next->Submit();
+            }
         }
-        finish(previous);
         pending=(active<<1) & ((1u<<passes.size())-1);
         return output;
     }

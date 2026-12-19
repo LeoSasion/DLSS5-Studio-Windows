@@ -443,38 +443,48 @@ def frame_pipe(owners):
     return tuple(streams)
 
 
-def discard_prepared_engine(args):
-    pending = vars(args).pop("_prepared_engine", None)
-    if pending:
-        _, process, pipes, _, _ = pending
-        pipes.close()
+def stop_prepared_processes(processes):
+    for process in processes:
         if process.poll() is None:
             process.kill()
         process.wait()
         process.stderr.close()
 
 
-def prepare_next_engine(args, command):
-    """Overlap a fresh engine's startup with validation of the previous segment.
+def discard_prepared_segment(args):
+    pending = vars(args).pop("_prepared_segment", None)
+    if pending:
+        _, processes, pipes, _ = pending
+        pipes.close()
+        stop_prepared_processes(processes)
 
-    No frames enter the new process until the next segment actually starts.
-    The old engine has already exited, so no second stack or history is kept.
+
+def prepare_next_segment(args, decode, command):
+    """Overlap seek, decode and fresh model history with checkpoint validation.
+
+    No encoder or output file is opened here. A bounded pipe stalls the
+    producer until validation succeeds and the exact same pair is adopted.
     """
     # Custom engines may perform work on launch, even before reading a frame.
     if (os.name != "nt" or Path(command[0]).name.lower() != "video2dlssnr.exe"
-            or getattr(args, "_prepared_engine", None)):
+            or Path(decode[0]).name.lower() != "ffmpeg.exe"
+            or getattr(args, "_prepared_segment", None)):
         return
+    processes = []
     try:
         with ExitStack() as pipes:
             source, feed = frame_pipe(pipes)
             drain, sink = frame_pipe(pipes)
             if source is None or drain is None:
                 return
-            process = subprocess.Popen(command, stdin=source, stdout=sink,
-                                       stderr=subprocess.PIPE, creationflags=CREATE_FLAGS)
-            args._prepared_engine = (command, process, pipes.pop_all(), feed, drain)
+            processes.append(subprocess.Popen(decode, stdin=subprocess.DEVNULL, stdout=feed,
+                                              stderr=subprocess.PIPE, creationflags=CREATE_FLAGS))
+            processes.append(subprocess.Popen(command, stdin=source, stdout=sink,
+                                              stderr=subprocess.PIPE, creationflags=CREATE_FLAGS))
+            args._prepared_segment = ((decode, command), processes, pipes.pop_all(), drain)
     except OSError:
-        pass  # Resource pressure: launch normally on demand.
+        # The decoder may already be waiting on its pipe. Retry on demand.
+        stop_prepared_processes(processes)
 
 
 def monitor_pipeline(commands, total, offset, warm, overall, args, interpolation_work=None, *,
@@ -534,19 +544,17 @@ def monitor_pipeline(commands, total, offset, warm, overall, args, interpolation
         # a partial launch. Otherwise a stopped consumer can leave its peer blocked.
         with ExitStack() as pipes:
             source = input_stream
-            pending = getattr(args, "_prepared_engine", None)
+            pending = getattr(args, "_prepared_segment", None)
             if pending:
-                if (list(names[:2]) != ["decode", "engine"] or commands[1] != pending[0]
-                        or pending[1].poll() is not None):
-                    discard_prepared_engine(args)
+                if (list(names[:2]) != ["decode", "engine"] or tuple(commands[:2]) != pending[0]
+                        or input_stream is not None or any(p.poll() not in (None, 0) for p in pending[1])):
+                    discard_prepared_segment(args)
                 else:
-                    _, engine, endpoints, feed, source = pending
+                    _, pair, endpoints, source = pending
                     pipes.enter_context(endpoints)
-                    decoder = subprocess.Popen(commands[0], stdin=input_stream, stdout=feed,
-                                               stderr=subprocess.PIPE, creationflags=CREATE_FLAGS)
-                    processes.extend((decoder, engine))
+                    processes.extend(pair)
                     process_started.update(decode=started, engine=started)
-                    del args._prepared_engine
+                    del args._prepared_segment
             for index in range(len(processes), len(commands)):
                 name, command = names[index], commands[index]
                 if index == len(commands) - 1:
@@ -599,8 +607,9 @@ def monitor_pipeline(commands, total, offset, warm, overall, args, interpolation
             raise RuntimeError("视频处理阶段失败：\n" + "\n".join(logs)[-5000:])
         end=time.monotonic()
         return {"wall_ms": (end - started) * 1000, "engine": metrics[-1] if metrics else {},
+                "prepared_input": bool(pending and processes[:2] == pending[1]),
                 "process_wall_ms": {name:(process_finished.get(name,end)-stamp)*1000 for name,stamp in process_started.items()},
-                "process_wall_note":"Stages overlap and may wait for peers; these are lifetimes, not additive compute costs."}
+                "process_wall_note":"Overlapping lifetimes exclude speculative work before adoption."}
     finally:
         for process in processes:
             if process.poll() is None:
@@ -875,7 +884,7 @@ def verify_layer(engine, index, count, output, expected):
         raise RuntimeError(f"第 {index+1} 层输出的无损帧长度不正确。")
 
 
-def process_layers(args, src, dimensions, raw_pixel, transfer, segment, work, decode, encode, overall, parts):
+def process_layers(args, src, dimensions, raw_pixel, transfer, segment, work, decode, encode, overall, parts, timeline):
     """Keep an eligible stack resident or serialize sessions without lossy conversions."""
     rows = getattr(args, "nr_layers", [])
     resident = getattr(args, "_stack_mode", None) == "resident"
@@ -943,7 +952,9 @@ def process_layers(args, src, dimensions, raw_pixel, transfer, segment, work, de
                     emit("NRINFO", {"message": "本段 NR 缓存校验不匹配，已丢弃并重新计算。"})
             if (layers == 1 and getattr(args, "_stream", None) and segment["stop"] < overall[-1]["stop"]
                     and not (args.pause_file and Path(args.pause_file).exists())):
-                prepare_next_engine(args, tool)
+                following = overall[segment["index"] + 1]
+                prepare_next_segment(args, decode_command(decode[0], args.inp, src, raw_pixel,
+                                                          timeline, following), tool)
             if resident:
                 return resident_metrics(metrics, rows, count)
             if not rows:
@@ -1109,22 +1120,25 @@ def stream_outputs(encode, profile, script, src, dimensions, segment, previous, 
         encode += ["-map", "[native]", *ffv1, "-f", "nut", str(tail_partial)]
 
 
-def render_segment(args, src, timeline, segment, work, ffmpeg, ffprobe, raw_pixel, transfer, dimensions, overall, previous=None, *, verified=digest, compact=None):
-    warm = segment["first"] - segment["warm_first"]
+def decode_command(ffmpeg, path, src, raw_pixel, timeline, segment):
     source_start = timeline["pts"][segment["warm_first"]]
     count = segment["render_stop"] - segment["warm_first"]
+    tags = nv.colour_tags(src)
+    setp = f"setparams=colorspace={tags[0]}:color_primaries={tags[1]}:color_trc={tags[2]}"
+    return [ffmpeg, "-v", "error", "-ss", f"{max(0,source_start-.000001):.6f}", "-i", path,
+            "-map", f"0:v:{src.get('video_ordinal',0)}", "-an", "-sn", "-dn", "-frames:v", str(count),
+            "-vf", f"{setp},scale=flags={nv.SWS},format={raw_pixel}",
+            "-fps_mode", "passthrough", "-f", "rawvideo", "-"]
+
+
+def render_segment(args, src, timeline, segment, work, ffmpeg, ffprobe, raw_pixel, transfer, dimensions, overall, previous=None, *, verified=digest, compact=None):
+    warm = segment["first"] - segment["warm_first"]
     stored_frames = segment["render_stop"] - segment["first"]
     lookahead = stored_frames - segment["frames"]
     fade = min(segment["frames"], prediction_frames(previous)) if previous else 0
     tags = nv.colour_tags(src)
-    setp = f"setparams=colorspace={tags[0]}:color_primaries={tags[1]}:color_trc={tags[2]}"
-    work_primary=working_primaries(src)
-    decode_filters=[setp]
-    decode_filters += [f"scale=flags={nv.SWS}",f"format={raw_pixel}"]
-    decode = [ffmpeg, "-v", "error", "-ss", f"{max(0,source_start-.000001):.6f}", "-i", args.inp,
-              "-map", f"0:v:{src.get('video_ordinal',0)}", "-an", "-sn", "-dn", "-frames:v", str(count),
-              "-vf", ",".join(decode_filters),
-              "-fps_mode", "passthrough", "-f", "rawvideo", "-"]
+    work_primary = working_primaries(src)
+    decode = decode_command(ffmpeg, args.inp, src, raw_pixel, timeline, segment)
     target = work / f"segment-{segment['index']:06d}.nut"
     if lookahead:
         prefix = target.with_suffix("")
@@ -1189,18 +1203,24 @@ def render_segment(args, src, timeline, segment, work, ffmpeg, ffprobe, raw_pixe
     if tail_partial is not None:
         parts.append((tail_partial, lookahead))
     try:
-        metrics = process_layers(args, src, dimensions, raw_pixel, transfer, segment, work, decode, encode, overall, parts)
+        metrics = process_layers(args, src, dimensions, raw_pixel, transfer, segment, work,
+                                 decode, encode, overall, parts, timeline)
         if args.dry_run:
             return None
         if stream:
             try:
-                fmt = validate_stream(ffprobe, partial, stream, src, local_times[:segment["frames"]], segment=True)
+                with ThreadPoolExecutor(max_workers=1) as checks:
+                    tail_check = checks.submit(validate_segment, ffprobe, tail_partial, lookahead,
+                                               dimensions, raw_pixel) if tail_partial else None
+                    fmt = validate_stream(ffprobe, partial, stream, src, local_times[:segment["frames"]], segment=True)
             except RuntimeError as exc:
                 raise StreamValidationFailed(str(exc)) from exc
+            if tail_check:
+                tail_check.result()
         else:
             fmt = validate_segment(ffprobe, partial, segment["frames"], visible_size, raw_pixel)
-        if tail_partial is not None:
-            validate_segment(ffprobe, tail_partial, lookahead, dimensions, raw_pixel)
+            if tail_partial is not None:
+                validate_segment(ffprobe, tail_partial, lookahead, dimensions, raw_pixel)
         partial.replace(target)
         resolved = {**segment, "path": target.name, "stored_frames": stored_frames, "completed": True,
                     "metrics": metrics, "pixel_format": fmt, "sha256": digest(target), "bytes": target.stat().st_size,
@@ -2159,6 +2179,6 @@ def run_pipeline(args):
         emit("NRSTATE", {"status": "paused", "reason": "disk_space", "message": message})
         return PAUSED
     finally:
-        discard_prepared_engine(args)
+        discard_prepared_segment(args)
         if temporary:
             temporary.cleanup()
