@@ -443,6 +443,40 @@ def frame_pipe(owners):
     return tuple(streams)
 
 
+def discard_prepared_engine(args):
+    pending = vars(args).pop("_prepared_engine", None)
+    if pending:
+        _, process, pipes, _, _ = pending
+        pipes.close()
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        process.stderr.close()
+
+
+def prepare_next_engine(args, command):
+    """Overlap a fresh engine's startup with validation of the previous segment.
+
+    No frames enter the new process until the next segment actually starts.
+    The old engine has already exited, so no second stack or history is kept.
+    """
+    # Custom engines may perform work on launch, even before reading a frame.
+    if (os.name != "nt" or Path(command[0]).name.lower() != "video2dlssnr.exe"
+            or getattr(args, "_prepared_engine", None)):
+        return
+    try:
+        with ExitStack() as pipes:
+            source, feed = frame_pipe(pipes)
+            drain, sink = frame_pipe(pipes)
+            if source is None or drain is None:
+                return
+            process = subprocess.Popen(command, stdin=source, stdout=sink,
+                                       stderr=subprocess.PIPE, creationflags=CREATE_FLAGS)
+            args._prepared_engine = (command, process, pipes.pop_all(), feed, drain)
+    except OSError:
+        pass  # Resource pressure: launch normally on demand.
+
+
 def monitor_pipeline(commands, total, offset, warm, overall, args, interpolation_work=None, *,
                      names=None, input_stream=None, output_stream=None, layer=0, layers=1):
     """Drain every error pipe; terminate all peers after failure or a real stall."""
@@ -500,7 +534,21 @@ def monitor_pipeline(commands, total, offset, warm, overall, args, interpolation
         # a partial launch. Otherwise a stopped consumer can leave its peer blocked.
         with ExitStack() as pipes:
             source = input_stream
-            for index, (name, command) in enumerate(zip(names, commands)):
+            pending = getattr(args, "_prepared_engine", None)
+            if pending:
+                if (list(names[:2]) != ["decode", "engine"] or commands[1] != pending[0]
+                        or pending[1].poll() is not None):
+                    discard_prepared_engine(args)
+                else:
+                    _, engine, endpoints, feed, source = pending
+                    pipes.enter_context(endpoints)
+                    decoder = subprocess.Popen(commands[0], stdin=input_stream, stdout=feed,
+                                               stderr=subprocess.PIPE, creationflags=CREATE_FLAGS)
+                    processes.extend((decoder, engine))
+                    process_started.update(decode=started, engine=started)
+                    del args._prepared_engine
+            for index in range(len(processes), len(commands)):
+                name, command = names[index], commands[index]
                 if index == len(commands) - 1:
                     reader, sink = None, output_stream if output_stream is not None else subprocess.DEVNULL
                 else:
@@ -893,6 +941,9 @@ def process_layers(args, src, dimensions, raw_pixel, transfer, segment, work, de
                         raise RuntimeError("NR 缓存目录无效，拒绝清理。") from exc
                     model.unlink(missing_ok=True)
                     emit("NRINFO", {"message": "本段 NR 缓存校验不匹配，已丢弃并重新计算。"})
+            if (layers == 1 and getattr(args, "_stream", None) and segment["stop"] < overall[-1]["stop"]
+                    and not (args.pause_file and Path(args.pause_file).exists())):
+                prepare_next_engine(args, tool)
             if resident:
                 return resident_metrics(metrics, rows, count)
             if not rows:
@@ -1017,18 +1068,32 @@ def validate_stream(ffprobe, path, profile, src, times, *, segment):
     return stream["pix_fmt"]
 
 
+def prediction_tail(script, graph, frames):
+    # Both graphs read the same decoded frames by reference. A late tail
+    # sink in the blend graph can buffer a whole segment (30 GiB at 4K).
+    # Keep both inputs directly connected to the decoder for HDR side data.
+    tail = script.with_suffix(".tail.filter")
+    tail.write_text(graph + f",trim=start_frame={frames},setpts=PTS-STARTPTS[native]", encoding="utf-8")
+    return ["-/filter_complex", str(tail)]
+
+
 def stream_outputs(encode, profile, script, src, dimensions, segment, previous, timeline, raw_pixel,
                    filters, fade, work, verified, partial, tail_partial, ffv1):
+    feed = []
     # Both inputs carry static metadata because blend inherits its first input.
     graph = "[0:v]" + ",".join(filters)
-    if tail_partial:
-        graph += (",split[picture][tail];"
-                  f"[tail]trim=start_frame={segment['frames']},setpts=PTS-STARTPTS[native];"
-                  f"[picture]trim=end_frame={segment['frames']}")
     if fade:
         encode += [*profile["hdr_options"], "-i", str(prediction_path(work, previous, verified))]
-        graph += "[visible];" + seam_graph(segment, previous, timeline, raw_pixel, None, fade, "[visible]")
+        if tail_partial:
+            feed = prediction_tail(script, graph, segment["frames"])
+            graph += f",trim=end_frame={segment['frames']}"
+        graph += "[visible];"
+        graph += seam_graph(segment, previous, timeline, raw_pixel, None, fade, "[visible]")
         graph += ";[resolved]"
+    elif tail_partial:
+        graph += (",split[picture][tail];"
+                  f"[tail]trim=start_frame={segment['frames']},setpts=PTS-STARTPTS[native];"
+                  f"[picture]trim=end_frame={segment['frames']},")
     else:
         graph += ","
     graph += ",".join(delivery_filters(src, nv.colour_tags(src), dimensions, profile["dimensions"], profile["pixel"]))
@@ -1037,7 +1102,7 @@ def stream_outputs(encode, profile, script, src, dimensions, segment, previous, 
     # NVENC may zero mastering/CLL metadata when the whole clip fits in lookahead.
     if segment["frames"] < 40 and "-rc-lookahead" in flags:
         flags[flags.index("-rc-lookahead") + 1] = "0"
-    encode += ["-/filter_complex", str(script), "-map", "[delivery]", "-fps_mode", "passthrough",
+    encode += ["-/filter_complex", str(script), *feed, "-map", "[delivery]", "-fps_mode", "passthrough",
                "-enc_time_base", "1/1000000", "-video_track_timescale", "1000000",
                *flags, "-map_metadata", "-1", "-map_chapters", "-1", "-f", "mp4", str(partial)]
     if tail_partial:
@@ -1091,6 +1156,7 @@ def render_segment(args, src, timeline, segment, work, ffmpeg, ffprobe, raw_pixe
         stream_outputs(encode, stream, script, src, dimensions, segment, previous, timeline, raw_pixel,
                        filters, fade, work, verified, partial, tail_partial, ffv1)
     elif fade:
+        feed = []
         # Blend the incoming predictions in the raw encode graph. Keep the
         # outgoing tail native and untouched for the following segment.
         target = work / f"resolved-{segment['index']:06d}.nut"
@@ -1098,13 +1164,12 @@ def render_segment(args, src, timeline, segment, work, ffmpeg, ffprobe, raw_pixe
         encode += ["-i", str(prediction_path(work, previous, verified))]
         graph = "[0:v]" + ",".join(filters)
         if tail_partial is not None:
-            graph += (",split[visible][tail];"
-                      f"[tail]trim=start_frame={segment['frames']},setpts=PTS-STARTPTS[native];")
-        else:
-            graph += "[visible];"
+            feed = prediction_tail(script, graph, segment["frames"])
+            graph += f",trim=end_frame={segment['frames']}"
+        graph += "[visible];"
         graph += seam_graph(segment, previous, timeline, raw_pixel, compact, fade, "[visible]")
         script.write_text(graph, encoding="utf-8")
-        encode += ["-/filter_complex", str(script), "-map", "[resolved]", *ffv1, "-f", "nut", str(partial)]
+        encode += ["-/filter_complex", str(script), *feed, "-map", "[resolved]", *ffv1, "-f", "nut", str(partial)]
         if tail_partial is not None:
             encode += ["-map", "[native]", *ffv1, "-f", "nut", str(tail_partial)]
     elif visible_size != dimensions and tail_partial is not None:
@@ -2094,5 +2159,6 @@ def run_pipeline(args):
         emit("NRSTATE", {"status": "paused", "reason": "disk_space", "message": message})
         return PAUSED
     finally:
+        discard_prepared_engine(args)
         if temporary:
             temporary.cleanup()

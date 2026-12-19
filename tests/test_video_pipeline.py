@@ -497,6 +497,25 @@ class VideoPipelineTests(unittest.TestCase):
             self.run_video(args)
         self.assertEqual(digest(other), original)
 
+    def test_seam_graph_drains_before_outgoing_tail(self):
+        # A short outgoing tail must not make the encoder buffer a full segment.
+        width, height, count, fade = 96, 64, 120, 6
+        src = np.random.default_rng(10).integers(0, 65536, (count+fade,height,width,4), np.uint16)
+        src.tofile(self.root/"in.raw")
+        src[:fade].tofile(self.root/"old.raw")
+        segment = dict(first=0, stop=count, frames=count, source_start=0)
+        timeline = {"pts": [i / 24 for i in range(count)]}
+        raw = ["-f","rawvideo","-s","96x64","-pix_fmt","rgba64le","-framerate","24"]
+        feed = video_pipeline.prediction_tail(self.root/"seam.filter", "[0:v]null", count)
+        graph = f"[0:v]trim=end_frame={count}[visible];" + video_pipeline.seam_graph(segment, {"raw_start":0,"frames":count}, timeline,
+                                           "rgba64le", None, fade, "[visible]")
+        self.command(["-filter_buffered_frames","36",*raw,"-i",self.root/"in.raw",
+                      *raw,"-i",self.root/"old.raw","-filter_complex",graph,*feed,
+                      "-map","[resolved]","-fps_mode","passthrough","-f","rawvideo",self.root/"main.raw",
+                      "-map","[native]","-fps_mode","passthrough","-f","rawvideo",self.root/"tail.raw"])
+        self.assertTrue((self.root/"main.raw").read_bytes() == src[:count].tobytes())
+        self.assertTrue((self.root/"tail.raw").read_bytes() == src[count:].tobytes())
+
     def test_stream_vfr_clip_retains_each_presentation_time(self):
         args = self.rolling_fixture("--start", "0.2", "--duration", "2.5")
         source = self.root / "vfr.mkv"
@@ -1174,6 +1193,31 @@ class VideoPipelineTests(unittest.TestCase):
             self.assertEqual(pipes.call_count, 2)
             dst.seek(0)
             self.assertTrue(dst.read() == data)
+
+    @unittest.skipUnless(os.name == "nt", "buffered Windows frame pipes")
+    def test_prepared_engine_consumes_once_or_closes_on_pause(self):
+        args = SimpleNamespace(stall_timeout=10)
+        command = ["video2dlssnr.exe", "--nr-video"]
+        copy = [sys.executable, "-c", "import sys,shutil;shutil.copyfileobj(sys.stdin.buffer,sys.stdout.buffer)"]
+        spawn = subprocess.Popen
+        self.addCleanup(video_pipeline.discard_prepared_engine, args)
+        with patch.object(subprocess, "Popen", side_effect=lambda cmd, **kw: spawn(copy, **kw)) as start:
+            video_pipeline.prepare_next_engine(args, copy)
+            start.assert_not_called()
+            video_pipeline.prepare_next_engine(args, command)
+            pending = args._prepared_engine[1]
+            video_pipeline.discard_prepared_engine(args)
+            self.assertIsNotNone(pending.poll())
+            video_pipeline.prepare_next_engine(args, command)
+        with tempfile.TemporaryFile() as src, tempfile.TemporaryFile() as dst:
+            data = bytes(range(256)) * 20000
+            src.write(data)
+            src.seek(0)
+            video_pipeline.monitor_pipeline([copy, command, copy], 1, 0, 0, 1, args,
+                                            input_stream=src, output_stream=dst)
+            dst.seek(0)
+            self.assertTrue(dst.read() == data)
+        self.assertFalse(hasattr(args, "_prepared_engine"))
 
     def test_hdr_proxy_resize_is_display_only_and_preserves_aspect(self):
         src = dict(w=3840, h=2160, trc="smpte2084", primaries="bt2020", matrix="bt2020nc", range="tv")
