@@ -71,6 +71,9 @@ void CSMain(uint3 t : SV_DispatchThreadID) {
     float2 a = lerp(tap(i,mx), tap(i+int2(1,0),mx), f.x);
     float2 b = lerp(tap(i+int2(0,1),mx), tap(i+int2(1,1),mx), f.x);
     float2 fl = lerp(a, b, f.y);
+    // Both possible outputs are zero. Keep the hardware submission above
+    // this pass intact: later frames still depend on its temporal hints.
+    [branch] if (all(fl == 0)) { gDst[t.xy] = 0; return; }
     float w = 1.0;
     if (gCostHi > gCostLo) {  // confidence gate: drop low-confidence (high-cost) vectors
         int2 ci = clamp(int2(pos + 0.5), int2(0,0), mx);
@@ -83,11 +86,19 @@ void CSMain(uint3 t : SV_DispatchThreadID) {
     uint2 sz;gCurrent.GetDimensions(sz.x,sz.y);int2 imax=int2(sz)-1;
     float2 p=(float2(t.xy)+.5)*float2(sz)/float2(gDim)-.5;
     float still=0,moved=0;float2 displacement=fl/32.0;
+    float here[9];
     [unroll]for(int yy=-1;yy<=1;++yy)[unroll]for(int xx=-1;xx<=1;++xx) {
         int2 q=clamp(int2(round(p))+int2(xx,yy),0,imax);
-        float here=luma(gCurrent.Load(int3(q,0)).rgb);
-        still+=abs(here-luma(gPrevious.Load(int3(q,0)).rgb));
-        moved+=abs(here-samplePrevious(float2(q)+displacement,imax));
+        int k=(yy+1)*3+xx+1;
+        here[k]=luma(gCurrent.Load(int3(q,0)).rgb);
+        still+=abs(here[k]-luma(gPrevious.Load(int3(q,0)).rgb));
+    }
+    // A perfect stationary match cannot be improved by any displacement.
+    // Test all nine samples, including neighbours outside this thread group.
+    [branch] if (still == 0) { gDst[t.xy] = 0; return; }
+    [unroll]for(int y=-1;y<=1;++y)[unroll]for(int x=-1;x<=1;++x) {
+        int2 q=clamp(int2(round(p))+int2(x,y),0,imax);
+        moved+=abs(here[(y+1)*3+x+1]-samplePrevious(float2(q)+displacement,imax));
     }
     gDst[t.xy] = still<=moved ? float2(0,0) : float2(fl.x*gS.x,fl.y*gS.y)*w;
 }

@@ -497,6 +497,50 @@ class VideoPipelineTests(unittest.TestCase):
             self.run_video(args)
         self.assertEqual(digest(other), original)
 
+    def test_hardware_timeline_requires_each_exact_timestamp(self):
+        src = dict(video_codec="hevc", vfr=False, frames=240, w=3840, h=2160,
+                   start_time=0, format_start_time=0, format_name="mov,mp4",
+                   rate="24000/1001", video_index=1, stream_duration=10.01)
+        rows = [f"{i * 1001} 1/24000\n".encode() for i in range(240)]
+
+        def scan(data):
+            with patch.object(subprocess, "Popen") as launch:
+                p = launch.return_value.__enter__.return_value
+                p.stdout = io.BytesIO(b"".join(data))
+                p.wait.return_value = 0
+                p.poll.return_value = 0
+                result = video_pipeline.hardware_timeline(self.ffmpeg, "source.mp4", src)
+                self.assertIn("0:1", launch.call_args.args[0])
+                return result
+
+        exact = scan(rows)
+        self.assertEqual(exact["pts"], [round(i * 1001 / 24000, 6) for i in range(240)])
+        self.assertEqual(exact["end"], 10.01)
+        for bad in [rows[:-1], rows + [rows[-1]], rows[:1] + rows[:-1],
+                    rows[:-1] + [b"239240 1/24000\n"], rows[:-1] + [b"239239 1/24001\n"],
+                    [b"N/A 1/24000\n"]]:
+            self.assertIsNone(scan(bad))
+
+    def test_hardware_timeline_defers_on_incompatible_sources_or_tools(self):
+        src = dict(video_codec="h264", vfr=False, frames=240, w=1920, h=1080, video_index=0,
+                   start_time=0, format_start_time=0, format_name="mp4", rate="24", stream_duration=10)
+        with patch.object(subprocess, "Popen", side_effect=OSError("unavailable")) as start:
+            for change in [dict(vfr=True), dict(format_start_time=-0.01), dict(start_time=0.01),
+                           dict(stream_duration=9.9), dict(format_name="matroska")]:
+                self.assertIsNone(video_pipeline.hardware_timeline(self.ffmpeg, "source", {**src, **change}))
+            start.assert_not_called()
+            self.assertIsNone(video_pipeline.hardware_timeline(self.ffmpeg, "source", src))
+            start.assert_called_once()
+
+    @unittest.skipUnless(os.getenv("STUDIO_TEST_VIDEO_ENGINE"), "requires NVIDIA video decoding")
+    def test_hardware_timeline_matches_reordered_frames(self):
+        path = self.root / "reordered.mp4"
+        self.command(["-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=24000/1001", "-frames:v", 240,
+                      "-c:v", "h264_nvenc", "-bf", 3, path])
+        src = nr_video.probe(self.ffprobe, str(path))
+        self.assertEqual(video_pipeline.hardware_timeline(self.ffmpeg, path, src),
+                         source_timeline(self.ffprobe, path, src, report=False))
+
     def test_seam_graph_drains_before_outgoing_tail(self):
         # A short outgoing tail must not make the encoder buffer a full segment.
         width, height, count, fade = 96, 64, 120, 6

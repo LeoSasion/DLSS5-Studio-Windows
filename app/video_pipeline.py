@@ -220,6 +220,57 @@ def read_timeline_cache(path, source_hash, probe_hash):
         return None
 
 
+def hardware_timeline(ffmpeg, path, src):
+    """Decode long CFR sources on NVDEC without transferring frames to the CPU.
+
+    Accept only a complete, exact sequence of presentation timestamps in the
+    demuxer's time base. Any discrepancy defers to the general ffprobe scan.
+    """
+    if (src.get("video_codec") not in {"h264", "hevc"} or src.get("vfr", True)
+            or src.get("frames", 0) < 240 or src["w"] * src["h"] < 1920 * 1080
+            or src.get("start_time") != 0 or src.get("format_start_time") != 0
+            or "mp4" not in src.get("format_name", "").split(",")):
+        return None
+    step = 1 / Fraction(src["rate"])
+    end = round(float(step * src["frames"]), 6)
+    # Preserve ffprobe's microsecond rounding even on exact half-way ties.
+    if (step * 1_000_000).denominator % 2 == 0 or src.get("stream_duration") != end:
+        return None
+    command = [ffmpeg, "-v", "error", "-nostdin", "-xerror", "-copyts", "-noautorotate",
+               "-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-i", str(path),
+               "-map", f"0:{src['video_index']}", "-fps_mode", "passthrough", "-enc_time_base", "demux",
+               "-stats_enc_pre", "pipe:1", "-stats_enc_pre_fmt", "{pts} {tb}", "-f", "null", os.devnull]
+    points = []
+    last_report = time.monotonic()
+    try:
+        with tempfile.TemporaryFile() as errors, subprocess.Popen(
+                command, stdout=subprocess.PIPE, stderr=errors, creationflags=CREATE_FLAGS) as process:
+            try:
+                for line in process.stdout:
+                    ticks, base = line.split()
+                    if not points:
+                        time_base = base
+                        stride = step / Fraction(base.decode("ascii"))
+                        if stride.denominator != 1:
+                            return None
+                    if (base != time_base or len(points) >= src["frames"]
+                            or int(ticks) != len(points) * stride.numerator):
+                        return None
+                    points.append(round(len(points) * step.numerator / step.denominator, 6))
+                    if time.monotonic() - last_report >= 1:
+                        emit("NRINFO", {"phase": "timeline_scan", "frames_scanned": len(points),
+                                        "source_seconds": points[-1]})
+                        last_report = time.monotonic()
+                if process.wait(timeout=30) or errors.tell() or len(points) != src["frames"]:
+                    return None
+            finally:
+                if process.poll() is None:
+                    process.kill()
+    except (OSError, ValueError, ZeroDivisionError, subprocess.TimeoutExpired):
+        return None
+    return {"pts": points, "end": end, "origin": 0.0}
+
+
 def source_timeline(ffprobe, path, src, *, report=True):
     """Stream timestamps from ffprobe, without retaining a full frame JSON tree."""
     # Decode every frame for presentation order, including reordered B-frames.
@@ -1799,7 +1850,7 @@ def run_pipeline(args):
                 timeline = read_timeline_cache(source_cache, source_hash, media_tools["ffprobe"])
             scanned = timeline is None
             if scanned:
-                timeline = source_timeline(ffprobe, args.inp, src)
+                timeline = hardware_timeline(ffmpeg, args.inp, src) or source_timeline(ffprobe, args.inp, src)
             saved = timeline_payload(timeline, source_hash, media_tools["ffprobe"])
             atomic_json(timeline_path, saved)
             if scanned and source_cache is not None:
