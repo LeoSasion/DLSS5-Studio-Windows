@@ -17,13 +17,13 @@ namespace {
 struct FlowConst {
     uint32_t dstW, dstH;
     float sx, sy;  // scale factors (ToMotion)
-    int32_t radius;
+    int32_t pad0;
     float lambda;  // Tikhonov regularization: flat regions -> zero flow instead of noise
     int32_t pad1, pad2;
 };
 
 const char* kHeader = R"(
-cbuffer C : register(b0) { uint2 gDst; float2 gScale; int gRadius; float gLambda; int2 gPad; };
+cbuffer C : register(b0) { uint2 gDst; float2 gScale; int gPad0; float gLambda; int2 gPad; };
 )";
 
 // current colour (SRV) -> base-level luma
@@ -122,15 +122,24 @@ RWTexture2D<float2> gOut  : register(u0);
 RWTexture2D<float2> gGrad : register(u1);
 RWTexture2D<float>  gIt   : register(u2);
 RWTexture2D<float2> gFlow : register(u3);
+// One 8x8 group shares a 12x12 gradient/residual patch for the 5x5 solve.
+// Load the two-pixel border before any partial-group lanes return.
+groupshared float3 patchData[144];
 [numthreads(8,8,1)]
-void CSMain(uint3 t : SV_DispatchThreadID) {
+void CSMain(uint3 t : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint lane : SV_GroupIndex) {
+    int2 origin = int2(t.xy - local.xy) - 2;
+    [unroll] for (uint j=lane; j<144; j+=64) {
+        int2 q = clamp(origin + int2(j%12,j/12), int2(0,0), int2(gDst)-1);
+        patchData[j] = float3(gGrad[q],gIt[q]);
+    }
+    GroupMemoryBarrierWithGroupSync();
     if (t.x >= gDst.x || t.y >= gDst.y) return;
-    int2 mx = int2(gDst) - 1; int2 p = int2(t.xy);
+    int2 p = int2(t.xy);
     float sxx=0,sxy=0,syy=0,bx=0,by=0;
-    for (int dy=-gRadius; dy<=gRadius; ++dy)
-    for (int dx=-gRadius; dx<=gRadius; ++dx) {
-        int2 q = clamp(p+int2(dx,dy), int2(0,0), mx);
-        float2 g = gGrad[q]; float it = gIt[q];
+    for (int dy=0; dy<5; ++dy)
+    for (int dx=0; dx<5; ++dx) {
+        float3 sampleData = patchData[(local.y+dy)*12+local.x+dx];
+        float2 g = sampleData.xy; float it = sampleData.z;
         sxx+=g.x*g.x; sxy+=g.x*g.y; syy+=g.y*g.y; bx+=g.x*it; by+=g.y*it;
     }
     // Tikhonov regularization on the normal equations: adding lambda to the diagonal makes the
@@ -392,7 +401,6 @@ void OpticalFlow::Record(ID3D12GraphicsCommandList* cl, GpuTexture& curColor, Gp
         FlowConst c{};
         c.dstW = static_cast<uint32_t>(cur[l].w);
         c.dstH = static_cast<uint32_t>(cur[l].h);
-        c.radius = 2;
         c.lambda = 0.02f;  // regularization strength (luma is 0..1)
         return c;
     };

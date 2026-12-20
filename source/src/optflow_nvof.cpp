@@ -135,7 +135,7 @@ bool NvofFlow::RegisterTex(GpuTexture& tex, NvOFGPUBufferHandle* outHandle) {
     NV_OF_REGISTER_RESOURCE_PARAMS_D3D12 rp{};
     rp.resource = tex.res.Get();
     rp.inputFencePoint.fence = m_appFence.Get();
-    rp.inputFencePoint.value = m_appVal;
+    rp.inputFencePoint.value = m_appFence->GetCompletedValue();
     rp.hOFGpuBuffer = outHandle;
     rp.outputFencePoint.fence = m_ofaFence.Get();
     rp.outputFencePoint.value = m_ofaVal+1;
@@ -242,7 +242,7 @@ bool NvofFlow::InitImpl(GpuContext& gpu,int inW,int inH,int targetW,int targetH)
         m_in[0] = gpu.CreateTexture(inW, inH, DXGI_FORMAT_B8G8R8A8_UNORM, true, L"nvofIn0");
         m_in[1] = gpu.CreateTexture(inW, inH, DXGI_FORMAT_B8G8R8A8_UNORM, true, L"nvofIn1");
         m_out = gpu.CreateTexture(outW, outH, DXGI_FORMAT_R16G16_SINT, true, L"nvofOut");
-        CHECK_HR(m_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_appFence)));
+        m_appFence = gpu.SubmissionFence();
         CHECK_HR(m_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_ofaFence)));
         m_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!m_event) return false;
@@ -331,7 +331,7 @@ void NvofFlow::Compute(GpuContext& gpu, GpuTexture& curColor, GpuTexture& motion
     gpu.Begin();
     RecordInput(gpu, curColor);
     gpu.EndAndWait();
-    SubmitPrepared(reset);
+    SubmitPrepared(gpu, reset);
     gpu.Begin();
     RecordMotion(gpu, motion);
     gpu.EndAndWait();
@@ -353,13 +353,14 @@ void NvofFlow::RecordInput(GpuContext& gpu, GpuTexture& curColor) {
     }
 }
 
-void NvofFlow::SubmitPrepared(bool reset) {
+void NvofFlow::SubmitPrepared(GpuContext& gpu, bool reset) {
     CHECK(!m_pending);
     // A reset or a failed optical-flow submission always starts a new history.
     bool zero = reset || !m_hasPrev;
     if (!zero) {
-        CHECK_HR(m_queue->Signal(m_appFence.Get(), ++m_appVal));
-        NV_OF_FENCE_POINT ready{m_appFence.Get(), m_appVal};
+        // The scene readback already signalled this submission, including the
+        // input transition to COMMON. Do not enqueue another GPU signal.
+        NV_OF_FENCE_POINT ready{m_appFence.Get(), gpu.SubmittedValue()};
         NV_OF_FENCE_POINT done{m_ofaFence.Get(), m_ofaVal + 1};
         NV_OF_EXECUTE_INPUT_PARAMS_D3D12 ei{};
         ei.inputFrame = m_hIn[m_cur];
@@ -440,7 +441,7 @@ void NvofFlow::Shutdown() {
     // Do not FreeLibrary(nvofapi64.dll): the driver module keeps worker threads and unloading it
     // mid-process access-violates. Leaking the handle for the life of the process is harmless.
     m_ok = false;
-    m_cur=0;m_hasPrev=false;m_pending=false;m_resetHints=true;m_appVal=0;m_ofaVal=0;
+    m_cur=0;m_hasPrev=false;m_pending=false;m_resetHints=true;m_ofaVal=0;
     m_grid=1;
     m_device=nullptr;m_queue=nullptr;
 }

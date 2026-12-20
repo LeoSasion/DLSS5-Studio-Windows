@@ -43,7 +43,7 @@ struct ResidentLayer {
     void* feature=nullptr;
     NVSDK_NGX_Parameter* paramsBlock=nullptr;
     uint64_t frames=0, resets=0;
-    double initMs=0, wallMs=0, prepMs=0, flowMs=0, gpuNr=0, gpuPost=0;
+    double initMs=0, wallMs=0, prepMs=0, flowMs=0, gpuNr=0, gpuPost=0, gpuMotion=0;
 
     ResidentLayer(GpuContext& g, ForwarderApi& fwd, const NrImageLayer& p,
                   unsigned w,unsigned h,bool intermediate,bool motionOn) :
@@ -98,38 +98,41 @@ struct ResidentLayer {
         wallMs+=ms;
     }
     void Submit() {
+        if (!useNvof) return;
         const auto flowStart=StackClock::now();
-        if (useNvof) nvof.SubmitPrepared(reset);
-        else if (flowEnabled) {
-            auto* cmd=gpu.Begin();
-            flow.Record(cmd,post.Proxy(),motion,reset);
-            gpu.EndAndWait();
-        }
+        nvof.SubmitPrepared(gpu,reset);
         const double ms=StackMs(flowStart);
         flowMs+=ms;
         wallMs+=ms;
     }
-    void Finish(bool motionOn, ResidentLayer* next, std::vector<uint8_t>& output) {
+    void Finish(bool motionOn, ResidentLayer* next, std::vector<uint8_t>& output, ID3D12Resource* direct) {
         const auto begin=StackClock::now();
         auto* cmd=gpu.Begin();
-        if (useNvof) {
-            nvof.RecordMotion(gpu,motion);
+        if (flowEnabled) {
+            gpu.RecordTimestampBegin();
+            // LK runs on this same queue. Its final UAV barrier orders the
+            // NR read without submitting a separate list or waiting on the CPU.
+            if (useNvof) nvof.RecordMotion(gpu,motion);
+            else flow.Record(cmd,post.Proxy(),motion,reset);
+            gpu.RecordTimestampEnd();
             flowMs+=StackMs(begin);
         }
         gpu.Transition(color,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         gpu.Transition(prediction,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        gpu.RecordTimestampBegin();
+        const auto nrSlot=gpu.NextTimestampSlot();
+        gpu.RecordTimestampBegin(nrSlot);
         const int result=api.evaluate(cmd,feature,paramsBlock,color.res.Get(),depth.res.Get(),
             (motionOn?motion:zeroMotion).res.Get(),prediction.res.Get(),nw,nh,nw,nh,reset?1:0);
-        gpu.RecordTimestampEnd();
+        gpu.RecordTimestampEnd(nrSlot);
         if (NVSDK_NGX_FAILED(static_cast<NVSDK_NGX_Result>(result))) {
             gpu.EndAndWait();
             throw ToolError("resident NR evaluation failed, code "+std::to_string(result));
         }
         if (next) post.ProcessTo(next->post,next->color,next->useNvof?&next->nvof:nullptr,
                                  prediction,motion,reset,params.detail,params.colour);
-        else output=post.Process({},prediction,motion,reset,params.detail,params.colour,true,std::move(output));
-        gpuNr+=gpu.LastGpuMs();
+        else output=post.Process({},prediction,motion,reset,params.detail,params.colour,true,std::move(output),direct);
+        if (flowEnabled) gpuMotion+=gpu.LastGpuMs();
+        gpuNr+=gpu.LastGpuMs(nrSlot);
         gpuPost+=post.LastGpuMs();
         ++frames;
         if (reset) ++resets;
@@ -168,13 +171,14 @@ struct ResidentStack {
         }
         initialWaits=gpu.FenceWaitCount();
     }
-    // Each bit represents a prepared layer with motion already submitted.
+    // Each bit represents a prepared layer. Hardware motion is already in
+    // flight, while compute motion is recorded alongside its NR evaluation.
     // Walk backwards so each downstream layer finishes reading its previous
     // frame before an upstream layer writes its next one. Only optical flow
     // overlaps other passes. NGX calls and per-layer histories stay ordered.
     unsigned pending=0;
     bool HasOutput() const {return (pending & (1u << (passes.size()-1)))!=0;}
-    bool Advance(bool motionOn,ID3D12Resource* input,std::vector<uint8_t>& pixels) {
+    bool Advance(bool motionOn,ID3D12Resource* input,std::vector<uint8_t>& pixels,ID3D12Resource* direct) {
         const bool output=HasOutput();
         const unsigned active=pending | unsigned(input!=nullptr);
         if (input) {
@@ -184,7 +188,7 @@ struct ResidentStack {
         for (size_t i=passes.size(); i-- > 0;) {
             if (!(active & (1u<<i))) continue;
             auto* next=i+1<passes.size()?passes[i+1].get():nullptr;
-            passes[i]->Finish(motionOn,next,pixels);
+            passes[i]->Finish(motionOn,next,pixels,direct);
             // The next layer has consumed its prior frame. Its new anchor
             // is ready now, so start flow before returning to the input queue.
             if (next) {
@@ -196,23 +200,27 @@ struct ResidentStack {
         return output;
     }
 
-    void Metrics(uint64_t frames,double init,double wall,double unpack,double write) const {
-        double flow=0,prep=0,nr=0,post=0;
+    void Metrics(uint64_t frames,double init,double wall,double unpack,double write,bool direct) const {
+        double flow=0,prep=0,nr=0,post=0,motion=0;
         uint64_t resets=0;
         std::fprintf(stderr,"NRMETRIC {\"version\":1,\"stack_mode\":\"resident\",\"stack_temp_bytes\":0,"
             "\"frames\":%llu,\"cached_nr_frames\":0,\"nr_evaluated_frames\":%llu,\"nr_layers\":[",frames,frames*passes.size());
         for (size_t i=0;i<passes.size();++i) {
             const auto& p=*passes[i];
             prep+=p.prepMs;flow+=p.flowMs;nr+=p.gpuNr;post+=p.gpuPost;resets+=p.resets;
+            motion+=p.gpuMotion;
             std::fprintf(stderr,"%s{\"layer\":%zu,\"preset\":%u,\"nr_width\":%u,\"nr_height\":%u,"
                 "\"frames\":%llu,\"nr_evaluated_frames\":%llu,\"cached_nr_frames\":0,\"reset_count\":%llu,"
-                "\"initialization_ms\":%.3f,\"wall_ms\":%.3f,\"gpu_stage_ms\":{\"nr\":%.3f,\"composite\":%.3f}}",
-                i?",":"",i+1,p.params.model.preset,p.nw,p.nh,p.frames,p.frames,p.resets,p.initMs,p.wallMs,p.gpuNr,p.gpuPost);
+                "\"motion_backend\":\"%s\",\"initialization_ms\":%.3f,\"wall_ms\":%.3f,"
+                "\"gpu_stage_ms\":{\"nr\":%.3f,\"composite\":%.3f,\"motion_compute\":%.3f}}",
+                i?",":"",i+1,p.params.model.preset,p.nw,p.nh,p.frames,p.frames,p.resets,
+                p.useNvof?"nvof":p.flowEnabled?"lk":"off",p.initMs,p.wallMs,p.gpuNr,p.gpuPost,p.gpuMotion);
         }
         std::fprintf(stderr,"],\"initialization_ms\":%.3f,\"wall_ms\":%.3f,\"reset_count\":%llu,"
             "\"stage_ms\":{\"upload_upscale\":%.3f,\"flow\":%.3f,\"unpack\":%.3f,\"write\":%.3f},"
-            "\"gpu_stage_ms\":{\"nr\":%.3f,\"composite\":%.3f},\"stack_fence_waits\":%llu}\n",
-            init,wall,resets,prep,flow,unpack,write,nr,post,passes.front()->gpu.FenceWaitCount()-initialWaits);
+            "\"gpu_stage_ms\":{\"nr\":%.3f,\"composite\":%.3f,\"motion_compute\":%.3f},"
+            "\"direct_readback_frames\":%llu,\"stack_fence_waits\":%llu}\n",
+            init,wall,resets,prep,flow,unpack,write,nr,post,motion,direct?frames:0,passes.front()->gpu.FenceWaitCount()-initialWaits);
     }
 };
 }

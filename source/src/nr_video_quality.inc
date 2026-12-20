@@ -123,13 +123,33 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
     // Two upload slots alternate between the reader and GPU. No upload
     // buffer is handed back until the shader and sparse scene copy finish.
     FrameQueue<Upload> uploads(2);
-    FrameQueue<std::vector<uint8_t>> packedPool(2);
+    struct PackedOutput {
+        std::vector<uint8_t> bytes;
+        ComPtr<ID3D12Resource> staging;
+        bool Write(size_t size) const {
+            if(!staging)return std::fwrite(bytes.data(),1,bytes.size(),stdout)==bytes.size();
+            D3D12_RANGE read{0,size},noWrite{0,0};
+            void* mapped=nullptr;
+            if(FAILED(staging->Map(0,&read,&mapped)))return false;
+            const bool ok=std::fwrite(mapped,1,size,stdout)==size;
+            staging->Unmap(0,&noWrite);
+            return ok;
+        }
+    };
+    // Skip the full-frame CPU copy for tightly packed frames. Padded rows
+    // still use the original row-by-row packing path.
+    const bool directOutput=resident && layers.back().detail!=0 &&
+                            (size_t(tW)*(sixteen?8:4))%D3D12_TEXTURE_DATA_PITCH_ALIGNMENT==0;
+    FrameQueue<PackedOutput> packedPool(2);
     if(packedInput) for(int i=0;i<2;++i){
         uploads.push(gpu.TakeUploadBuffer(inputBytes));
-        packedPool.push(std::vector<uint8_t>(packedBytes));
+        PackedOutput slot;
+        if(directOutput)slot.staging=gpu.TakeReadbackBuffer(packedBytes);
+        else slot.bytes.resize(packedBytes);
+        packedPool.push(std::move(slot));
     }
     struct OutputFrame {
-        std::vector<uint8_t> bytes;
+        PackedOutput pixels;
         NrVideoCache::Digest source{};
         std::vector<uint16_t> prediction;
     };
@@ -218,8 +238,7 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
         OutputFrame packet;
         while(outputQueue.pop(packet)&&!ioFailed.load()){
             const auto t=Clock::now();
-            const auto& bytes=packet.bytes;
-            if(std::fwrite(bytes.data(),1,bytes.size(),stdout)!=bytes.size()){ioFailed=true;closeQueues();break;}
+            if(!packet.pixels.Write(packedBytes)){ioFailed=true;closeQueues();break;}
             writeNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-t).count()));
             if(!packet.prediction.empty()&&!ioFailed.load()){
                 const auto cacheStart=Clock::now();
@@ -227,7 +246,7 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
                 cacheNs+=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-cacheStart).count();
                 if(!cache->Enabled())cacheWritable=false;
             }
-            if(packedInput)packedPool.push(std::move(packet.bytes));
+            if(packedInput)packedPool.push(std::move(packet.pixels));
             packet=OutputFrame{};
         }
         if(std::fflush(stdout)!=0)ioFailed=true;
@@ -245,10 +264,10 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
             if(!input && !stack.pending)break;
             if(ioFailed.load()){failed=true;break;}
             OutputFrame packet;
-            auto& bytes=packet.bytes;
-            if(packedInput && (!resident || stack.HasOutput()) && !packedPool.pop(bytes)){failed=true;break;}
+            if(packedInput && (!resident || stack.HasOutput()) && !packedPool.pop(packet.pixels)){failed=true;break;}
+            auto& bytes=packet.pixels.bytes;
             if (resident) {
-                const bool output=stack.Advance(motionOn,input?frame.upload.Get():nullptr,bytes);
+                const bool output=stack.Advance(motionOn,input?frame.upload.Get():nullptr,bytes,packet.pixels.staging.Get());
                 if(input)uploads.push(std::move(frame.upload));
                 if(!output)continue;
             } else {
@@ -345,7 +364,7 @@ int RunVideoQuality(const std::string& dllDir,int adapter,unsigned inW,unsigned 
     const double wall=elapsed(start);
     std::fprintf(stderr,"NRTRANSFER {\"upload_allocations\":%llu,\"readback_allocations\":%llu,\"fence_waits\":%llu}\n",
         gpu.UploadAllocationCount(),gpu.ReadbackAllocationCount(),gpu.FenceWaitCount());
-    if(resident) stack.Metrics(frames,initialization,wall,unpackNs.load()/1e6,writeNs.load()/1e6);
+    if(resident) stack.Metrics(frames,initialization,wall,unpackNs.load()/1e6,writeNs.load()/1e6,directOutput);
     else std::fprintf(stderr,"NRMETRIC {\"version\":1,\"timing_kind\":\"synchronized_wall\",\"frames\":%llu,\"cached_nr_frames\":%llu,\"nr_evaluated_frames\":%llu,\"reset_count\":%llu,\"initialization_ms\":%.3f,\"wall_ms\":%.3f,\"nr_width\":%u,\"nr_height\":%u,\"stage_ms\":{\"upload_upscale\":%.3f,\"flow\":%.3f,\"nr\":%.3f,\"composite\":%.3f,\"readback\":%.3f,\"unpack\":%.3f,\"write\":%.3f,\"cache_write\":%.3f},\"gpu_stage_ms\":{\"nr\":%.3f,\"composite\":%.3f}}\n",
         frames,cachedFrames,evaluatedFrames,resets,initialization,wall,nW,nH,uploadMs,flowMs,nrMs,composeMs,readbackMs,unpackNs.load()/1e6,writeNs.load()/1e6,cacheNs.load()/1e6,gpuNrMs,gpuPostMs);
     stack.passes.clear();

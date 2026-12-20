@@ -41,6 +41,8 @@ public:
 
     ID3D12Device* Device() const { return m_device.Get(); }
     ID3D12CommandQueue* Queue() const { return m_queue.Get(); }
+    ID3D12Fence* SubmissionFence() const { return m_fence.Get(); }
+    uint64_t SubmittedValue() const { CHECK(!m_listOpen);return m_fenceValue; }
     const std::string& AdapterName() const { return m_adapterName; }
     size_t AdapterVramMB() const { return m_vramMB; }
 
@@ -51,6 +53,7 @@ public:
     void UploadRgbaHalf(GpuTexture& tex,const std::vector<uint16_t>& rgba);
     // Dedicated to the input worker. The caller owns it across submissions.
     ComPtr<ID3D12Resource> TakeUploadBuffer(size_t bytes);
+    ComPtr<ID3D12Resource> TakeReadbackBuffer(size_t bytes);
     std::vector<uint16_t> ReadbackRgbaHalf(GpuTexture& tex);
     // Reads a half-float RGBA texture back as linear RGBA float.
     std::vector<float> ReadbackRgbaFloat(GpuTexture& tex);
@@ -60,7 +63,8 @@ public:
     // assert on what the downsample pass actually wrote.
     std::vector<float> ReadbackR32Float(GpuTexture& tex);
     std::vector<float> ReadbackRg16Float(GpuTexture& tex);  // two floats per pixel
-    std::vector<uint8_t> ReadbackPackedRgba(GpuTexture& tex, std::vector<uint8_t> reuse); // UINT RGBA8/16, raw little-endian
+    std::vector<uint8_t> ReadbackPackedRgba(GpuTexture& tex, std::vector<uint8_t> reuse,
+                                             ID3D12Resource* direct=nullptr);
     std::vector<uint8_t> ReadbackRgba8(GpuTexture& tex);    // R8G8B8A8_UNORM, 4 bytes/pixel
 
     ID3D12GraphicsCommandList* Begin();
@@ -87,6 +91,7 @@ public:
     void RecordTimestampBegin(unsigned slot = 0);
     void RecordTimestampEnd(unsigned slot = 0);
     double LastGpuMs(unsigned slot = 0) const { return m_lastGpuMs[slot]; }
+    unsigned NextTimestampSlot() const { return m_timestampCount; }
     uint64_t UploadAllocationCount() const { return m_uploadAllocations; }
     uint64_t ReadbackAllocationCount() const { return m_readbackAllocations; }
     uint64_t FenceWaitCount() const { return m_waitCount; }
@@ -102,7 +107,7 @@ private:
     // With a null footprint, copy directly to the caller's tightly packed rows.
     template<class T>
     std::vector<T> ReadbackRows(GpuTexture& tex, D3D12_PLACED_SUBRESOURCE_FOOTPRINT* fp,
-                                std::vector<T> bytes = {});
+                                std::vector<T> bytes = {}, ID3D12Resource* direct=nullptr);
     int AllocDescriptor();
     D3D12_CPU_DESCRIPTOR_HANDLE CpuHandle(int index) const;
     D3D12_GPU_DESCRIPTOR_HANDLE GpuHandle(int index) const;
@@ -135,7 +140,7 @@ private:
     ComPtr<ID3D12QueryHeap> m_queryHeap;
     ComPtr<ID3D12Resource> m_queryReadback;
     uint64_t m_timestampFreq = 0;
-    static constexpr unsigned TimestampSlots = 2;
+    static constexpr unsigned TimestampSlots = 3;
     unsigned m_timestampCount = 0;
     double m_lastGpuMs[TimestampSlots]{};
 

@@ -29,7 +29,7 @@ public:
     // Record on the caller's open list. Finish the input list before submitting
     // OFA, and the motion list before reusing this instance's descriptors.
     void RecordInput(GpuContext& gpu, GpuTexture& curColor);
-    void SubmitPrepared(bool reset);
+    void SubmitPrepared(GpuContext& gpu, bool reset);
     void RecordMotion(GpuContext& gpu, GpuTexture& motion);
 
     bool Ok() const { return m_ok; }
@@ -55,9 +55,8 @@ private:
     NvOFGPUBufferHandle m_hIn[2]{nullptr, nullptr};
     GpuTexture m_out;
     NvOFGPUBufferHandle m_hOut = nullptr;
-    ComPtr<ID3D12Fence> m_appFence;  // app signals after writing the OF input
+    ComPtr<ID3D12Fence> m_appFence;  // shared with the input submission
     ComPtr<ID3D12Fence> m_ofaFence;  // OF signals after the flow is ready
-    uint64_t m_appVal = 0;
     uint64_t m_ofaVal = 0;
     HANDLE m_event = nullptr;
 

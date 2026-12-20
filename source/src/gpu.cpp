@@ -711,6 +711,14 @@ ComPtr<ID3D12Resource> GpuContext::TakeUploadBuffer(size_t bytes) {
     return buffer;
 }
 
+ComPtr<ID3D12Resource> GpuContext::TakeReadbackBuffer(size_t bytes) {
+    CHECK(!m_listOpen && bytes);
+    auto buffer = TransferBuffer(bytes, true);
+    m_readbackBuffer.Reset();
+    m_readbackCapacity = 0;
+    return buffer;
+}
+
 void GpuContext::UploadRgbaFloat(GpuTexture& tex, const std::vector<float>& rgba) {
     CHECK(tex.fmt == DXGI_FORMAT_R16G16B16A16_FLOAT || tex.fmt == DXGI_FORMAT_R32G32B32A32_FLOAT || tex.fmt == DXGI_FORMAT_R8G8B8A8_UNORM);
     CHECK(rgba.size() == static_cast<size_t>(tex.w) * tex.h * 4);
@@ -811,14 +819,18 @@ void GpuContext::UploadR32Float(GpuTexture& tex, const std::vector<float>& data)
 
 template<class T>
 std::vector<T> GpuContext::ReadbackRows(GpuTexture& tex, D3D12_PLACED_SUBRESOURCE_FOOTPRINT* outFp,
-                                        std::vector<T> bytes) {
+                                        std::vector<T> bytes, ID3D12Resource* direct) {
     D3D12_RESOURCE_DESC desc = tex.res->GetDesc();
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
     UINT numRows = 0;
     UINT64 rowBytes = 0, totalBytes = 0;
     m_device->GetCopyableFootprints(&desc, 0, 1, 0, &fp, &numRows, &rowBytes, &totalBytes);
 
-    ComPtr<ID3D12Resource> staging = TransferBuffer(totalBytes, true);
+    ComPtr<ID3D12Resource> staging = direct;
+    if (direct) {
+        CHECK(!outFp && !fp.Offset && fp.Footprint.RowPitch == rowBytes);
+        CHECK(direct->GetDesc().Width >= totalBytes);
+    } else staging = TransferBuffer(totalBytes, true);
 
     const D3D12_RESOURCE_STATES prev = tex.state;
     ID3D12GraphicsCommandList* cl = m_listOpen ? m_list.Get() : Begin();
@@ -837,6 +849,8 @@ std::vector<T> GpuContext::ReadbackRows(GpuTexture& tex, D3D12_PLACED_SUBRESOURC
     Transition(tex, prev);
     EndAndWait();
 
+    // The packet owns this buffer until the writer has consumed the last byte.
+    if (direct) return {};
     // Float conversion callers need the footprint. The video cache and
     // encoder can take the original bits without a second full-frame copy.
     const size_t stride = static_cast<size_t>(rowBytes);
@@ -910,9 +924,10 @@ std::vector<uint8_t> GpuContext::ReadbackRgba8(GpuTexture& tex) {
     return ReadbackRows<uint8_t>(tex, nullptr);
 }
 
-std::vector<uint8_t> GpuContext::ReadbackPackedRgba(GpuTexture& tex, std::vector<uint8_t> reuse) {
+std::vector<uint8_t> GpuContext::ReadbackPackedRgba(GpuTexture& tex, std::vector<uint8_t> reuse,
+                                                      ID3D12Resource* direct) {
     CHECK(tex.fmt==DXGI_FORMAT_R8G8B8A8_UINT || tex.fmt==DXGI_FORMAT_R16G16B16A16_UINT);
-    return ReadbackRows<uint8_t>(tex, nullptr, std::move(reuse));
+    return ReadbackRows<uint8_t>(tex, nullptr, std::move(reuse), direct);
 }
 
 void GpuContext::RecordDownsample(const DownsampleArgs& a) {

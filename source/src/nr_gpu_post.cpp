@@ -179,11 +179,11 @@ std::vector<float> NrGpuPost::SceneGray() const {
 }
 std::vector<uint8_t> NrGpuPost::Process(const std::vector<float>& anchor,
     GpuTexture& neural,GpuTexture& motion,bool reset,float detail,float colour,bool batchNr,
-    std::vector<uint8_t> reuse) {
+    std::vector<uint8_t> reuse,ID3D12Resource* direct) {
     lastGpuMs_=0;
     if(detail==0)return NrPost::Pack(anchor,settings_); // retain exact host round trip
     CHECK(packed_.res);
-    return Compose(nullptr,neural,motion,reset,detail,colour,batchNr,std::move(reuse));
+    return Compose(nullptr,neural,motion,reset,detail,colour,batchNr,std::move(reuse),nullptr,nullptr,direct);
 }
 void NrGpuPost::ProcessTo(NrGpuPost& next,GpuTexture& nextColor,NvofFlow* nextFlow,
                           GpuTexture& neural,GpuTexture& motion,bool reset,float detail,float colour) {
@@ -194,7 +194,7 @@ void NrGpuPost::ProcessTo(NrGpuPost& next,GpuTexture& nextColor,NvofFlow* nextFl
 }
 std::vector<uint8_t> NrGpuPost::Compose(NrGpuPost* next,GpuTexture& neural,GpuTexture& motion,
                                         bool reset,float detail,float colour,bool batchNr,std::vector<uint8_t> result,
-                                        GpuTexture* nextColor,NvofFlow* nextFlow) {
+                                        GpuTexture* nextColor,NvofFlow* nextFlow,ID3D12Resource* direct) {
     Constants c{};c.size[0]=anchor_.w;c.size[1]=anchor_.h;c.model[0]=Proxy().w;c.model[1]=Proxy().h;
     c.detail=detail;c.colour=colour;c.stability=settings_.stability;
     c.weight=std::min(.90f,std::exp(-1.0f/(std::max(1.0f,settings_.fps)*.08f))*settings_.stability);
@@ -206,7 +206,7 @@ std::vector<uint8_t> NrGpuPost::Compose(NrGpuPost* next,GpuTexture& neural,GpuTe
     std::copy(settings_.protect.begin(),settings_.protect.end(),c.protect);c.skin=settings_.protectSkin;c.highlights=settings_.protectHighlights;
     descriptorNext_=0;
     if(!batchNr)gpu_.Begin();
-    const unsigned timestampSlot=batchNr?1:0;
+    const unsigned timestampSlot=gpu_.NextTimestampSlot();
     gpu_.RecordTimestampBegin(timestampSlot);
     GpuTexture* correction=&delta_;
     if(settings_.stability>0) {
@@ -225,7 +225,7 @@ std::vector<uint8_t> NrGpuPost::Compose(NrGpuPost* next,GpuTexture& neural,GpuTe
     // The next layer has independent descriptors. Its scene readback closes
     // this batch, after both the composite and the next proxy are complete.
     if(next)next->PrepareInput(nextColor,true,nullptr,nextFlow);
-    else result=gpu_.ReadbackPackedRgba(packed_,std::move(result));
+    else result=gpu_.ReadbackPackedRgba(packed_,std::move(result),direct);
     lastGpuMs_=gpu_.LastGpuMs(timestampSlot);
     if(settings_.stability>0) {
         if(aliasProxy_)std::swap(anchor_,previousProxy_);

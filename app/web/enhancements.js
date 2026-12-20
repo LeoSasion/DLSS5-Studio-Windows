@@ -292,6 +292,11 @@
     if(m?.timeline_scan_ms!=null)times.push('时间轴扫描 '+(['checkpoint','source_cache'].includes(m.timeline_source)?'已复用':seconds(m.timeline_scan_ms)));
     if(m?.initialization_ms)times.push('引擎初始化累计 '+seconds(m.initialization_ms));
     if(m?.stack_processing_ms)times.push(`${m.layers} 层串联 ${seconds(m.stack_processing_ms)} · ${m.stack_processing_fps.toFixed(2)} 帧/秒（含预热）`);
+    if(m?.stack_processed_frames && m.engine_gpu_stage_ms?.motion_compute>0){
+      const engines=new Set(m.nr_layers.map(row=>row.motion_backend));
+      const label=engines.size===1&&engines.has('lk')?'LK 光流计算':engines.size===1&&engines.has('nvof')?'运动向量校验（不含光流硬件耗时）':'运动处理（不含光流硬件耗时）';
+      times.push(label+' · GPU '+seconds(m.engine_gpu_stage_ms.motion_compute));
+    }
     if(m?.validation_ms)times.push('分段校验 '+seconds(m.validation_ms)+'（可与初始化重叠）');
     if(m?.preview_wall_ms)times.push('预览 '+seconds(m.preview_wall_ms));
     $('#status-button').title=times.join('\n');

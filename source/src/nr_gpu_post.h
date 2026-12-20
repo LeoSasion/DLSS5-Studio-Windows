@@ -18,14 +18,14 @@ public:
     double LastGpuMs() const {return lastGpuMs_;}
     std::vector<uint8_t> Process(const std::vector<float>& anchor,
         GpuTexture& neural,GpuTexture& motion,bool reset,float detail,float colour,bool batchNr,
-        std::vector<uint8_t> reuse={});
+        std::vector<uint8_t> reuse={},ID3D12Resource* direct=nullptr);
     void ProcessTo(NrGpuPost& next,GpuTexture& nextColor,NvofFlow* nextFlow,
                    GpuTexture& neural,GpuTexture& motion,bool reset,float detail,float colour);
 private:
     void PrepareInput(GpuTexture* modelInput,bool sampleScene,ID3D12Resource* packedInput=nullptr,NvofFlow* flow=nullptr);
     std::vector<uint8_t> Compose(NrGpuPost* next,GpuTexture& neural,GpuTexture& motion,
                                  bool reset,float detail,float colour,bool batchNr,std::vector<uint8_t> result,
-                                 GpuTexture* nextColor=nullptr,NvofFlow* nextFlow=nullptr);
+                                 GpuTexture* nextColor=nullptr,NvofFlow* nextFlow=nullptr,ID3D12Resource* direct=nullptr);
     struct Constants;
     void Dispatch(ID3D12PipelineState* pso,const std::vector<GpuTexture*>& inputs,GpuTexture& output,
                   const Constants& constants,ID3D12Resource* packedInput=nullptr);

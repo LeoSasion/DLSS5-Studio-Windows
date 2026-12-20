@@ -1796,7 +1796,8 @@ def add_stage_times(target, values):
 
 def resident_timings(metrics, runs):
     """Count non-overlapping layer calls once, including warmup and restored tails."""
-    for key in ("stack_processing_ms", "stack_processed_frames", "stack_processing_fps", "stack_fence_waits"):
+    for key in ("stack_processing_ms", "stack_processed_frames", "stack_processing_fps", "stack_fence_waits",
+                "direct_readback_frames"):
         metrics.pop(key, None)
     if not runs or any(run.get("stack_mode") != "resident" for run in runs):
         return
@@ -1805,8 +1806,9 @@ def resident_timings(metrics, runs):
     if elapsed > 0 and frames:
         metrics.update(stack_processing_ms=elapsed, stack_processed_frames=frames,
                        stack_processing_fps=1000 * frames / elapsed)
-    if all("stack_fence_waits" in run["engine"] for run in runs):
-        metrics["stack_fence_waits"] = sum(run["engine"]["stack_fence_waits"] for run in runs)
+    for key in ("stack_fence_waits", "direct_readback_frames"):
+        if all(key in run["engine"] for run in runs):
+            metrics[key] = sum(run["engine"][key] for run in runs)
 
 
 def run_pipeline(args):
@@ -2222,6 +2224,10 @@ def run_pipeline(args):
                     for key in ("nr_width", "nr_height"):
                         if key in engine_metrics:
                             layer[key] = engine_metrics[key]
+                    backend_used = engine_metrics.get("motion_backend")
+                    if backend_used:
+                        prior = layer.get("motion_backend", backend_used)
+                        layer["motion_backend"] = backend_used if prior == backend_used else "mixed"
                     for key in ("stage_ms", "gpu_stage_ms"):
                         add_stage_times(layer.setdefault(key, {}), engine_metrics.get(key, {}))
             reports = stats.get("layers") if stats.get("stack_mode") != "resident" else None
@@ -2250,7 +2256,8 @@ def run_pipeline(args):
                     "NR cache writes may overlap frame work; cached-frame readback includes GPU wait. "
                     "Counts include pre-roll. Reused final segments do not count as this-run NR work. "
                     "Resident stack_processing_ms sums layer calls including GPU waits and handoffs. "
-                    "Flow submission excludes deferred waits. Initialization can overlap previous segment validation."))
+                    "Flow submission excludes deferred waits. motion_compute measures GPU LK or NVOFA output filtering, "
+                    "excluding the optical flow accelerator. Initialization can overlap previous segment validation."))
         checkpoint["metrics"]["total_wall_ms"] = (time.monotonic() - started) * 1000
         if args._stream:
             checkpoint["metrics"].update(checkpoint_mode="append" if writer else "stream", restored_tails=len(recovered),
