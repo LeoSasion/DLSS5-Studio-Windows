@@ -497,6 +497,31 @@ class VideoPipelineTests(unittest.TestCase):
             self.run_video(args)
         self.assertEqual(digest(other), original)
 
+    def test_hardware_segment_requires_all_decoded_timestamps(self):
+        rows = b"0 1/1000\n40 1/1000\n"
+        for data, error, matches in [(rows, b"", True), (rows, b"bad frame", False),
+                                     (rows[:9], b"", False), (rows + rows, b"", False),
+                                     (rows.replace(b"40", b"41"), b"", False),
+                                     (rows.replace(b"40", b"N/A"), b"", False),
+                                     (b"0 1/1000\n80 1/2000\n", b"", False)]:
+            with patch.object(video_pipeline, "checked", return_value=SimpleNamespace(stdout=data, stderr=error)):
+                self.assertEqual(video_pipeline.hardware_segment_matches("ffmpeg", "clip", [0, .04]), matches)
+
+    def test_hardware_segment_fallback_still_validates_counts_and_packets(self):
+        stream = dict(width=3840, height=2160, codec_name="hevc", pix_fmt="yuv420p10le", nb_read_frames="239")
+        profile = dict(dimensions=[3840, 2160], codec="hevc_nvenc", pixel="p010le")
+        probe = SimpleNamespace(stdout=json.dumps({"streams": [stream]}), stderr=b"")
+        args = ("ffprobe", self.root/"segment.mp4", profile, {"trc":"bt709"}, list(range(240)))
+        with patch.object(video_pipeline, "checked", side_effect=[subprocess.TimeoutExpired("ffmpeg", 90), probe]) as run:
+            with self.assertRaisesRegex(RuntimeError, "帧数"):
+                video_pipeline.validate_stream(*args, segment=True, ffmpeg="ffmpeg")
+            self.assertIn("-count_frames", run.call_args.args[0])
+        with patch.object(video_pipeline, "hardware_segment_matches", return_value=True), \
+                patch.object(video_pipeline, "checked", side_effect=[probe, SimpleNamespace(stdout=b"0,K\n", stderr=b"")]) as run:
+            with self.assertRaisesRegex(RuntimeError, "时间轴"):
+                video_pipeline.validate_stream(*args, segment=True, ffmpeg="ffmpeg")
+            self.assertNotIn("-count_frames", run.call_args_list[0].args[0])
+
     def test_hardware_timeline_requires_each_exact_timestamp(self):
         src = dict(video_codec="hevc", vfr=False, frames=240, w=3840, h=2160,
                    start_time=0, format_start_time=0, format_name="mov,mp4",
@@ -1261,6 +1286,19 @@ class VideoPipelineTests(unittest.TestCase):
             dst.seek(0)
             self.assertTrue(dst.read() == bytes(range(256)) * 20000)
         self.assertFalse(hasattr(args, "_prepared_segment"))
+
+    def test_prefetch_during_teardown_requires_complete_report_and_no_pause(self):
+        engine = [sys.executable, "-c", "import sys,time;print('NRMETRIC {\"frames\":8,\"stack_mode\":\"resident\"}',"
+                  "file=sys.stderr,flush=True);time.sleep(.35)"]
+        decoder, tool = ["ffmpeg.exe"], ["video2dlssnr.exe"]
+        for expected, pause, ready in [(8, None, True), (7, None, False), (8, self.root, False)]:
+            args = SimpleNamespace(stall_timeout=10, pause_file=pause)
+            with patch.object(video_pipeline, "prepare_next_segment",
+                              side_effect=lambda a, *_: setattr(a, "_prepared_segment", True)) as prepare:
+                result = video_pipeline.monitor_pipeline([engine], 8, 0, 0, 16, args, names=["engine"],
+                                                         next_input=(expected, decoder, tool))
+            self.assertEqual(prepare.call_count, int(ready))
+            self.assertEqual(result["prepared_during_teardown"], ready)
 
     @unittest.skipUnless(os.name == "nt", "buffered Windows frame pipes")
     def test_prepared_segment_rejects_changed_seek(self):

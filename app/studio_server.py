@@ -1189,7 +1189,7 @@ def render(jid, s, item, selection, post_only=False):
             if ((s.container, profile.get("codec", s.codec)) not in engine.BROWSER_PLAYABLE
                     or source_preview_needed(info, result.suffix.lower())):
                 update_job(jid, phase="preview", progress=None, message="增强已完成，正在生成预览…", eta=None)
-                preview = engine.make_preview(str(result), runner=group, nvenc=NVENC_AVAILABLE,
+                preview = engine.make_preview(str(result), runner=group, nvenc=NVENC_AVAILABLE, info=info,
                                               progress=lambda values: update_job(jid, **values))
         thumbnail = result if item["kind"] == "image" else None
         if item["kind"] == "video":

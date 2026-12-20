@@ -328,16 +328,21 @@ void NvofFlow::RunPass(ID3D12GraphicsCommandList* cl, ID3D12PipelineState* pso,
 }
 
 void NvofFlow::Compute(GpuContext& gpu, GpuTexture& curColor, GpuTexture& motion, bool reset) {
-    Submit(gpu, curColor, reset);
-    Resolve(gpu, motion);
+    gpu.Begin();
+    RecordInput(gpu, curColor);
+    gpu.EndAndWait();
+    SubmitPrepared(reset);
+    gpu.Begin();
+    RecordMotion(gpu, motion);
+    gpu.EndAndWait();
 }
 
-void NvofFlow::Submit(GpuContext& gpu, GpuTexture& curColor, bool reset) {
+void NvofFlow::RecordInput(GpuContext& gpu, GpuTexture& curColor) {
     CHECK(!m_pending);
     GpuTexture& in = m_in[m_cur];
     // 1) current colour -> OF input surface (downscaled, ABGR8), left in COMMON for the engine.
     {
-        ID3D12GraphicsCommandList* cl = gpu.Begin();
+        ID3D12GraphicsCommandList* cl = gpu.CommandList();
         gpu.Transition(curColor, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         gpu.Transition(in, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         Consts c{};
@@ -345,8 +350,11 @@ void NvofFlow::Submit(GpuContext& gpu, GpuTexture& curColor, bool reset) {
         c.dstH = static_cast<uint32_t>(m_inH);
         RunPass(cl, m_psoColor.Get(), curColor, in, &c);
         gpu.Transition(in, D3D12_RESOURCE_STATE_COMMON);
-        gpu.EndAndWait();
     }
+}
+
+void NvofFlow::SubmitPrepared(bool reset) {
+    CHECK(!m_pending);
     // A reset or a failed optical-flow submission always starts a new history.
     bool zero = reset || !m_hasPrev;
     if (!zero) {
@@ -375,10 +383,10 @@ void NvofFlow::Submit(GpuContext& gpu, GpuTexture& curColor, bool reset) {
     m_pending = true;
 }
 
-void NvofFlow::Resolve(GpuContext& gpu, GpuTexture& motion) {
+void NvofFlow::RecordMotion(GpuContext& gpu, GpuTexture& motion) {
     CHECK(m_pending);
     if (!m_resetHints) CHECK_HR(m_queue->Wait(m_ofaFence.Get(), m_ofaVal));
-    auto* cl = gpu.Begin();
+    auto* cl = gpu.CommandList();
     gpu.Transition(motion, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     if (m_resetHints) {
         gpu.RecordClearUav(motion);
@@ -391,10 +399,10 @@ void NvofFlow::Resolve(GpuContext& gpu, GpuTexture& motion) {
         for (auto* tex : {&m_out, &m_in[0], &m_in[1]})
             gpu.Transition(*tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         RunPass(cl, m_psoMotion.Get(), m_out, motion, &c);
+        gpu.UavBarrier(motion);
         for (auto* tex : {&m_out, &m_in[0], &m_in[1]})
             gpu.Transition(*tex, D3D12_RESOURCE_STATE_COMMON);
     }
-    gpu.EndAndWait();
     m_cur ^= 1;
     m_hasPrev = true;
     m_pending = false;

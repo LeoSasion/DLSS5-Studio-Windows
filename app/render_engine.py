@@ -126,7 +126,7 @@ BROWSER_PLAYABLE = {("mp4", "h264_nvenc"), ("mp4", "h264_cpu"), ("mp4", "av1_nve
                     ("webm", "av1_nvenc"), ("webm", "av1_svt")}
 
 
-def make_preview(out, runner=None, nvenc=True, progress=None, destination=None, *, playback=False):
+def make_preview(out, runner=None, nvenc=True, progress=None, destination=None, *, playback=False, info=None):
     """An explicitly SDR H.264 display proxy; the high-precision master is untouched."""
     ffmpeg = find_tool("ffmpeg")
     if not ffmpeg:
@@ -134,7 +134,8 @@ def make_preview(out, runner=None, nvenc=True, progress=None, destination=None, 
     prev = str(destination) if destination is not None else os.path.splitext(out)[0] + "_preview.mp4"
     from nr_video import probe, colour_tags
     from video_pipeline import sdr_proxy_filter
-    info = probe(find_tool("ffprobe"), out)
+    if info is None:
+        info = probe(find_tool("ffprobe"), out)
     width, height = (1280, 720) if playback else (1920, 1080)
     rgb = info.get("matrix") == "gbr"
     conversion = sdr_proxy_filter(info, rgb_input=rgb, bounds=(width, height))

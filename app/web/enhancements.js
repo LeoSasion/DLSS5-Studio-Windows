@@ -286,7 +286,15 @@
     window.StudioLive?.refresh(current ? job : null);
     const canPause=current&&job.asset?.kind==='video'&&['queued','running','pausing','paused'].includes(job.status);
     $('#pause-job').hidden=!canPause;$('#pause-job').disabled=state.uploading||state.restoring||job?.status==='pausing'||job?.status==='paused'&&job.resumable===false;$('#pause-job').textContent=job?.status==='paused'?'继续':'暂停';
-    if(job?.metrics)$('#status-button').title=`查看处理日志与性能记录${job.metrics.total_seconds?` · 总耗时 ${job.metrics.total_seconds.toFixed(2)} 秒`:''}`;
+    const m=job?.metrics, times=['查看处理日志与性能记录'];
+    const seconds=ms=>(ms/1000).toFixed(2)+' 秒';
+    if(m?.task_wall_ms)times.push('总耗时 '+seconds(m.task_wall_ms));
+    if(m?.timeline_scan_ms!=null)times.push('时间轴扫描 '+(['checkpoint','source_cache'].includes(m.timeline_source)?'已复用':seconds(m.timeline_scan_ms)));
+    if(m?.initialization_ms)times.push('引擎初始化累计 '+seconds(m.initialization_ms));
+    if(m?.stack_processing_ms)times.push(`${m.layers} 层串联 ${seconds(m.stack_processing_ms)} · ${m.stack_processing_fps.toFixed(2)} 帧/秒（含预热）`);
+    if(m?.validation_ms)times.push('分段校验 '+seconds(m.validation_ms)+'（可与初始化重叠）');
+    if(m?.preview_wall_ms)times.push('预览 '+seconds(m.preview_wall_ms));
+    $('#status-button').title=times.join('\n');
     if(!state.busy&&state.mode==='video')paintCoverage(lookupAsset===state.asset?.id?lookupRanges:!resultDirty()?(state.output?.coverage?.ranges||state.output?.coverage||[]):[]);
     watchSourcePreview();
   }

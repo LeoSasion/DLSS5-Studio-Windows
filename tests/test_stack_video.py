@@ -267,11 +267,23 @@ class StackVideoTests(unittest.TestCase):
         metrics = self.checkpoint()["metrics"]
         self.assertEqual((metrics["stack_mode"], metrics["stack_temp_bytes"]), ("resident", 0))
         self.assertEqual(metrics["initialization_ms"], 14)
+        self.assertEqual(metrics["stack_processing_ms"], 20)
+        self.assertEqual(metrics["stack_processed_frames"], 19)
+        self.assertEqual(metrics["stack_processing_fps"], 950)
+        self.assertEqual(metrics["timeline_source"], "ffprobe")
+        self.assertLessEqual(metrics["timeline_scan_ms"], metrics["timeline_probe_ms"])
         self.assertEqual(metrics["engine_gpu_stage_ms"]["nr"], 4)
         self.assertEqual(metrics["nr_evaluated_frames"], 19 * 5)
         self.assertEqual([row["frames"] for row in metrics["nr_layers"]], [19] * 5)
         self.assertEqual([row["nr_width"] for row in metrics["nr_layers"]], [48, 72, 96, 72, 96])
         self.assertEqual([row["gpu_stage_ms"]["nr"] for row in metrics["nr_layers"]], [.8] * 5)
+        self.assertEqual(self.run_layers(self.layers, "--nr-stack-mode", "resident"), 0)
+        reused = self.checkpoint()["metrics"]
+        self.assertEqual(reused["timeline_scan_ms"], 0)
+        self.assertEqual(reused["timeline_source"], "checkpoint")
+        self.assertEqual(reused["initialization_ms"], 0)
+        self.assertNotIn("stack_processing_ms", reused)
+        self.assertNotIn("stack_processing_fps", reused)
 
     def test_auto_uses_whole_job_and_keeps_tail_resident(self):
         # Each individual segment fits this synthetic budget. Together they exceed it.
@@ -311,6 +323,8 @@ class StackVideoTests(unittest.TestCase):
         self.assertEqual(self.run_layers(self.layers), 0)
         self.assertEqual([len(call["passes"]) for call in self.calls()], [5, 5])
         self.assertEqual(self.checkpoint()["metrics"]["reused_frames"], 7)
+        self.assertEqual(self.checkpoint()["metrics"]["stack_processed_frames"], self.calls()[1]["frames"])
+        self.assertEqual(self.checkpoint()["metrics"]["stack_processing_ms"], 10)
 
     def test_resident_fails_closed_on_wrong_layer_counts_and_explicit_failure(self):
         marker = self.root / "bad-layer"

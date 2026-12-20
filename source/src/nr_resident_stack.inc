@@ -90,8 +90,8 @@ struct ResidentLayer {
     bool reset=false;
     void Prepare(ID3D12Resource* first=nullptr) {
         const auto begin=StackClock::now();
-        if (first) post.PreparePacked(first,&color);
-        else post.PrepareResident(&color);
+        // Intermediate inputs were prepared as part of the upstream batch.
+        if (first) post.PreparePacked(first,&color,useNvof?&nvof:nullptr);
         reset=scenes.Update(post.SceneGray(),gw,gh,params.post.fps);
         const double ms=StackMs(begin);
         prepMs+=ms;
@@ -99,7 +99,7 @@ struct ResidentLayer {
     }
     void Submit() {
         const auto flowStart=StackClock::now();
-        if (useNvof) nvof.Submit(gpu,post.Proxy(),reset);
+        if (useNvof) nvof.SubmitPrepared(reset);
         else if (flowEnabled) {
             auto* cmd=gpu.Begin();
             flow.Record(cmd,post.Proxy(),motion,reset);
@@ -111,11 +111,11 @@ struct ResidentLayer {
     }
     void Finish(bool motionOn, ResidentLayer* next, std::vector<uint8_t>& output) {
         const auto begin=StackClock::now();
+        auto* cmd=gpu.Begin();
         if (useNvof) {
-            nvof.Resolve(gpu,motion);
+            nvof.RecordMotion(gpu,motion);
             flowMs+=StackMs(begin);
         }
-        auto* cmd=gpu.Begin();
         gpu.Transition(color,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         gpu.Transition(prediction,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         gpu.RecordTimestampBegin();
@@ -126,7 +126,8 @@ struct ResidentLayer {
             gpu.EndAndWait();
             throw ToolError("resident NR evaluation failed, code "+std::to_string(result));
         }
-        if (next) post.ProcessTo(next->post,prediction,motion,reset,params.detail,params.colour,true);
+        if (next) post.ProcessTo(next->post,next->color,next->useNvof?&next->nvof:nullptr,
+                                 prediction,motion,reset,params.detail,params.colour);
         else output=post.Process({},prediction,motion,reset,params.detail,params.colour,true,std::move(output));
         gpuNr+=gpu.LastGpuMs();
         gpuPost+=post.LastGpuMs();
@@ -138,6 +139,7 @@ struct ResidentLayer {
 
 struct ResidentStack {
     std::vector<std::unique_ptr<ResidentLayer>> passes;
+    uint64_t initialWaits=0;
 
     void Init(GpuContext& gpu, NgxSession& ngx, ForwarderApi& api, const std::wstring& snippet,
               const std::wstring& dataPath, const std::vector<NrImageLayer>& layers,
@@ -164,6 +166,7 @@ struct ResidentStack {
             pass->initMs=StackMs(begin);
             passes.push_back(std::move(pass));
         }
+        initialWaits=gpu.FenceWaitCount();
     }
     // Each bit represents a prepared layer with motion already submitted.
     // Walk backwards so each downstream layer finishes reading its previous
@@ -208,7 +211,8 @@ struct ResidentStack {
         }
         std::fprintf(stderr,"],\"initialization_ms\":%.3f,\"wall_ms\":%.3f,\"reset_count\":%llu,"
             "\"stage_ms\":{\"upload_upscale\":%.3f,\"flow\":%.3f,\"unpack\":%.3f,\"write\":%.3f},"
-            "\"gpu_stage_ms\":{\"nr\":%.3f,\"composite\":%.3f}}\n",init,wall,resets,prep,flow,unpack,write,nr,post);
+            "\"gpu_stage_ms\":{\"nr\":%.3f,\"composite\":%.3f},\"stack_fence_waits\":%llu}\n",
+            init,wall,resets,prep,flow,unpack,write,nr,post,passes.front()->gpu.FenceWaitCount()-initialWaits);
     }
 };
 }

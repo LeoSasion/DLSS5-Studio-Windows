@@ -220,6 +220,13 @@ def read_timeline_cache(path, source_hash, probe_hash):
         return None
 
 
+def hardware_pts_command(ffmpeg, path, stream):
+    return [ffmpeg, "-v", "error", "-nostdin", "-xerror", "-err_detect", "explode", "-copyts", "-noautorotate",
+            "-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-i", str(path),
+            "-map", stream, "-fps_mode", "passthrough", "-enc_time_base", "demux",
+            "-stats_enc_pre", "pipe:1", "-stats_enc_pre_fmt", "{pts} {tb}", "-f", "null", os.devnull]
+
+
 def hardware_timeline(ffmpeg, path, src):
     """Decode long CFR sources on NVDEC without transferring frames to the CPU.
 
@@ -236,10 +243,7 @@ def hardware_timeline(ffmpeg, path, src):
     # Preserve ffprobe's microsecond rounding even on exact half-way ties.
     if (step * 1_000_000).denominator % 2 == 0 or src.get("stream_duration") != end:
         return None
-    command = [ffmpeg, "-v", "error", "-nostdin", "-xerror", "-copyts", "-noautorotate",
-               "-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-i", str(path),
-               "-map", f"0:{src['video_index']}", "-fps_mode", "passthrough", "-enc_time_base", "demux",
-               "-stats_enc_pre", "pipe:1", "-stats_enc_pre_fmt", "{pts} {tb}", "-f", "null", os.devnull]
+    command = hardware_pts_command(ffmpeg, path, f"0:{src['video_index']}")
     points = []
     last_report = time.monotonic()
     try:
@@ -539,7 +543,7 @@ def prepare_next_segment(args, decode, command):
 
 
 def monitor_pipeline(commands, total, offset, warm, overall, args, interpolation_work=None, *,
-                     names=None, input_stream=None, output_stream=None, layer=0, layers=1):
+                     names=None, input_stream=None, output_stream=None, layer=0, layers=1, next_input=None):
     """Drain every error pipe; terminate all peers after failure or a real stall."""
     processes, threads, logs, metrics = [], [], [], []
     process_started, process_finished = {}, {}
@@ -622,6 +626,7 @@ def monitor_pipeline(commands, total, offset, warm, overall, args, interpolation
             thread.start()
             threads.append(thread)
         next_interpolation_check = started
+        prepared_early = False
         while any(process.poll() is None for process in processes):
             if interpolation_work and time.monotonic() >= next_interpolation_check:
                 check_interpolation(interpolation_work, args.pause_file)
@@ -641,6 +646,16 @@ def monitor_pipeline(commands, total, offset, warm, overall, args, interpolation
                 raise RuntimeError("视频处理阶段失败：\n" + "\n".join(logs)[-5000:])
             if time.monotonic() - last_activity[0] > args.stall_timeout:
                 raise RuntimeError("视频处理长时间没有进展，已停止本段；已完成片段可继续使用。")
+            # The resident engine reports only after its writer has flushed
+            # and joined. Use teardown time to start the next bounded pipe.
+            # The encoder still waits for a validated, committed predecessor.
+            if next_input and metrics:
+                expected, decoder, tool = next_input
+                if (metrics[-1].get("frames") == expected and metrics[-1].get("stack_mode") == "resident"
+                        and not (args.pause_file and Path(args.pause_file).exists())):
+                    prepare_next_segment(args, decoder, tool)
+                    prepared_early = bool(getattr(args, "_prepared_segment", None))
+                next_input = None
             # Let the last live process wake the supervisor immediately. On
             # Windows this is a timed handle wait, not a polling sleep.
             waiting = next((p for p in reversed(processes) if p.returncode is None), None)
@@ -659,6 +674,7 @@ def monitor_pipeline(commands, total, offset, warm, overall, args, interpolation
         end=time.monotonic()
         return {"wall_ms": (end - started) * 1000, "engine": metrics[-1] if metrics else {},
                 "prepared_input": bool(pending and processes[:2] == pending[1]),
+                "prepared_during_teardown": prepared_early,
                 "process_wall_ms": {name:(process_finished.get(name,end)-stamp)*1000 for name,stamp in process_started.items()},
                 "process_wall_note":"Overlapping lifetimes exclude speculative work before adoption."}
     finally:
@@ -979,6 +995,10 @@ def process_layers(args, src, dimensions, raw_pixel, transfer, segment, work, de
             # At any time only the previous and next layer have raw buffers on disk.
             output = None if last else tempfile.TemporaryFile(dir=work, prefix="nr-layer-")
             names, commands = zip(*stages)
+            next_input = None
+            if layers == 1 and getattr(args, "_stream", None) and segment["stop"] < overall[-1]["stop"]:
+                following = overall[segment["index"] + 1]
+                next_input = (count, decode_command(decode[0], args.inp, src, raw_pixel, timeline, following), tool)
             for attempt in range(2):
                 if previous is not None:
                     previous.seek(0)
@@ -991,7 +1011,8 @@ def process_layers(args, src, dimensions, raw_pixel, transfer, segment, work, de
                 try:
                     metrics = monitor_pipeline(commands, segment["frames"], segment["first"] - overall[0]["first"],
                                 segment["first"] - segment["warm_first"], overall[-1]["stop"] - overall[0]["first"],
-                                args, names=names, input_stream=previous, output_stream=output, layer=index, layers=layers)
+                                args, names=names, input_stream=previous, output_stream=output, layer=index, layers=layers,
+                                next_input=next_input if resident else None)
                     break
                 except RuntimeError as exc:
                     if attempt or model is None or "NR cache identity mismatch" not in str(exc):
@@ -1001,11 +1022,9 @@ def process_layers(args, src, dimensions, raw_pixel, transfer, segment, work, de
                         raise RuntimeError("NR 缓存目录无效，拒绝清理。") from exc
                     model.unlink(missing_ok=True)
                     emit("NRINFO", {"message": "本段 NR 缓存校验不匹配，已丢弃并重新计算。"})
-            if (layers == 1 and getattr(args, "_stream", None) and segment["stop"] < overall[-1]["stop"]
+            if (next_input and not metrics.get("prepared_during_teardown")
                     and not (args.pause_file and Path(args.pause_file).exists())):
-                following = overall[segment["index"] + 1]
-                prepare_next_segment(args, decode_command(decode[0], args.inp, src, raw_pixel,
-                                                          timeline, following), tool)
+                prepare_next_segment(args, next_input[1], tool)
             if resident:
                 return resident_metrics(metrics, rows, count)
             if not rows:
@@ -1100,15 +1119,44 @@ def delivery_filters(src, tags, dimensions, desired, pixel):
     return filters
 
 
-def validate_stream(ffprobe, path, profile, src, times, *, segment):
+def hardware_segment_matches(ffmpeg, path, times):
+    """Decode the complete segment. A partial or ambiguous scan requires software validation."""
+    try:
+        result = checked(hardware_pts_command(ffmpeg, path, "0:v:0"), timeout=90)
+        rows = result.stdout.splitlines()
+        if result.stderr or not rows or len(rows) != len(times):
+            return False
+        base = rows[0].split()[-1]
+        step = float(Fraction(base.decode("ascii")))
+        if step <= 0:
+            return False
+        for row, expected in zip(rows, times):
+            ticks, unit = row.split()
+            if unit != base or abs(int(ticks) * step - expected) > .000003:
+                return False
+        return True
+    except (RuntimeError, OSError, ValueError, ArithmeticError, IndexError, subprocess.TimeoutExpired):
+        return False
+
+
+def validate_stream(ffprobe, path, profile, src, times, *, segment, ffmpeg=None, metrics=None):
     """Check packet cadence, closed segment start, decoded dimensions and video signalling."""
     fields = "stream=width,height,codec_name,pix_fmt,color_transfer,color_primaries,color_space,nb_read_frames"
+    # Keep CPU cores free for the next engine. The independent packet, stream,
+    # keyframe and HDR checks below apply to both decoders.
+    width, height = profile["dimensions"]
+    hardware = (segment and ffmpeg and profile["codec"] in {"hevc_nvenc", "h264_nvenc"}
+                and width * height >= 1920 * 1080 and len(times) >= 240
+                and hardware_segment_matches(ffmpeg, path, times))
+    count = segment and not hardware
+    if metrics is not None:
+        metrics["validation_decoder"] = "nvdec" if hardware else "ffprobe"
     probe = checked([ffprobe, "-v", "error", "-threads", str(min(12, os.cpu_count() or 1)),
-                     "-select_streams", "v:0", *(["-count_frames"] if segment else []), "-show_entries", fields, "-of", "json", str(path)])
+                     "-select_streams", "v:0", *(["-count_frames"] if count else []), "-show_entries", fields, "-of", "json", str(path)])
     stream = json.loads(probe.stdout)["streams"][0]
     if (probe.stderr or [stream["width"], stream["height"]] != profile["dimensions"]
             or stream.get("codec_name") != profile["codec"].split("_")[0]
-            or segment and int(stream.get("nb_read_frames", 0)) != len(times)):
+            or count and int(stream.get("nb_read_frames", 0)) != len(times)):
         raise RuntimeError("编码片段的解码、尺寸或帧数校验失败。")
     if profile["pixel"] == "p010le" and "10" not in stream.get("pix_fmt", ""):
         raise RuntimeError("编码片段意外降为 8 位。")
@@ -1258,12 +1306,14 @@ def render_segment(args, src, timeline, segment, work, ffmpeg, ffprobe, raw_pixe
                                  decode, encode, overall, parts, timeline)
         if args.dry_run:
             return None
+        validation_started = time.monotonic()
         if stream:
             try:
                 with ThreadPoolExecutor(max_workers=1) as checks:
                     tail_check = checks.submit(validate_segment, ffprobe, tail_partial, lookahead,
                                                dimensions, raw_pixel) if tail_partial else None
-                    fmt = validate_stream(ffprobe, partial, stream, src, local_times[:segment["frames"]], segment=True)
+                    fmt = validate_stream(ffprobe, partial, stream, src, local_times[:segment["frames"]],
+                                          segment=True, ffmpeg=ffmpeg, metrics=metrics)
             except RuntimeError as exc:
                 raise StreamValidationFailed(str(exc)) from exc
             if tail_check:
@@ -1272,6 +1322,7 @@ def render_segment(args, src, timeline, segment, work, ffmpeg, ffprobe, raw_pixe
             fmt = validate_segment(ffprobe, partial, segment["frames"], visible_size, raw_pixel)
             if tail_partial is not None:
                 validate_segment(ffprobe, tail_partial, lookahead, dimensions, raw_pixel)
+        metrics["validation_ms"] = (time.monotonic() - validation_started) * 1000
         partial.replace(target)
         resolved = {**segment, "path": target.name, "stored_frames": stored_frames, "completed": True,
                     "metrics": metrics, "pixel_format": fmt, "sha256": digest(target), "bytes": target.stat().st_size,
@@ -1743,6 +1794,21 @@ def add_stage_times(target, values):
             target[name] = target.get(name, 0) + value
 
 
+def resident_timings(metrics, runs):
+    """Count non-overlapping layer calls once, including warmup and restored tails."""
+    for key in ("stack_processing_ms", "stack_processed_frames", "stack_processing_fps", "stack_fence_waits"):
+        metrics.pop(key, None)
+    if not runs or any(run.get("stack_mode") != "resident" for run in runs):
+        return
+    elapsed = sum(row["wall_ms"] for row in metrics["nr_layers"])
+    frames = sum(run["engine"]["frames"] for run in runs)
+    if elapsed > 0 and frames:
+        metrics.update(stack_processing_ms=elapsed, stack_processed_frames=frames,
+                       stack_processing_fps=1000 * frames / elapsed)
+    if all("stack_fence_waits" in run["engine"] for run in runs):
+        metrics["stack_fence_waits"] = sum(run["engine"]["stack_fence_waits"] for run in runs)
+
+
 def run_pipeline(args):
     layers = getattr(args, "nr_layers", [])
     if layers:
@@ -1841,6 +1907,8 @@ def run_pipeline(args):
                     "working_primaries":working_primaries(src),"media_tools":media_tools})
         checkpoint_path, timeline_path = work / "checkpoint.json", work / "timeline.json"
         timeline_started = time.monotonic()
+        scan_ms = 0.0
+        timeline_source = "checkpoint"
         # A validated job-local timeline is already durable. Don't rewrite
         # either map or rescan the upload on every pause/resume or re-encode.
         timeline = read_timeline_cache(timeline_path, source_hash, media_tools["ffprobe"])
@@ -1848,9 +1916,15 @@ def run_pipeline(args):
             source_cache = owned_timeline_path(args.inp)
             if source_cache is not None:
                 timeline = read_timeline_cache(source_cache, source_hash, media_tools["ffprobe"])
+                timeline_source = "source_cache"
             scanned = timeline is None
             if scanned:
-                timeline = hardware_timeline(ffmpeg, args.inp, src) or source_timeline(ffprobe, args.inp, src)
+                scan_started = time.monotonic()
+                timeline = hardware_timeline(ffmpeg, args.inp, src)
+                timeline_source = "nvdec" if timeline else "ffprobe"
+                if not timeline:
+                    timeline = source_timeline(ffprobe, args.inp, src)
+                scan_ms = (time.monotonic() - scan_started) * 1000
             saved = timeline_payload(timeline, source_hash, media_tools["ffprobe"])
             atomic_json(timeline_path, saved)
             if scanned and source_cache is not None:
@@ -1859,6 +1933,8 @@ def run_pipeline(args):
                 except OSError:
                     emit("NRINFO",{"message":"源素材时间轴缓存暂时无法保存，本次处理继续使用已校验时间轴。"})
         timeline_ms = (time.monotonic() - timeline_started) * 1000
+        timeline_metrics = dict(source_probe_ms=probe_ms, timeline_probe_ms=timeline_ms,
+                                timeline_scan_ms=scan_ms, timeline_source=timeline_source)
         plan = plan_segments(timeline, args.start, args.duration, args.segment_seconds, args.warmup_frames, args.frames)
         overlap=min(30,max(2,round(src["fps"]*args.seam_seconds))) if args.seam_seconds else 0
         for segment in plan:
@@ -1944,11 +2020,15 @@ def run_pipeline(args):
             if (sealed and not writer.path.exists() and output.is_file()
                     and output.stat().st_size == sealed["bytes"] and digest(output) == sealed["sha256"]):
                 # The last rename succeeded, even if the worker died before notifying Studio.
-                metrics = dict(checkpoint["metrics"], reused_frames=checkpoint["total_frames"],
-                               nr_evaluated_frames=0, render_wall_ms=0, encode_wall_ms=0)
+                metrics = dict(checkpoint["metrics"], **timeline_metrics, reused_frames=checkpoint["total_frames"],
+                               nr_evaluated_frames=0, initialization_ms=0, render_wall_ms=0, encode_wall_ms=0,
+                               engine_stage_ms={}, engine_gpu_stage_ms={}, total_wall_ms=(time.monotonic()-started)*1000)
+                resident_timings(metrics, [])
+                metrics["validation_ms"] = 0
                 for row in metrics.get("nr_layers", []):
                     for field in ("nr_evaluated_frames", "frames", "wall_ms", "initialization_ms", "reset_count"):
                         row[field] = 0
+                atomic_json(checkpoint_path, dict(checkpoint, sealed=sealed, metrics=metrics))
                 emit("NRMETRICS", metrics)
                 emit("NRJOB", {"frame": checkpoint["total_frames"], "total_frames": checkpoint["total_frames"],
                                "progress": 100, "phase": "done", "message": "已校验追加完成的 MP4。"})
@@ -2088,14 +2168,14 @@ def run_pipeline(args):
                 value["metrics"]["stack_fallback"] = True
             completed.append(value)
             render_ms += value["metrics"]["wall_ms"]
-            checkpoint["metrics"] = {"source_probe_ms": probe_ms, "timeline_probe_ms": timeline_ms,
+            checkpoint["metrics"] = {**timeline_metrics,
                                      "render_wall_ms": render_ms, "reused_frames": reused,
                                      "frames": checkpoint["total_frames"]}
             commit_segment(checkpoint_path, checkpoint, completed)
         if args.pause_file and Path(args.pause_file).exists():
             emit("NRSTATE", {"status": "paused", "completed_frames": checkpoint["total_frames"]})
             return PAUSED
-        checkpoint["metrics"].update(source_probe_ms=probe_ms, timeline_probe_ms=timeline_ms,
+        checkpoint["metrics"].update(**timeline_metrics,
                                        render_wall_ms=render_ms, reused_frames=reused, frames=checkpoint["total_frames"])
         checkpoint.pop("interpolation_rate", None)
         checkpoint["metrics"].pop("interpolation_wall_ms", None)
@@ -2131,6 +2211,7 @@ def run_pipeline(args):
                              frames=0, nr_evaluated_frames=0, cached_nr_frames=0, bypassed_nr_frames=0,
                              reset_count=0, initialization_ms=0, wall_ms=0) for index, row in enumerate(layers)]
         run_metrics = [s.get("metrics", {}) for s in completed if s["index"] not in reused_indexes] + recovered
+        checkpoint["metrics"]["validation_ms"] = sum(s.get("validation_ms", 0) for s in run_metrics)
         for stats in run_metrics:
             for index, engine_metrics in enumerate(stats.get("layers") or [stats.get("engine", {})]):
                 if layers:
@@ -2160,13 +2241,16 @@ def run_pipeline(args):
             checkpoint["metrics"]["stack_fallback"] = any(part["metrics"].get("stack_fallback") for part in completed)
             checkpoint["metrics"]["layers"] = len(layers)
             checkpoint["metrics"]["nr_layers"] = layer_totals
+            resident_timings(checkpoint["metrics"], run_metrics)
         checkpoint["metrics"]["engine_stage_ms"] = engine_totals
         checkpoint["metrics"]["seam_wall_ms"]=sum(segment.get("seam_wall_ms",0) for segment in completed if segment["index"] not in reused_indexes)
         checkpoint["metrics"].update(engine_gpu_stage_ms=gpu_totals,cached_nr_frames=cached_nr_frames,
                 nr_evaluated_frames=evaluated_nr_frames,bypassed_nr_frames=bypassed_nr_frames,initialization_ms=initialization_ms,
                 engine_timing_note=("stage_ms includes synchronization; gpu_stage_ms is native timestamp timing. "
                     "NR cache writes may overlap frame work; cached-frame readback includes GPU wait. "
-                    "Counts include pre-roll. Reused final segments do not count as this-run NR work."))
+                    "Counts include pre-roll. Reused final segments do not count as this-run NR work. "
+                    "Resident stack_processing_ms sums layer calls including GPU waits and handoffs. "
+                    "Flow submission excludes deferred waits. Initialization can overlap previous segment validation."))
         checkpoint["metrics"]["total_wall_ms"] = (time.monotonic() - started) * 1000
         if args._stream:
             checkpoint["metrics"].update(checkpoint_mode="append" if writer else "stream", restored_tails=len(recovered),

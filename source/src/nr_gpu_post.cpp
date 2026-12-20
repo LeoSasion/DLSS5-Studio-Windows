@@ -1,4 +1,5 @@
 #include "nr_gpu_post.h"
+#include "optflow_nvof.h"
 #include "nr_gpu_post_shader.h"
 #include <cstring>
 #ifdef STUDIO_PRECOMPILED_SHADERS
@@ -122,14 +123,11 @@ void NrGpuPost::Prepare(const std::vector<float>& anchor,GpuTexture* modelInput)
     gpu_.UploadRgbaFloat(anchor_,anchor);
     PrepareInput(modelInput,false);
 }
-void NrGpuPost::PreparePacked(ID3D12Resource* input,GpuTexture* modelInput) {
+void NrGpuPost::PreparePacked(ID3D12Resource* input,GpuTexture* modelInput,NvofFlow* flow) {
     CHECK(decodeLut_.res && input && input->GetDesc().Width>=static_cast<size_t>(anchor_.w)*anchor_.h*(settings_.pixelFormat=="rgba64le"?8:4));
-    PrepareInput(modelInput,true,input);
+    PrepareInput(modelInput,true,input,flow);
 }
-void NrGpuPost::PrepareResident(GpuTexture* modelInput) {
-    PrepareInput(modelInput,true);
-}
-void NrGpuPost::PrepareInput(GpuTexture* modelInput,bool sampleScene,ID3D12Resource* packedInput) {
+void NrGpuPost::PrepareInput(GpuTexture* modelInput,bool sampleScene,ID3D12Resource* packedInput,NvofFlow* flow) {
     if(aliasProxy_&&!modelInput&&!sampleScene)return;
     if(sampleScene && !sceneGrid_.res) {
         const int longest=std::max(anchor_.w,anchor_.h);
@@ -139,7 +137,9 @@ void NrGpuPost::PrepareInput(GpuTexture* modelInput,bool sampleScene,ID3D12Resou
     Constants c{};c.size[0]=anchor_.w;c.size[1]=anchor_.h;c.model[0]=Proxy().w;c.model[1]=Proxy().h;
     c.transfer=settings_.transfer=="pq"?1:settings_.transfer=="hlg"?2:0;
     c.gamut=c.transfer?(settings_.primaries=="smpte432"?2:settings_.primaries=="bt709"?0:1):0;
-    descriptorNext_=0;gpu_.Begin();
+    descriptorNext_=0;
+    // A resident handoff continues the preceding layer's open command list.
+    if(!sampleScene||packedInput)gpu_.Begin();
     if(packedInput) {
         // Decode the full canvas before proxy reduction and sparse sampling.
         Constants unpack=c;
@@ -158,6 +158,9 @@ void NrGpuPost::PrepareInput(GpuTexture* modelInput,bool sampleScene,ID3D12Resou
         c.resident=1;
         c.model[0]=sceneGrid_.w/3;c.model[1]=sceneGrid_.h;
         Dispatch(prepare_.Get(),{&anchor_},sceneGrid_,c);
+        // Pack OFA input before the scene readback fence. Only submission
+        // depends on the CPU scene decision.
+        if(flow)flow->RecordInput(gpu_,Proxy());
         sceneRgb_=gpu_.ReadbackR32Float(sceneGrid_);
     } else gpu_.EndAndWait();
 }
@@ -182,21 +185,22 @@ std::vector<uint8_t> NrGpuPost::Process(const std::vector<float>& anchor,
     CHECK(packed_.res);
     return Compose(nullptr,neural,motion,reset,detail,colour,batchNr,std::move(reuse));
 }
-void NrGpuPost::ProcessTo(NrGpuPost& next,GpuTexture& neural,GpuTexture& motion,
-                          bool reset,float detail,float colour,bool batchNr) {
+void NrGpuPost::ProcessTo(NrGpuPost& next,GpuTexture& nextColor,NvofFlow* nextFlow,
+                          GpuTexture& neural,GpuTexture& motion,bool reset,float detail,float colour) {
     CHECK(this!=&next && &gpu_==&next.gpu_ && decodeLut_.res);
     CHECK(anchor_.w==next.anchor_.w && anchor_.h==next.anchor_.h);
     CHECK(settings_.transfer==next.settings_.transfer && settings_.primaries==next.settings_.primaries);
-    Compose(&next.anchor_,neural,motion,reset,detail,colour,batchNr);
+    Compose(&next,neural,motion,reset,detail,colour,true,{},&nextColor,nextFlow);
 }
-std::vector<uint8_t> NrGpuPost::Compose(GpuTexture* nextAnchor,GpuTexture& neural,GpuTexture& motion,
-                                        bool reset,float detail,float colour,bool batchNr,std::vector<uint8_t> result) {
+std::vector<uint8_t> NrGpuPost::Compose(NrGpuPost* next,GpuTexture& neural,GpuTexture& motion,
+                                        bool reset,float detail,float colour,bool batchNr,std::vector<uint8_t> result,
+                                        GpuTexture* nextColor,NvofFlow* nextFlow) {
     Constants c{};c.size[0]=anchor_.w;c.size[1]=anchor_.h;c.model[0]=Proxy().w;c.model[1]=Proxy().h;
     c.detail=detail;c.colour=colour;c.stability=settings_.stability;
     c.weight=std::min(.90f,std::exp(-1.0f/(std::max(1.0f,settings_.fps)*.08f))*settings_.stability);
     c.reset=reset||!hasHistory_;c.transfer=settings_.transfer=="pq"?1:settings_.transfer=="hlg"?2:0;
     c.gamut=c.transfer?(settings_.primaries=="smpte432"?2:settings_.primaries=="bt709"?0:1):0;
-    c.resident=nextAnchor!=nullptr;
+    c.resident=next!=nullptr;
     c.sixteen=c.resident||settings_.pixelFormat=="rgba64le";
     c.guided=settings_.Guided(anchor_.w,anchor_.h,Proxy().w,Proxy().h);
     std::copy(settings_.protect.begin(),settings_.protect.end(),c.protect);c.skin=settings_.protectSkin;c.highlights=settings_.protectHighlights;
@@ -215,12 +219,12 @@ std::vector<uint8_t> NrGpuPost::Compose(GpuTexture* nextAnchor,GpuTexture& neura
             correction=&previousProxy_;
         }
     } else Dispatch(correction_.Get(),{&neural,&Proxy()},delta_,c);
-    if(nextAnchor)Dispatch(compose_.Get(),{&anchor_,correction,&decodeLut_},*nextAnchor,c);
+    if(next)Dispatch(compose_.Get(),{&anchor_,correction,&decodeLut_},next->anchor_,c);
     else Dispatch(compose_.Get(),{&anchor_,correction},packed_,c);
     gpu_.RecordTimestampEnd(timestampSlot);
-    // Only the final pass appends a packed copy. Both paths submit the same
-    // timestamp slots and advance the layer's own history after completion.
-    if(nextAnchor)gpu_.EndAndWait();
+    // The next layer has independent descriptors. Its scene readback closes
+    // this batch, after both the composite and the next proxy are complete.
+    if(next)next->PrepareInput(nextColor,true,nullptr,nextFlow);
     else result=gpu_.ReadbackPackedRgba(packed_,std::move(result));
     lastGpuMs_=gpu_.LastGpuMs(timestampSlot);
     if(settings_.stability>0) {
