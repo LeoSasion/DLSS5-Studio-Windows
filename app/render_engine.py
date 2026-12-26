@@ -164,9 +164,15 @@ def make_preview(out, runner=None, nvenc=True, progress=None, destination=None, 
         attempts.insert(0, (False, hardware))
         if can_decode_hdr(info):
             attempts.insert(0, (True, hardware))
+    # Converting downloaded P010 to planar 10-bit keeps the samples but can
+    # drop their siting. Restore it before zscale resizes and tone maps them.
+    download = PREVIEW_DOWNLOAD
+    siting = info.get("chroma_location")
+    if siting in ("left", "center", "topleft", "top", "bottomleft", "bottom"):
+        download += ",setparams=chroma_location=" + siting
     for accelerated, venc in attempts:
         decoder = PREVIEW_NVDEC if accelerated else ()
-        graph = ",".join([PREVIEW_DOWNLOAD, *filters] if accelerated else filters)
+        graph = ",".join([download, *filters] if accelerated else filters)
         command = [*common, *decoder, *inputs, graph, *timing, *venc, *tail]
         if runner and hasattr(runner,"stream_lines"):
             command = command[:1] + FFMPEG_PROGRESS_ARGS + command[1:]

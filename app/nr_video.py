@@ -211,6 +211,7 @@ def probe(ffprobe, path, *, cache=True):
         "display_aspect_ratio": f"{dar.numerator}:{dar.denominator}", "vfr": vfr,
         "duration": extent,
         "pix_fmt": v.get("pix_fmt", ""), "range": unk(v.get("color_range")),
+        "chroma_location": v.get("chroma_location"),
         "matrix": unk(v.get("color_space")), "primaries": unk(v.get("color_primaries")),
         "trc": unk(v.get("color_transfer")),
         "audio": a.get("codec_name") if a else None,

@@ -1445,6 +1445,26 @@ class VideoPipelineTests(unittest.TestCase):
         self.assertEqual(video_pipeline.sdr_proxy_filter(small),
                          video_pipeline.sdr_proxy_filter(small, bounds=(1280, 720)))
 
+    def test_nvdec_proxy_preserves_chroma_siting_before_tone_mapping(self):
+        stream = dict(codec_type="video", codec_name="hevc", width=3840, height=2160,
+                      pix_fmt="yuv420p10le", color_transfer="smpte2084", color_space="bt2020nc",
+                      color_primaries="bt2020", avg_frame_rate="24/1", chroma_location="topleft")
+        with patch.object(nr_video, "_probe_bytes", return_value=json.dumps({"streams": [stream]})):
+            info = nr_video.probe(self.ffprobe, "source.mkv", cache=False)
+        self.assertEqual(info["chroma_location"], "topleft")
+        with patch.object(render_engine, "find_tool", return_value=self.ffmpeg), \
+                patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=0)) as call:
+            for location in ("topleft", "left", None, "top,negate"):
+                render_engine.make_preview("source.mkv", info=dict(info, chroma_location=location))
+                cmd = call.call_args.args[0]
+                filters = cmd[cmd.index("-vf") + 1]
+                self.assertIn("hwdownload", filters)
+                if location in ("topleft", "left"):
+                    self.assertIn(f"format=yuv420p10le,setparams=chroma_location={location},zscale=", filters)
+                else:
+                    self.assertNotIn("chroma_location", filters)
+                    self.assertNotIn("negate", filters)
+
     def test_hdr_source_display_proxy_preserves_vfr_pts_and_reports_real_progress(self):
         source=self.root/"hdr-vfr.mkv"
         self.command(["-itsoffset","0.125","-f","lavfi","-i","nullsrc=s=256x64:r=20:d=2.5,format=gbrp16le,geq=r='X/W*65535':g='X/W*32767':b='X/W*16383'",
