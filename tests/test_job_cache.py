@@ -189,6 +189,61 @@ class JobCacheTests(unittest.TestCase):
             for key in (server.studio_cache.render_keys, server.studio_cache.model_stage_key):
                 self.assertEqual(key(before, item, self.identity), key(after, item, self.identity))
 
+    def test_media_finishes_ranges_and_releases_a_disconnected_reader(self):
+        item = self.upload()
+        path = Path(item["path"])
+        data = bytes(range(256)) * 8192
+        path.write_bytes(data)
+        url = item["url"]
+        self.assertEqual(self.client.get(url).content, data)
+        for start, end in ((0, 63), (512, 780006), (len(data)-129, len(data)-1)):
+            response = self.client.get(url, headers={"Range": f"bytes={start}-{end}"})
+            self.assertEqual(response.status_code, 206)
+            self.assertEqual(response.headers["content-range"], f"bytes {start}-{end}/{len(data)}")
+            self.assertEqual(response.content, data[start:end+1])
+        self.assertEqual(self.client.get(url, headers={"Range": f"bytes={len(data)}-"}).status_code, 416)
+        conditional = self.client.get(url, headers={"Range": "bytes=50-99", "If-Range": '"old"'})
+        self.assertEqual(conditional.status_code, 200)
+        self.assertEqual(conditional.content, data)
+        multiple = self.client.get(url, headers={"Range": "bytes=80-95,512-543"})
+        self.assertEqual(multiple.status_code, 206)
+        self.assertIn(data[80:96], multiple.content)
+        self.assertIn(data[512:544], multiple.content)
+
+        async def disconnect():
+            sent = asyncio.Event()
+            chunks = []
+            async def send(message):
+                if message["type"] == "http.response.body":
+                    chunks.append(message["body"])
+                    sent.set()
+                    await asyncio.Event().wait()  # The client stopped draining its socket.
+            async def receive():
+                await sent.wait()
+                return {"type": "http.disconnect"}
+            scope = {"type": "http", "method": "GET", "headers": [(b"range", b"bytes=1024-")]}
+            current = asyncio.all_tasks()
+            await asyncio.wait_for(server.asset_file(item["id"])(scope, receive, send), timeout=3)
+            self.assertEqual(chunks, [data[1024:1024+server.MediaResponse.chunk_size]])
+            self.assertEqual(asyncio.all_tasks(), current)
+        asyncio.run(disconnect())
+        path.rename(path.with_suffix(".released"))
+
+    def test_media_preserves_send_errors_and_retires_receiver(self):
+        item = self.upload()
+        async def fail():
+            scope = {"type": "http", "method": "GET", "headers": []}
+            current = asyncio.all_tasks()
+            async def receive():
+                await asyncio.Event().wait()
+            async def send(message):
+                if message["type"] == "http.response.body":
+                    raise OSError("failed write")
+            with self.assertRaisesRegex(OSError, "failed write"):
+                await server.asset_file(item["id"])(scope, receive, send)
+            self.assertEqual(asyncio.all_tasks(), current)
+        asyncio.run(fail())
+
     def test_source_still_is_bounded_and_disposable(self):
         item = self.upload()
         url = f"/api/assets/{item['id']}/still"

@@ -1,4 +1,5 @@
 """Local Studio API: recoverable jobs, bounded logs and cancellable render pipelines."""
+import asyncio
 import hashlib
 import json
 import logging
@@ -692,6 +693,47 @@ def source_still(aid: str, at: float = 0):
     return Response(status_code=204, headers=headers)
 
 
+class MediaResponse(FileResponse):
+    """Keep FileResponse's range handling but stop reading when the viewer seeks away."""
+
+    chunk_size = 512 * 1024
+
+    async def __call__(self, scope, receive, send):
+        # The local server can silently discard writes after a disconnect.
+        # Waiting for a failed send would read the rest of a multi-GB movie.
+        sending = False
+
+        async def watch_client():
+            while (await receive())["type"] != "http.disconnect":
+                pass
+            # Never cancel an open/read/close in the file worker. Interrupt
+            # a blocked socket write, or stop at the next send boundary.
+            if sending:
+                transfer.cancel()
+
+        async def write(message):
+            nonlocal sending
+            if watcher.done():
+                raise asyncio.CancelledError
+            sending = True
+            try:
+                await send(message)
+            finally:
+                sending = False
+
+        watcher = asyncio.create_task(watch_client())
+        transfer = asyncio.create_task(super().__call__(scope, receive, write))
+        try:
+            await transfer
+        except asyncio.CancelledError:
+            if not watcher.done():
+                raise
+            watcher.result()
+        finally:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+
+
 @api.get("/api/assets/{aid}/preview")
 def source_preview_file(aid: str):
     with mutex:
@@ -704,7 +746,7 @@ def source_preview_file(aid: str):
             raise HTTPException(404, "原片显示预览已失效。") from exc
         if not path.is_file():
             raise HTTPException(404, "原片显示预览已失效。")
-        return FileResponse(path, media_type="video/mp4")
+        return MediaResponse(path, media_type="video/mp4")
 
 
 @api.post("/api/assets/{aid}/preview")
@@ -726,7 +768,7 @@ def asset_file(aid: str):
         item = assets.get(aid)
         if not item or not Path(item["path"]).is_file():
             raise HTTPException(404, "素材已失效，请重新上传。")
-        return FileResponse(item["path"])
+        return MediaResponse(item["path"])
 
 
 def progress_values(line):
@@ -1850,7 +1892,7 @@ def playback_preview(jid: str):
         _, path = playback_files(jid)
         if not path.is_file():
             raise HTTPException(404, "流畅预览尚未准备好。")
-    return FileResponse(path, media_type="video/mp4")
+    return MediaResponse(path, media_type="video/mp4")
 
 
 @api.post("/api/vram")
@@ -2071,7 +2113,7 @@ def result_file(jid: str, action: str):
         path = job.get({"download": "result_path", "preview": "preview_path", "thumbnail": "thumbnail_path"}[action])
         if not path or not Path(path).is_file():
             raise HTTPException(404, "此预览或结果已失效，请重新处理。")
-        return FileResponse(path, filename=Path(path).name if action == "download" else None)
+        return MediaResponse(path, filename=Path(path).name if action == "download" else None)
 
 
 class Cleanup(BaseModel):
