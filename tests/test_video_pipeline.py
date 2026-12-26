@@ -1,5 +1,6 @@
 """Real bundled-FFmpeg coverage of precision, PTS, media and checkpoint reuse."""
 from contextlib import redirect_stdout
+import asyncio
 import io
 import json
 import os
@@ -284,6 +285,26 @@ class VideoPipelineTests(unittest.TestCase):
         self.assertEqual(stage.stat().st_size, sum(s["bytes"] for s in cp["segments"]))
         return stage
 
+    def test_failed_flow_discards_only_uncommitted_segment_then_resumes(self):
+        args = self.append_fixture()
+        # Simulate a driver failure after a partial second segment was written.
+        with self.engine.open("a", encoding="utf-8") as script:
+            script.write("if len(p.read_text())==2:\n print('NVOFA execute failed (status 5)',file=sys.stderr)\n sys.exit(1)\n")
+        log = io.StringIO()
+        with redirect_stdout(log):
+            self.assertEqual(run_pipeline(args), PAUSED)
+        self.assertIn("光流计算中断", log.getvalue())
+        cp = self.rolling_manifest()
+        self.assertEqual(len(cp["segments"]), 1)
+        first = cp["segments"][0]
+        self.assertEqual((self.root / "work" / first["path"]).stat().st_size, first["bytes"])
+        self.assertFalse(Path(args.out).exists())
+        self.assertEqual(self.run_video(args), 0)
+        resumed = self.rolling_manifest()
+        self.assertEqual(resumed["segments"][0]["sha256"], first["sha256"])
+        self.assertEqual(resumed["metrics"]["reused_frames"], first["frames"])
+        self.assertEqual(len(resumed["segments"]) + 1, len(self.calls.read_text()))
+
     def test_append_preserves_file_identity_audio_and_coverage_after_restart(self):
         args = self.append_fixture()
         work = self.root/"work"
@@ -403,6 +424,62 @@ class VideoPipelineTests(unittest.TestCase):
             asset["fingerprint_stat"] = None
             self.assertEqual(request(0).status_code, 409)
         self.assertEqual(before, {p.name: digest(p) for p in stage.parent.iterdir() if p.is_file()})
+
+    def test_live_hdr_decoder_falls_back_without_mixing_mp4_headers(self):
+        info = dict(trc="smpte2084", pix_fmt="yuv420p10le", video_codec="hevc", w=3840, h=2160)
+        self.assertTrue(video_pipeline.can_decode_hdr(info))
+        for changes in (dict(rotation=90), dict(pix_fmt="yuv422p10le"), dict(trc="bt709")):
+            self.assertFalse(video_pipeline.can_decode_hdr(dict(info, **changes)))
+
+        def send(text, n):
+            return [sys.executable, "-c", f"import sys;sys.stdout.buffer.write(b'{text}'*{n})"]
+
+        async def read(n):
+            chunks = live_preview.stream(None, None, send("software", 2), send("cuda", n))
+            return b"".join([chunk async for chunk in chunks])
+
+        self.assertEqual(asyncio.run(read(20)), b"software" * 2)
+        self.assertEqual(asyncio.run(read(1500)), b"cuda" * 1500)
+
+    def test_finished_clip_seeks_without_checkpoint_or_another_copy(self):
+        from fastapi.testclient import TestClient
+        import studio_server as server
+        args = self.append_fixture("--start", "0.3")
+        self.assertEqual(self.run_video(args), 0)
+        cp = self.rolling_manifest()
+        master = Path(args.out)
+        original = digest(master)
+        def stamp(path):
+            stat = Path(path).stat()
+            return [stat.st_size, stat.st_mtime_ns]
+        jid = self.root.name
+        job = dict(status="done", asset_id="a", resume_supported=True, result_path=args.out,
+                   result_stat=stamp(master), actual_start=cp["actual_start"],
+                   comparison={"key":cp["render_key"], "duration":cp["duration"]})
+        asset = dict(kind="video", path=args.inp, fps=8, audio_codecs=["aac"], fingerprint_stat=stamp(args.inp))
+        route = f"/api/jobs/{jid}/live"
+        (self.root/"work/checkpoint.json").unlink()
+        before = set(self.root.rglob("*"))
+        with patch.object(server, "OUTPUTS", self.root.parent), patch.object(server, "assets", {"a":asset}), \
+                patch.object(server, "jobs", {jid:job}):
+            client = TestClient(server.api)
+            self.addCleanup(client.close)
+            state = client.get(route).json()
+            self.assertEqual(state["available"], cp["duration"])
+            self.assertEqual(state["origin"], cp["actual_start"])
+            for pos in (0, .75, state["duration"] - 1):
+                r = client.get(route + "/window", params={"version":state["version"], "start":pos})
+                self.assertEqual(r.status_code, 200)
+                result = subprocess.run([self.ffprobe, "-v", "error", "-count_frames", "-show_streams", "-of", "json", "pipe:0"],
+                                        input=r.content, capture_output=True, check=True, timeout=20,
+                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                video, audio = json.loads(result.stdout)["streams"]
+                self.assertEqual((video["codec_name"], audio["codec_name"]), ("h264", "aac"))
+                self.assertAlmostEqual(int(video["nb_read_frames"]), (state["duration"] - pos) * 8, delta=1)
+            job["result_stat"][0] += 1
+            self.assertEqual(client.get(route).json()["available"], 0)
+        self.assertEqual(before, set(self.root.rglob("*")))
+        self.assertEqual(digest(master), original)
 
     def test_append_truncated_part_recovers_prefix_and_missing_seam(self):
         args = self.append_fixture()
@@ -1287,15 +1364,36 @@ class VideoPipelineTests(unittest.TestCase):
             self.assertTrue(dst.read() == bytes(range(256)) * 20000)
         self.assertFalse(hasattr(args, "_prepared_segment"))
 
+    def test_motion_failure_pauses_instead_of_accepting_zero_vectors(self):
+        for code in (0, 1):
+            engine = [sys.executable, "-c", "import sys;print('NVOFA execute failed (status 5)',file=sys.stderr);"
+                      f"sys.exit({code})"]
+            with self.assertRaisesRegex(video_pipeline.LayerPaused, "光流计算中断"):
+                video_pipeline.monitor_pipeline([engine], 12, 0, 0, 12, SimpleNamespace(stall_timeout=10),
+                                                names=["engine"])
+
+    def test_progress_keeps_previous_work_across_warmup_excluding_reused_frames(self):
+        engine = [sys.executable, "-c", "import sys;print('NRPROG 1 2.0',file=sys.stderr)"]
+        args = SimpleNamespace(stall_timeout=10, _progress_origin=(700, time.monotonic() - 30))
+        with patch.object(video_pipeline, "emit") as emit:
+            video_pipeline.monitor_pipeline([engine], 300, 1000, 16, 1600, args, names=["engine"])
+        data = emit.call_args.args[1]
+        self.assertEqual(data["frame"], 1000)
+        self.assertGreater(data["fps"], 8)
+        self.assertLessEqual(data["fps"], 10)
+        self.assertNotEqual(data["eta"], "--:--")
+
     def test_prefetch_during_teardown_requires_complete_report_and_no_pause(self):
         engine = [sys.executable, "-c", "import sys,time;print('NRMETRIC {\"frames\":8,\"stack_mode\":\"resident\"}',"
                   "file=sys.stderr,flush=True);time.sleep(.35)"]
         decoder, tool = ["ffmpeg.exe"], ["video2dlssnr.exe"]
-        for expected, pause, ready in [(8, None, True), (7, None, False), (8, self.root, False)]:
+        single = [*engine[:2], engine[2].replace('"stack_mode":"resident"', '"nr_evaluated_frames":8')]
+        for command, expected, pause, ready in [(engine, 8, None, True), (single, 8, None, True),
+                                                 (engine, 7, None, False), (single, 8, self.root, False)]:
             args = SimpleNamespace(stall_timeout=10, pause_file=pause)
             with patch.object(video_pipeline, "prepare_next_segment",
                               side_effect=lambda a, *_: setattr(a, "_prepared_segment", True)) as prepare:
-                result = video_pipeline.monitor_pipeline([engine], 8, 0, 0, 16, args, names=["engine"],
+                result = video_pipeline.monitor_pipeline([command], 8, 0, 0, 16, args, names=["engine"],
                                                          next_input=(expected, decoder, tool))
             self.assertEqual(prepare.call_count, int(ready))
             self.assertEqual(result["prepared_during_teardown"], ready)
@@ -1368,6 +1466,26 @@ class VideoPipelineTests(unittest.TestCase):
         self.assertTrue(updates)
         self.assertTrue(all(update["phase"]=="preview" and 0<=update["progress"]<=99 for update in updates))
         self.assertGreater(updates[-1]["preview_frame"],0)
+
+    def test_six_channel_aac_display_copy_is_stereo_and_preserves_the_master(self):
+        import studio_previews
+        master, target = self.root/"result.mp4", self.root/"result_preview.mp4"
+        self.command(["-f","lavfi","-i","testsrc2=s=256x144:r=24:d=1",
+                      "-f","lavfi","-i","anullsrc=r=48000:cl=5.1(side):d=1",
+                      "-c:v","libopenh264","-b:v","500k","-c:a","aac",master])
+        before = digest(master)
+        self.assertEqual(self.info(master)["streams"][1]["channels"], 6)
+        group = ProcessGroup()
+        try:
+            self.assertEqual(studio_previews.build_result(master, target, group, False, None), target)
+        finally:
+            group.close()
+        video, audio = self.info(target)["streams"]
+        self.assertEqual((video["codec_name"], video["color_transfer"], audio["channel_layout"]), ("h264","bt709","stereo"))
+        self.assertEqual(digest(master), before)
+        self.assertFalse(list(self.root.glob("*.partial.mp4")))
+        for mode, seconds, expected in [("append", 299, False), ("append", 300, True), ("stream", 600, False)]:
+            self.assertEqual(studio_previews.defer_display({"duration":seconds}, {"checkpoint_mode":mode}), expected)
 
     def test_playback_copy_is_muted_downsized_and_preserves_variable_frame_times(self):
         import studio_previews

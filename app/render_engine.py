@@ -133,7 +133,7 @@ def make_preview(out, runner=None, nvenc=True, progress=None, destination=None, 
         return None
     prev = str(destination) if destination is not None else os.path.splitext(out)[0] + "_preview.mp4"
     from nr_video import probe, colour_tags
-    from video_pipeline import sdr_proxy_filter
+    from video_pipeline import sdr_proxy_filter, can_decode_hdr, PREVIEW_NVDEC, PREVIEW_DOWNLOAD
     if info is None:
         info = probe(find_tool("ffprobe"), out)
     width, height = (1280, 720) if playback else (1920, 1080)
@@ -149,34 +149,49 @@ def make_preview(out, runner=None, nvenc=True, progress=None, destination=None, 
     # The comparison result is always muted. Preserve every frame timestamp.
     strict = ["-xerror"] if playback else []
     audio_map = ["-an"] if playback else ["-map", "0:a:0?"]
-    common = [ffmpeg, "-y", "-v", "error", *strict, "-i", out, "-map", f"0:v:{info.get('video_ordinal',0)}", *audio_map,
-              "-vf", ",".join(filters), "-fps_mode", "passthrough", "-enc_time_base", "1/1000000",
+    common = [ffmpeg, "-y", "-nostdin", "-v", "error", *strict]
+    inputs = ["-i", out, "-map", f"0:v:{info.get('video_ordinal',0)}", *audio_map, "-vf"]
+    timing = ["-fps_mode", "passthrough", "-enc_time_base", "1/1000000",
               "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
-    audio = [] if playback else ["-c:a", "aac", "-b:a", "128k"]
+    # A 5.1(side) master may decode as six unlabelled channels. The AAC
+    # encoder rejects that layout. Only the browser copy needs stereo.
+    audio = [] if playback else ["-c:a", "aac", "-ac", "2", "-ar", "48000", "-b:a", "128k"]
     tail = [*audio, "-video_track_timescale", "1000000", "-movflags", "+faststart", prev]
-    encoders = ([["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "24", "-b:v", "0"]] if nvenc else [])
-    encoders.append(["-c:v", "libopenh264", "-b:v", "8M", "-allow_skip_frames", "0"])
-    for venc in encoders:
-        command=common + venc + tail
+    hardware = ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "24", "-b:v", "0"]
+    software = ["-c:v", "libopenh264", "-b:v", "8M", "-allow_skip_frames", "0"]
+    attempts = [(False, software)]
+    if nvenc:
+        attempts.insert(0, (False, hardware))
+        if can_decode_hdr(info):
+            attempts.insert(0, (True, hardware))
+    for accelerated, venc in attempts:
+        decoder = PREVIEW_NVDEC if accelerated else ()
+        graph = ",".join([PREVIEW_DOWNLOAD, *filters] if accelerated else filters)
+        command = [*common, *decoder, *inputs, graph, *timing, *venc, *tail]
         if runner and hasattr(runner,"stream_lines"):
             command = command[:1] + FFMPEG_PROGRESS_ARGS + command[1:]
             process = runner.start(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                    text=True, encoding="utf-8", errors="replace", bufsize=1)
-            parser = FFmpegProgress()
-            last_advance = time.monotonic()
-            for line in runner.stream_lines(process, idle_timeout=900):
-                if (current := parser.feed(line)) is not None:
-                    frame, elapsed_us, _ = current
-                    last_advance = time.monotonic()
-                    if progress:
-                        percent = min(99, int(100 * elapsed_us / 1000000 / max(.000001, info["duration"])))
-                        progress({"phase":"preview","progress":percent,"message":f"正在生成浏览器预览… {percent}%",
-                                  "preview_seconds":elapsed_us / 1000000,"preview_frame":frame})
-                if time.monotonic()-last_advance>900:
-                    runner.cancel()
-                    raise TimeoutError("浏览器预览长时间没有编码进展；增强母版与完成片段仍保留。")
-            runner.check()
-            code=process.wait()
+            try:
+                parser = FFmpegProgress()
+                last_advance = time.monotonic()
+                for line in runner.stream_lines(process, idle_timeout=900):
+                    if (current := parser.feed(line)) is not None:
+                        frame, elapsed_us, _ = current
+                        last_advance = time.monotonic()
+                        if progress:
+                            percent = min(99, int(100 * elapsed_us / 1000000 / max(.000001, info["duration"])))
+                            progress({"phase":"preview","progress":percent,"message":f"正在生成浏览器预览… {percent}%",
+                                      "preview_seconds":elapsed_us / 1000000,"preview_frame":frame})
+                    if time.monotonic()-last_advance>900:
+                        raise TimeoutError("浏览器预览长时间没有编码进展；增强母版与完成片段仍保留。")
+                runner.check()
+                code=process.wait()
+            finally:
+                # Windows releases the output handle only after FFmpeg exits.
+                # A cancelled caller must be able to unlink its partial file.
+                if process.poll() is None:
+                    runner.terminate()
         else:
             code=subprocess.run(command,capture_output=True,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0)).returncode
         if code == 0:

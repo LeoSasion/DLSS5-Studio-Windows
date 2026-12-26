@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN" data-theme="dark" data-dock="right">
-<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark light"><title>DLSS Studio · 影像增强</title><link rel="icon" href="/assets/robot.ico" sizes="16x16 20x20 24x24 32x32 40x40 48x48 64x64 96x96"><link rel="stylesheet" href="/studio.css"><script>if(window.__DLSS_DESKTOP__)document.documentElement.classList.add('desktop-shell');try{if(localStorage.getItem('dlss-dock')==='bottom')document.documentElement.dataset.dock='bottom';document.documentElement.dataset.theme=localStorage.getItem('dlss-theme')||'dark';document.documentElement.dataset.glass=localStorage.getItem('dlss-glass')||'off'}catch{}</script><link rel="stylesheet" href="/dark-polish.css?v=edge-review-4"><link rel="stylesheet" href="/desktop-shell.css?v=panel-blur-4"><link rel="stylesheet" href="/workspace.css?v=preview-9"><link rel="stylesheet" href="/glass-mode.css?v=panel-blur-4"><link rel="stylesheet" href="/video-player.css?v=preview-9"><link rel="stylesheet" href="/workbench.css?v=preview-9"><link rel="stylesheet" href="/product.css?v=preview-9"><link rel="stylesheet" href="/enhancements.css?v=preview-9"><link rel="stylesheet" href="/layout.css?v=preview-9"><link rel="stylesheet" href="/finishing.css?v=preview-9"><link rel="stylesheet" href="/layers.css?v=preview-10"><link rel="stylesheet" href="/live-preview.css?v=preview-13"><link rel="stylesheet" href="/onboarding.css?v=preview-14"><link rel="stylesheet" href="/updates.css?v=preview-14"></head>
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark light"><title>DLSS Studio · 影像增强</title><link rel="icon" href="/assets/robot.ico" sizes="16x16 20x20 24x24 32x32 40x40 48x48 64x64 96x96"><link rel="stylesheet" href="/studio.css"><script>if(window.__DLSS_DESKTOP__)document.documentElement.classList.add('desktop-shell');try{if(localStorage.getItem('dlss-dock')==='bottom')document.documentElement.dataset.dock='bottom';document.documentElement.dataset.theme=localStorage.getItem('dlss-theme')||'dark';document.documentElement.dataset.glass=localStorage.getItem('dlss-glass')||'off'}catch{}</script><link rel="stylesheet" href="/dark-polish.css?v=edge-review-4"><link rel="stylesheet" href="/desktop-shell.css?v=panel-blur-4"><link rel="stylesheet" href="/workspace.css?v=preview-9"><link rel="stylesheet" href="/glass-mode.css?v=panel-blur-4"><link rel="stylesheet" href="/video-player.css?v=preview-9"><link rel="stylesheet" href="/workbench.css?v=preview-9"><link rel="stylesheet" href="/product.css?v=preview-9"><link rel="stylesheet" href="/enhancements.css?v=1.5.6"><link rel="stylesheet" href="/layout.css?v=preview-9"><link rel="stylesheet" href="/finishing.css?v=preview-9"><link rel="stylesheet" href="/layers.css?v=preview-10"><link rel="stylesheet" href="/live-preview.css?v=1.5.6"><link rel="stylesheet" href="/onboarding.css?v=preview-14"><link rel="stylesheet" href="/updates.css?v=preview-14"></head>
 <body>
 <div class="studio">
  <header class="topbar glass">
@@ -13,6 +13,10 @@
    <div class="canvas-toolbar">
     <div class="file-info"><button type="button" class="icon-button replace" title="选择或更换素材" id="upload-button"><img class="icon" src="/assets/icons/folder.svg" alt=""><span class="visually-hidden">更换素材</span></button><div><strong id="file-name">尚未选择图片</strong><span id="file-meta"></span></div><button type="button" class="icon-button" aria-label="批量添加" id="batch-add" title="批量添加到处理队列"><img class="icon" src="/assets/icons/stack.svg" alt=""></button><button type="button" class="icon-button" id="copy-preview" hidden title="复制当前画面 (Ctrl+Shift+C)" aria-label="复制当前画面" aria-keyshortcuts="Control+Shift+C"><svg width="19" height="19" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="1.5"/><path d="M4.5 13A1.5 1.5 0 0 1 3 11.5v-7A1.5 1.5 0 0 1 4.5 3h7A1.5 1.5 0 0 1 13 4.5"/></svg></button></div>
     <div class="preview-actions">
+    <div id="result-tools" role="group" aria-label="成片预览" hidden>
+      <button type="button" class="glass-button" id="watch-result" hidden title="从当前时间开始对比，不保存额外的视频"><img class="icon" src="/assets/icons/play.svg" alt="">对比成片</button>
+      <button type="button" class="glass-button" id="build-preview">生成预览</button>
+    </div>
     <div class="view-switch segmented" aria-label="预览模式"><button type="button" data-view="original" class="active" aria-pressed="true">原图</button><button type="button" data-view="result" disabled aria-pressed="false">增强后</button><button type="button" data-view="compare" title="分割对比，拖动分界线" aria-label="分割对比" disabled aria-pressed="false">分割</button><button id="paired-view" type="button" aria-label="并排对比" aria-pressed="false" disabled title="并排对比，左右画面同步缩放">并排</button></div></div>
     <div class="preview-tools"><div class="zoom-controls" role="group" aria-label="预览缩放"><button type="button" class="glass-button" id="zoom-fit" title="适应窗口">适应</button><div class="zoom-stepper"><button type="button" class="icon-button" id="zoom-out" aria-label="缩小预览"><img class="icon" src="/assets/icons/minus.svg" alt=""></button><button type="button" id="zoom-native" aria-label="按原像素查看（100%）" title="按原像素查看（100%）"><span id="zoom-level" aria-live="polite">适应</span></button><button type="button" class="icon-button" id="zoom-in" aria-label="放大预览"><img class="icon" src="/assets/icons/plus.svg" alt=""></button></div><button type="button" class="glass-button" id="zoom-pan" aria-pressed="false" title="开启后拖动画面；也可按住空格拖动" aria-label="平移"><img class="icon" src="/assets/icons/hand.svg" alt=""></button><button type="button" class="glass-button" id="difference-view" aria-pressed="false" title="显示增强画面与原画的显示差分；相同区域接近黑色" aria-label="差分" disabled><img class="icon" src="/assets/icons/subtract-square.svg" alt=""></button><button type="button" class="icon-button" id="fullscreen" aria-label="全屏预览" title="全屏预览"><img class="icon" src="/assets/icons/corners-out.svg" alt=""></button></div><div class="version-actions"><button type="button" class="glass-button" id="retry-source-preview" hidden>重试原片预览</button></div></div>
    </div>
@@ -49,7 +53,10 @@
        </div>
        <div class="selection-summary"><span id="selection-time"></span><button type="button" id="clear-trim" disabled>重置选区</button></div>
       </div>
-      <span id="video-time" class="video-time">00:00 / 00:00</span>
+      <span id="video-time" class="video-time timecode">
+       <button type="button" aria-label="输入时间跳转到原片位置">00:00 / 00:00</button>
+       <input type="text" aria-label="原片时间" autocomplete="off" maxlength="18" hidden>
+      </span>
       <button id="video-mute" class="video-mute icon-button" type="button" aria-pressed="false" aria-label="静音" title="静音"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4 6 8H3v8h3l5 4Z"/><path class="sound-on" d="M15 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/><path class="sound-off" d="m16 9 5 6m0-6-5 6"/></svg></button>
      </div>
     </div>
@@ -100,7 +107,7 @@
    </form>
   </aside>
   <div class="output-bar glass" aria-label="处理状态与下载">
-   <div class="output-feedback"><button type="button" id="status-button" title="查看处理日志" aria-label="查看处理日志"><span class="status-dot"></span><span id="status-text" role="status">等待素材</span></button><div class="output-messages">
+   <div class="output-feedback"><button type="button" id="status-button" title="查看处理日志" aria-label="查看处理日志与性能记录"><span class="status-dot"></span><span id="status-text" role="status">等待素材</span></button><div class="output-messages">
     <div id="storage-warning" role="alert" hidden></div>
     <div id="notice" class="notice" role="status" aria-live="polite" aria-atomic="true" hidden><span id="notice-text"></span><button id="close-notice" type="button" aria-label="关闭提示"><img class="icon" src="/assets/icons/x.svg" alt=""></button></div>
     <span id="video-loading" class="video-loading" role="status" hidden></span>
@@ -133,7 +140,10 @@
  </div>
  <div class="live-controls">
   <button id="live-play" type="button" class="glass-button">播放</button>
-  <span id="live-clock"></span>
+  <span id="live-clock" class="timecode">
+   <button type="button" aria-label="输入时间跳转到对比位置">00:00 / 00:00</button>
+   <input type="text" aria-label="对比时间" autocomplete="off" maxlength="18" hidden>
+  </span>
   <input type="range" min="0" max="0" step="0.001" value="0" id="live-time" aria-label="拖动查看已完成的部分">
   <button id="live-tail" type="button" class="glass-button" title="跳到已完成部分的最后 5 秒">看最新</button>
   <button id="live-sound" type="button" class="glass-button" aria-pressed="false">开启声音</button>
@@ -223,12 +233,18 @@
    <p id="layers-status" role="status"></p>
   </div>
  </dialog>
- <dialog id="log-dialog"><div class="dialog-heading"><h2>处理日志</h2><button type="button" id="close-log" class="icon-button" aria-label="关闭日志"><img class="icon" src="/assets/icons/x.svg" alt=""></button></div><div class="diagnostic-actions"><button type="button" class="glass-button" id="continuous-self-test" title="生成本地短样片，实际执行连续视频增强并检查结果">连续视频自检</button><button type="button" class="glass-button" id="copy-diagnostics">复制诊断</button></div><pre id="job-log">尚未开始处理。</pre><p id="diagnostic-status" role="status"></p></dialog>
-<script src="/workbench-core.js?v=preview-13" defer></script><script src="/preview-zoom.js?v=preview-9" defer></script><script src="/video-player.js?v=preview-9" defer></script><script src="/studio.js?v=1.5.0" defer></script><script src="/product.js?v=preview-11" defer></script><script src="/workspace.js?v=preview-9" defer></script>
- <script src="/history.js?v=preview-11" defer></script><script src="/enhancements.js?v=preview-13" defer></script><script src="/layout.js?v=preview-9" defer></script>
+ <dialog id="log-dialog"><div class="dialog-heading"><h2>处理日志</h2><button type="button" id="close-log" class="icon-button" aria-label="关闭日志"><img class="icon" src="/assets/icons/x.svg" alt=""></button></div><div class="diagnostic-actions"><button type="button" class="glass-button" id="continuous-self-test" title="生成本地短样片，实际执行连续视频增强并检查结果">连续视频自检</button><button type="button" class="glass-button" id="copy-diagnostics">复制诊断</button></div>
+   <details id="job-performance" hidden>
+    <summary>性能明细<span></span><img class="icon" src="/assets/icons/caret-right.svg" alt=""></summary>
+    <dl></dl>
+    <p></p>
+   </details>
+   <pre id="job-log">尚未开始处理。</pre><p id="diagnostic-status" role="status"></p></dialog>
+<script src="/workbench-core.js?v=1.5.6" defer></script><script src="/preview-zoom.js?v=preview-9" defer></script><script src="/video-player.js?v=1.5.6" defer></script><script src="/studio.js?v=1.5.6" defer></script><script src="/product.js?v=1.5.6" defer></script><script src="/workspace.js?v=preview-9" defer></script>
+ <script src="/history.js?v=preview-11" defer></script><script src="/enhancements.js?v=1.5.6" defer></script><script src="/layout.js?v=preview-9" defer></script>
 <script src="/finishing.js?v=preview-12" defer></script><script src="/quick-preview.js?v=preview-9" defer></script>
 <script src="/layers.js?v=preview-10" defer></script>
-<script src="/live-preview.js?v=preview-13" defer></script>
+<script src="/live-preview.js?v=1.5.6" defer></script>
 <script src="/onboarding.js?v=1.5.0" defer></script>
 <script src="/updates.js?v=1.5.0" defer></script>
 <script src="/desktop-shell.js?v=panel-blur-4"></script></body></html>

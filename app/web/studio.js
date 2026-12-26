@@ -35,7 +35,10 @@ function isForeground(job,epoch){
 function completionMessage(job){
   const message=job.cache_hit?'已复用相同设置的结果':job.stage_cache_hit?'已复用增强阶段，完成合成与导出':'处理完成';
   const details=StudioCore.outputSummary(job);
-  return [job.asset?.name,message,details,!job.preview?'此格式无法直接预览，请下载结果。':''].filter(Boolean).join(' · ');
+  if(!job.preview&&job.resume_supported){
+    return job.preview_deferred?'成片可下载。点击“对比成片”按需播放，或生成整片预览。':'成片已保存。可以重新生成预览，无需再次增强。';
+  }
+  return [job.asset?.name,message,details].filter(Boolean).join(' · ');
 }
 const paintRanges=el=>{
   if(!el){$$('input[type=range][name]').forEach(input=>paintRanges(input));return}
@@ -126,6 +129,7 @@ function refreshVideoControls(){
   $('#paired-view').disabled=$('[data-view=compare]').disabled;
   $('#difference-view').disabled=!preview;
   $('#test-frame').disabled=disabled||!videoPlayer.canCapture();
+  window.StudioLive?.display();
 }
 function refreshControls(){
   const locked=state.busy||state.uploading||state.restoring,output=currentOutput();

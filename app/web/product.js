@@ -65,7 +65,7 @@ function paintDraft(values){
 function refreshProduct(){
   const output=currentOutput(),locked=state.busy||state.uploading;
   $('#apply-preset').disabled=locked||!$('#user-presets').value;$('#delete-preset').disabled=locked||!$('#user-presets').value;
-  $('.view-switch').hidden=!state.asset;$('.zoom-controls').hidden=!state.asset;
+  $('.zoom-controls').hidden=!state.asset;
   $('#upload-button span').textContent=state.asset?'更换素材':'选择素材';
   const kind=output?.job_kind==='frame'?`单帧 ${StudioVideoPlayer.formatTime(output.frame_time)}`:output?.job_kind==='clip'?`片段 ${StudioVideoPlayer.formatTime(output.clip_start)} 起`:'已生成结果';
   $('#download').title=output?[output.asset?.name,kind,`${output.width} × ${output.height}`,StudioCore.outputSummary(output),settingSummary(output.settings)].filter(Boolean).join(' · '):'';

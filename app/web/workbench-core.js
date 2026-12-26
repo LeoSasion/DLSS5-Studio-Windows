@@ -1,5 +1,14 @@
 /* Rules shared by the workbench, history, and the Node regression tests. */
 const StudioCore = (() => {
+  function parseTimecode(input, duration) {
+    const text = input.normalize('NFKC').trim().replace(',', '.');
+    if (!/^(?:\d+:){0,2}\d+(?:\.\d{1,3})?$/.test(text)) return null;
+    const fields = text.split(':').map(Number);
+    if (fields.slice(1).some(value => value >= 60)) return null;
+    const time = fields.reduce((total, value) => total * 60 + value, 0);
+    return Number.isFinite(time) && time <= duration ? time : null;
+  }
+
   function owner(job) {
     if (!job) return null;
     return job.job_kind === 'frame' ? job.source_asset_id || job.source_asset?.id : job.asset_id || job.asset?.id;
@@ -58,6 +67,38 @@ const StudioCore = (() => {
     if (requested_codec && requested_codec !== codec) parts.push((codecNames[requested_codec] || requested_codec) + ' 编码失败，已切换编码');
     if (interpolation_note) parts.push(interpolation_note);
     return parts.join(' · ');
+  }
+  function performanceRows(m) {
+    if (!m) return [];
+    const rows = [];
+    const seconds = ms => (ms / 1000).toFixed(2) + ' 秒';
+    const elapsed = (name, ms) => {
+      if (Number.isFinite(ms) && ms >= 0) rows.push([name, seconds(ms)]);
+    };
+    elapsed('总耗时', m.task_wall_ms);
+    if (m.cache_lookup_ms != null && m.nr_evaluated_frames === 0)
+      elapsed('查找与复用结果', m.cache_lookup_ms);
+    if (['checkpoint', 'source_cache'].includes(m.timeline_source)) rows.push(['时间轴扫描', '已复用']);
+    else elapsed('时间轴扫描', m.timeline_scan_ms);
+    elapsed('引擎初始化累计', m.initialization_ms);
+    if (m.stack_processing_ms > 0) {
+      const fps = Number(m.stack_processing_fps);
+      const speed = fps > 0 ? ' · ' + fps.toFixed(2) + ' 帧/秒（含预热）' : '';
+      rows.push([m.layers ? m.layers + ' 层串联' : '多层串联', seconds(m.stack_processing_ms) + speed]);
+    }
+    if (m.engine_gpu_stage_ms?.motion_compute > 0) {
+      const engines = new Set(m.nr_layers?.length ? m.nr_layers.map(row => row.motion_backend) : [m.motion_backend]);
+      const lk = engines.size === 1 && engines.has('lk');
+      const name = lk ? 'LK 光流计算' :
+        engines.size === 1 && engines.has('nvof') ? '运动向量校验' : '运动处理';
+      rows.push([name, 'GPU ' + seconds(m.engine_gpu_stage_ms.motion_compute) +
+        (lk ? '' : '（不含光流硬件耗时）')]);
+    }
+    elapsed('处理线程等待输入', m.engine_stage_ms?.input_wait);
+    elapsed('处理线程等待输出', m.engine_stage_ms?.output_wait);
+    elapsed('分段校验', m.validation_ms);
+    if (m.preview_wall_ms > 0) elapsed('预览', m.preview_wall_ms);
+    return rows;
   }
   // A source PTS is included when start <= PTS < end, matching plan_segments().
   const epsilon = 0.0000005;
@@ -123,6 +164,6 @@ const StudioCore = (() => {
       return entry.promise;
     };
   }
-  return { owner, belongs, audioAllowed, checkpointHint, outputSummary, sourceTimes, containsFrame, trimBoundary, adjustRegion, timelineWindow };
+  return { owner, belongs, audioAllowed, checkpointHint, outputSummary, performanceRows, sourceTimes, containsFrame, trimBoundary, adjustRegion, timelineWindow, parseTimecode };
 })();
 if (typeof module !== 'undefined') module.exports = StudioCore;

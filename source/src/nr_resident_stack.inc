@@ -200,7 +200,8 @@ struct ResidentStack {
         return output;
     }
 
-    void Metrics(uint64_t frames,double init,double wall,double unpack,double write,bool direct) const {
+    void Metrics(uint64_t frames,double init,double wall,double unpack,double write,bool direct,
+                 double inputWait,double outputWait) const {
         double flow=0,prep=0,nr=0,post=0,motion=0;
         uint64_t resets=0;
         std::fprintf(stderr,"NRMETRIC {\"version\":1,\"stack_mode\":\"resident\",\"stack_temp_bytes\":0,"
@@ -217,10 +218,12 @@ struct ResidentStack {
                 p.useNvof?"nvof":p.flowEnabled?"lk":"off",p.initMs,p.wallMs,p.gpuNr,p.gpuPost,p.gpuMotion);
         }
         std::fprintf(stderr,"],\"initialization_ms\":%.3f,\"wall_ms\":%.3f,\"reset_count\":%llu,"
-            "\"stage_ms\":{\"upload_upscale\":%.3f,\"flow\":%.3f,\"unpack\":%.3f,\"write\":%.3f},"
+            "\"stage_ms\":{\"upload_upscale\":%.3f,\"flow\":%.3f,\"unpack\":%.3f,\"write\":%.3f,"
+            "\"input_wait\":%.3f,\"output_wait\":%.3f},"
             "\"gpu_stage_ms\":{\"nr\":%.3f,\"composite\":%.3f,\"motion_compute\":%.3f},"
             "\"direct_readback_frames\":%llu,\"stack_fence_waits\":%llu}\n",
-            init,wall,resets,prep,flow,unpack,write,nr,post,motion,direct?frames:0,passes.front()->gpu.FenceWaitCount()-initialWaits);
+            init,wall,resets,prep,flow,unpack,write,inputWait,outputWait,nr,post,motion,direct?frames:0,
+            passes.front()->gpu.FenceWaitCount()-initialWaits);
     }
 };
 }

@@ -8,6 +8,45 @@ import render_engine as engine
 import studio_cache
 
 
+class DisplayError(RuntimeError):
+    """A preview failure with a safe, actionable message for the workstation."""
+
+
+def defer_display(info, profile):
+    """Completed append jobs can be compared immediately, one window at a time."""
+    return profile.get("checkpoint_mode") == "append" and (info.get("duration") or 0) >= 300
+
+
+def build_result(source, target, runner, nvenc, progress, info=None):
+    """Publish a verified browser copy only. Never open the master for writing."""
+    if info is None:
+        info = nr_video.probe(engine.find_tool("ffprobe"), str(source))
+    runner.check()
+    duration = info.get("duration") or 0
+    required = (256 << 20) + duration * 1_200_000
+    if shutil.disk_usage(target.parent).free < required:
+        raise DisplayError(f"生成整片预览需要约 {required / 1024**3:.1f} GB 可用空间。成片仍可下载。")
+    temporary = target.with_name("display-" + uuid.uuid4().hex + ".partial.mp4")
+    try:
+        stamp = studio_cache.CheckpointDigests.stamp(source)
+        generated = engine.make_preview(str(source), runner=runner, nvenc=nvenc, info=info,
+                                        progress=progress, destination=str(temporary))
+        runner.check()
+        if not generated or not temporary.is_file() or not temporary.stat().st_size:
+            raise DisplayError("预览编码失败。可以重试或直接下载成片。")
+        proxy = nr_video.probe(engine.find_tool("ffprobe"), str(temporary))
+        tolerance = max(.1, 2 / max(info.get("fps") or 1, 1))
+        if (proxy.get("video_codec") != "h264" or proxy.get("trc") != "bt709"
+                or abs((proxy.get("duration") or 0) - duration) > tolerance
+                or studio_cache.CheckpointDigests.stamp(source) != stamp):
+            raise DisplayError("预览格式、时长或成片校验失败。已保留原文件。")
+        runner.check()
+        temporary.replace(target)
+        return target
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def playback(source, target, runner, nvenc):
     """Make a disposable, muted comparison stream. The download is never replaced."""
     probe = engine.find_tool("ffprobe")

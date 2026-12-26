@@ -39,6 +39,8 @@ class ProcessOwnershipTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 list(group.stream_lines(process, idle_timeout=.3))
             self.assertIsNotNone(process.wait(timeout=3))
+            group.check()
+            self.assertEqual(group.run([sys.executable, "-c", "pass"]).returncode, 0)
             self.assertLess(time.monotonic() - started, 3)
         finally:
             group.close()

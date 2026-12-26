@@ -40,6 +40,7 @@ class ResidentPixels(unittest.TestCase):
             initial, first = render("nvof-fast")
             cached, replay = render("nvof-fast")
             self.assertEqual(first["nr_evaluated_frames"], frames)
+            self.assertEqual(first["direct_readback_frames"], 0)
             self.assertEqual(replay["cached_nr_frames"], frames)
             self.assertEqual(replay["nr_evaluated_frames"], 0)
             self.assertTrue(initial == cached, "cache replay changed packed output")
@@ -101,6 +102,13 @@ class ResidentPixels(unittest.TestCase):
             data = next(json.loads(s[9:]) for s in logs.splitlines() if s.startswith("NRMETRIC "))
             self.assertEqual(len(result.stdout), len(inp))
             self.assertEqual(data["nr_evaluated_frames"], len(inp) // pattern.nbytes * len(rows))
+            self.assertGreaterEqual(data["stage_ms"]["input_wait"], 0)
+            self.assertGreaterEqual(data["stage_ms"]["output_wait"], 0)
+            if len(rows) == 1:
+                self.assertIn(data["motion_backend"], ("nvof", "lk") if mode == "auto" else (mode,))
+                if rows[0]["detail"] and not rows[0].get("protect_subtitles"):
+                    self.assertEqual(data["direct_readback_frames"], len(inp) // pattern.nbytes)
+                    self.assertGreater(data["gpu_stage_ms"]["motion_compute"], 0)
             return result.stdout, data
 
         for transfer, mode in (("pq", "auto"), ("hlg", "auto"), ("sdr", "auto"), ("pq", "lk")):

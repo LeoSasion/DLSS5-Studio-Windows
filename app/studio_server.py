@@ -13,6 +13,7 @@ import uuid
 from collections import deque
 from contextlib import asynccontextmanager
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal, get_args
 
@@ -75,7 +76,7 @@ with ThreadPoolExecutor(max_workers=2, thread_name_prefix="studio-startup") as s
     import studio_stack_image
     from process_runner import ProcessGroup, RenderCancelled
     from runtime_identity import pending_ota_only
-    from video_pipeline import EXPORT_PARTIAL_PREFIX, source_timeline_window, stream_supported
+    from video_pipeline import EXPORT_PARTIAL_PREFIX, can_decode_hdr, source_timeline_window, stream_supported
 
     GPU = gpu_probe.result()
     ENCODER_AVAILABLE = encoder_probe.result()
@@ -149,6 +150,8 @@ cache_leases = set()
 transition_pending = threading.Event()
 source_preview_queued, source_preview_runners, source_preview_cancellation = set(), {}, {}
 playback_runners = {}
+result_previews = {}
+preview_futures = {}
 sequence_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="png-export")
 sequences, sequence_runners, sequence_downloads = {}, {}, set()
 ACTIVE = studio_storage.ACTIVE
@@ -308,6 +311,8 @@ def public_job(job, positions=None, *, progress_only=False, coverage=True):
     if progress_only:
         omitted.add("settings")
     result = {key: value for key, value in job.items() if not key.endswith("_path") and key not in omitted}
+    if not summary and job["id"] in result_previews:
+        result["preview_build"] = result_previews[job["id"]].copy()
     for key, aid in (("asset", job.get("asset_id")), ("source_asset", job.get("source_asset_id"))):
         if aid in assets:
             result[key] = public_asset(assets[aid])
@@ -341,7 +346,7 @@ def health():
     states = [j.get("status") for j in jobs.copy().values()]
     return {"app": "dlss-studio", "instance": hashlib.sha256(str(ROOT).lower().encode()).hexdigest(),
             "busy": (transition_pending.is_set() or any(status in ACTIVE for status in states)
-                     or bool(uploading_ids or source_preview_queued or sequence_runners or sequence_downloads)),
+                     or bool(uploading_ids or source_preview_queued or result_previews or sequence_runners or sequence_downloads)),
             "queued": states.count("queued"), "paused": states.count("paused"),
             "storage_warning": storage_warning}
 
@@ -995,6 +1000,10 @@ def render(jid, s, item, selection, post_only=False):
                     preview_offset = cached.get("preview_offset")
                     timing = {"actual_start": actual_start,
                               "preview_offset": actual_start if preview_offset is None else preview_offset}
+                    if cached.get("comparison"):
+                        timing["comparison"] = cached["comparison"]
+                    if not paths.get("preview_path"):
+                        timing["preview_deferred"] = bool(cached.get("preview_deferred"))
                     studio_cache.clone_timeline(OUTPUTS, cached["id"], jid, check=check_cancelled)
                 digest = cached.get("result_sha256") or studio_cache.digest_file(paths["result_path"], check=check_cancelled)
                 hardware = GPU.public()
@@ -1186,11 +1195,22 @@ def render(jid, s, item, selection, post_only=False):
                 profile["frame_rate"] = info["rate"]
             if info.get("display_aspect_ratio"):
                 profile["display_aspect_ratio"] = info["display_aspect_ratio"]
+            if (profile.get("checkpoint_mode") == "append" and checkpoint.get("sealed")
+                    and checkpoint.get("render_key") and checkpoint.get("duration")):
+                stage_values["comparison"] = {"key": checkpoint["render_key"], "duration": checkpoint["duration"]}
             if ((s.container, profile.get("codec", s.codec)) not in engine.BROWSER_PLAYABLE
                     or source_preview_needed(info, result.suffix.lower())):
-                update_job(jid, phase="preview", progress=None, message="增强已完成，正在生成预览…", eta=None)
-                preview = engine.make_preview(str(result), runner=group, nvenc=NVENC_AVAILABLE, info=info,
-                                              progress=lambda values: update_job(jid, **values))
+                preview = None
+                if stage_values.get("comparison") and studio_previews.defer_display(info, profile):
+                    stage_values["preview_deferred"] = True
+                else:
+                    update_job(jid, phase="preview", progress=None, message="增强已完成，正在生成预览…", eta=None)
+                    try:
+                        preview = studio_previews.build_result(result, folder / "result_preview.mp4", group,
+                            NVENC_AVAILABLE, lambda values: update_job(jid, **values), info)
+                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                        group.check()
+                        logging.info("Display preview failed. The verified master is available.", exc_info=True)
         thumbnail = result if item["kind"] == "image" else None
         if item["kind"] == "video":
             thumbnail = folder / "thumbnail.jpg"
@@ -1678,9 +1698,13 @@ def live_job(jid):
         if not job or not job.get("resume_supported") or not asset or asset.get("kind") != "video":
             raise HTTPException(404, "找不到可播放的视频任务。")
         item, status = asset.copy(), job["status"]
+        finished = job.copy() if status == "done" and job.get("comparison") else None
     try:
-        work = studio_cache.owned_path(OUTPUTS, jid + "/work")
-        snap = live_preview.snapshot(work, item.get("source_sha256"))
+        if finished:
+            snap = live_preview.finished(studio_cache.owned_path(OUTPUTS, jid), finished)
+        else:
+            work = studio_cache.owned_path(OUTPUTS, jid + "/work")
+            snap = live_preview.snapshot(work, item.get("source_sha256"))
     except live_preview.INVALID:
         snap = None
     return status, item, snap
@@ -1709,6 +1733,12 @@ class LiveResponse(StreamingResponse):
             await self.body_iterator.aclose()
 
 
+@lru_cache(maxsize=8)
+def live_source_info(source, stamp):
+    """Reuse only metadata from the same file revision across rapid seeks."""
+    return nr_video.probe(engine.find_tool("ffprobe"), str(source))
+
+
 @api.get("/api/jobs/{jid}/live/window")
 def live_window(jid: str, version: str, start: float):
     _, item, snap = live_job(jid)
@@ -1721,18 +1751,19 @@ def live_window(jid: str, version: str, start: float):
         stamp = source.stat()
         if item.get("fingerprint_stat") != [stamp.st_size, stamp.st_mtime_ns]:
             raise HTTPException(409, "原片已变化，请重新导入。")
-        info = nr_video.probe(engine.find_tool("ffprobe"), str(source))
+        info = live_source_info(source, (stamp.st_size, stamp.st_mtime_ns))
         # Include a short tail now. A separate seek past the last video PTS
         # could otherwise yield audio alone for a fractional final window.
         end = min(snap.end, start + live_preview.WINDOW)
         if snap.end - end < 1:
             end = snap.end
-        parts = [p for p in snap.parts if p["start"] < end and p["end"] > start]
-        args = live_preview.command(engine.find_tool("ffmpeg"), source, info, snap, parts, start, end,
-                                    bool(item.get("audio_codecs")))
+        parts = None if snap.parts is None else [p for p in snap.parts if p["start"] < end and p["end"] > start]
+        params = (engine.find_tool("ffmpeg"), source, info, snap, parts, start, end, bool(item.get("audio_codecs")))
+        args = live_preview.command(*params)
+        accelerated = live_preview.command(*params, nvdec=True) if can_decode_hdr(info) else None
     except live_preview.INVALID:
         raise HTTPException(409, "暂时无法读取预览，已保存的进度不受影响。")
-    return LiveResponse(live_preview.stream(snap.path, parts, args), media_type="video/mp4",
+    return LiveResponse(live_preview.stream(snap.path, parts, args, accelerated), media_type="video/mp4",
                         headers={"Cache-Control": "no-store", "X-Preview-End": str(end)})
 
 
@@ -1792,7 +1823,7 @@ def estimate_vram(s: Settings):
     return studio_vram.estimate(item, s, GPU)
 
 
-def sequence_master(jid):
+def video_master(jid):
     job = jobs.get(jid)
     if not job or job.get("status") != "done" or not job.get("resume_supported") or not job.get("result_path"):
         raise HTTPException(404, "请先完成视频处理。")
@@ -1802,7 +1833,92 @@ def sequence_master(jid):
             return path
     except (OSError, ValueError):
         pass
-    raise HTTPException(404, "成片已失效，无法导出序列。")
+    raise HTTPException(404, "成片已被移动或删除。")
+
+
+def rebuild_preview(jid, source, target, group):
+    def progress(values):
+        with mutex:
+            group.check()
+            result_previews[jid].update(status="running", progress=values["progress"])
+
+    try:
+        group.check()
+        with mutex:
+            job = jobs[jid].copy()
+            result_previews[jid]["status"] = "running"
+        if not studio_cache.valid_result(job, check=group.check):
+            raise studio_previews.DisplayError("成片已改变，无法与原片核对。请检查下载文件。")
+        studio_previews.build_result(source, target, group, NVENC_AVAILABLE, progress)
+        with mutex:
+            update_job(jid, save=True, preview_path=str(target), preview_deferred=False, preview_error=None,
+                       preview=f"/api/jobs/{jid}/preview?v={uuid.uuid4().hex}")
+    except RenderCancelled:
+        pass
+    except studio_previews.DisplayError as exc:
+        update_job(jid, preview_error=str(exc))
+    except Exception:
+        logging.exception("Could not rebuild the result preview")
+        update_job(jid, preview_error="预览生成失败，请检查磁盘空间和成片。原文件未改动。")
+
+
+@api.get("/api/jobs/{jid}/display-preview")
+def display_status(jid: str):
+    with mutex:
+        video_master(jid)
+        if jid in result_previews:
+            return result_previews[jid].copy()
+        job = jobs[jid]
+        preview = job.get("preview") if job.get("preview_path") and Path(job["preview_path"]).is_file() else None
+        return {"status": "idle", "preview": preview, "error": job.get("preview_error")}
+
+
+@api.post("/api/jobs/{jid}/display-preview")
+def start_display(jid: str):
+    with mutex:
+        source = video_master(jid)
+        if jid in result_previews:
+            return result_previews[jid].copy()
+        if playback_runners or shutdown_requested.is_set():
+            raise HTTPException(409, "请等待当前预览生成完毕。")
+        try:
+            target = studio_cache.owned_path(OUTPUTS, jid + "/result_preview.mp4")
+            if target == source:
+                raise ValueError()
+        except (OSError, ValueError):
+            raise HTTPException(409, "预览目录已改变，请检查成片。")
+        group = ProcessGroup()
+        playback_runners[jid] = group
+        jobs[jid].pop("preview_error", None)
+        queued = {"status": "queued", "progress": 0}
+        result_previews[jid] = queued.copy()
+
+        def release(_):
+            try:
+                group.close()
+            finally:
+                with mutex:
+                    preview_futures.pop(jid, None)
+                    result_previews.pop(jid, None)
+                    playback_runners.pop(jid, None)
+
+        try:
+            future = preview_worker.submit(rebuild_preview, jid, source, target, group)
+        except RuntimeError as exc:
+            release(None)
+            raise HTTPException(503, "服务正在退出。") from exc
+        preview_futures[jid] = future
+        future.add_done_callback(release)
+        return queued
+
+
+@api.post("/api/jobs/{jid}/display-preview/cancel")
+def cancel_display(jid: str):
+    with mutex:
+        if jid in result_previews and not preview_futures[jid].cancel():
+            result_previews[jid]["status"] = "cancelling"
+            playback_runners[jid].cancel()
+        return display_status(jid)
 
 
 def sequence_view(jid):
@@ -1841,7 +1957,7 @@ def run_sequence(jid, source, digest, depth, group):
 @api.post("/api/jobs/{jid}/sequence")
 def start_sequence(jid: str, depth: Literal["auto", "8", "16"] = "auto"):
     with mutex:
-        source = sequence_master(jid)
+        source = video_master(jid)
         if jid in sequence_runners:
             return sequence_view(jid)
         if sequence_runners or jid in sequence_downloads or shutdown_requested.is_set():
@@ -1862,14 +1978,14 @@ def start_sequence(jid: str, depth: Literal["auto", "8", "16"] = "auto"):
 @api.get("/api/jobs/{jid}/sequence")
 def sequence_status(jid: str):
     with mutex:
-        sequence_master(jid)
+        video_master(jid)
         return sequence_view(jid)
 
 
 @api.post("/api/jobs/{jid}/sequence/cancel")
 def cancel_sequence(jid: str):
     with mutex:
-        sequence_master(jid)
+        video_master(jid)
         group = sequence_runners.get(jid)
         if group:
             sequences[jid].update(status="cancelling", message="正在取消序列导出…")
@@ -1889,7 +2005,7 @@ def download_sequence(jid: str):
                     sequence_downloads.discard(jid)
 
     with mutex:
-        source = sequence_master(jid)
+        source = video_master(jid)
         state = sequences.get(jid, {})
         if state.get("status") != "done" or jid in sequence_downloads:
             raise HTTPException(409, "序列尚未就绪或正在下载。")

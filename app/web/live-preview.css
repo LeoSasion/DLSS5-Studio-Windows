@@ -1,4 +1,20 @@
 #live-open { color: var(--mint); gap: 5px; }
+.timecode { position: relative; font-variant-numeric: tabular-nums; }
+.timecode button { padding: 3px 0; height: 28px; font: inherit; white-space: nowrap; }
+.timecode button:enabled:hover { color: var(--active-text); text-decoration: underline; text-underline-offset: 4px; }
+.timecode input[type=text] { position: absolute; inset: 1px auto auto 0; margin: 0; width: 100%; min-width: 13ch; min-height: 0; height: 26px; font: inherit; font-size: 13px; padding: 2px 6px; background: var(--control); border: 1px solid var(--mint); border-radius: 6px; outline-offset: -1px; }
+.timecode input[type=text]:invalid { border-color: #ef826f; outline-color: #ef826f; }
+@media (min-width: 561px) {
+  #video-time { justify-self: start; }
+}
+#result-tools { display: flex; align-items: center; gap: 8px; font-variant-numeric: tabular-nums; }
+#result-tools .glass-button { height: 34px; padding: 0 12px; font-size: 14px; gap: 5px; white-space: nowrap; }
+#result-tools #watch-result { border-color: var(--mint); color: var(--active-text); }
+#result-tools .icon { width: 17px; height: 17px; }
+#result-tools [aria-disabled=true] { opacity: .6; cursor: wait; }
+@media(max-width: 520px) {
+  #result-tools .glass-button { font-size: 13px; padding: 0 8px; }
+}
 #live-dialog {
   width: min(1200px, 96vw); max-width: none; max-height: 96dvh; padding: 18px;
   --live-height: min(68dvh, calc(96dvh - 192px));

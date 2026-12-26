@@ -356,7 +356,7 @@ void NvofFlow::RecordInput(GpuContext& gpu, GpuTexture& curColor) {
 void NvofFlow::SubmitPrepared(GpuContext& gpu, bool reset) {
     CHECK(!m_pending);
     // A reset or a failed optical-flow submission always starts a new history.
-    bool zero = reset || !m_hasPrev;
+    const bool zero = reset || !m_hasPrev;
     if (!zero) {
         // The scene readback already signalled this submission, including the
         // input transition to COMMON. Do not enqueue another GPU signal.
@@ -372,12 +372,11 @@ void NvofFlow::SubmitPrepared(GpuContext& gpu, bool reset) {
         eo.outputBuffer = m_hOut;
         eo.fencePoint = &done;
         const auto status = m_api.nvOFExecuteD3D12(m_hOF, &ei, &eo);
-        if (status == NV_OF_SUCCESS) {
-            m_ofaVal = done.value;
-        } else {
-            zero = true;
-            LogWarn("NVOFA execute failed (status %d); zeroing motion this frame", static_cast<int>(status));
-        }
+        // A device error is not a scene cut. Stop before evaluating NR with
+        // a fabricated motion field or committing it to a reusable segment.
+        if (status != NV_OF_SUCCESS)
+            throw ToolError("NVOFA execute failed (status " + std::to_string(static_cast<int>(status)) + ")");
+        m_ofaVal = done.value;
     }
 
     m_resetHints = zero;

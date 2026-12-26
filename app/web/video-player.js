@@ -131,7 +131,9 @@ window.StudioVideoPlayer = class StudioVideoPlayer {
     this.playButton=document.querySelector('#video-play');
     this.muteButton=document.querySelector('#video-mute');
     this.loading=document.querySelector('#video-loading');
-    this.timeLabel=document.querySelector('#video-time');
+    this.timeLabel=document.querySelector('#video-time button');
+    StudioVideoPlayer.bindTimecode(this.timeLabel,()=>this.pause(),()=>this.pendingSourceTime??this.source.currentTime,
+      ()=>this.sourceDuration(),time=>this.seek(time));
     this.steps=[document.querySelector('#previous-frame'),document.querySelector('#next-frame')];
     this.clearTrim=document.querySelector('#clear-trim');
     this.clearTrim.onclick=()=>{
@@ -215,7 +217,7 @@ window.StudioVideoPlayer = class StudioVideoPlayer {
       this.pause();
       if(this.view!=='original')this.onViewChange?.('original');
       this.paint();this.onChange();
-      this.onError('增强结果的预览加载失败，可以下载视频后查看。');
+      this.onError('增强预览加载失败。可以重新生成预览，或直接下载成片。');
     });
     for(const image of [this.frameOriginal,this.frameResult]){
       image.addEventListener('load',()=>{this.paint();this.onChange()});
@@ -226,6 +228,39 @@ window.StudioVideoPlayer = class StudioVideoPlayer {
       });
     }
     new ResizeObserver(()=>this.fit()).observe(this.picture);
+  }
+  static bindTimecode(button, pause, position, duration, seek){
+    const input=button.nextElementSibling;
+    const close=()=>{
+      input.hidden=true;
+      button.style.visibility='';
+      input.setCustomValidity('');
+    };
+    button.title='点击输入时间跳转';
+    button.onclick=()=>{
+      if(!duration())return;
+      pause();
+      input.value=StudioVideoPlayer.formatTime(position());
+      button.style.visibility='hidden';
+      input.hidden=false;
+      input.focus();input.select();
+    };
+    input.onblur=close;
+    input.oninput=()=>input.setCustomValidity('');
+    input.onkeydown=event=>{
+      event.stopPropagation();
+      if(event.isComposing||!['Enter','Escape'].includes(event.key))return;
+      event.preventDefault();
+      if(event.key==='Enter'){
+        const time=StudioCore.parseTimecode(input.value,duration());
+        if(time===null){
+          input.setCustomValidity('请输入范围内的时间，例如 02:15.500 或 135.5 秒。');
+          input.reportValidity();return;
+        }
+        seek(time);
+      }
+      close();button.focus({preventScroll:true});
+    };
   }
   static formatTime(value){
     value=Number.isFinite(value)?Math.max(0,value):0;
@@ -599,6 +634,7 @@ window.StudioVideoPlayer = class StudioVideoPlayer {
       this.paintSelection();
     }
     const noSeek=this.locked||!duration,noPlay=this.locked||(!this.wantPlaying&&!this.canCapture());
+    if(this.timeLabel.disabled!==noSeek)this.timeLabel.disabled=noSeek;
     if(this.timeline.disabled!==noSeek){
       this.timeline.disabled=noSeek;
       for(const button of this.steps)button.disabled=noSeek;
@@ -610,7 +646,7 @@ window.StudioVideoPlayer = class StudioVideoPlayer {
       cache.bucket=bucket;cache.time=time;this.timeline.value=String(time);
       const stamp=StudioVideoPlayer.formatTime(time),label=`${stamp} / ${StudioVideoPlayer.formatTime(duration)}`;
       if(this.timeLabel.textContent!==label)this.timeLabel.textContent=label;
-      if(cache.stamp!==stamp||cache.timeDuration!==duration){this.timeline.setAttribute('aria-valuetext',stamp);this.timeLabel.title=`${stamp} / ${StudioVideoPlayer.formatTime(duration)}`;cache.stamp=stamp;cache.timeDuration=duration}
+      if(cache.stamp!==stamp||cache.timeDuration!==duration){this.timeline.setAttribute('aria-valuetext',stamp);this.timeLabel.title='点击输入时间跳转 · '+label;cache.stamp=stamp;cache.timeDuration=duration}
     }
     if(cache.paused!==paused){
       cache.paused=paused;this.playButton.title=paused?'播放视频':'暂停视频';

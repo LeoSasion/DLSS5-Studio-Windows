@@ -145,8 +145,8 @@
       if(!chosen)return;
       videoPlayer.exactMapping={assetId:state.asset.id,resultUrl:videoPlayer.resultUrl,sourceClock:sourceTime,resultTime:chosen.result_time};
       videoPlayer.sync(true);
-      $('#video-time').title=`原片 ${StudioVideoPlayer.formatTime(chosen.source_time)} · 结果 ${StudioVideoPlayer.formatTime(chosen.result_time)} · 第 ${chosen.index+1} 帧`;
-    }catch(error){if(error.status!==404&&current())$('#video-time').title='使用媒体时间对齐；当前帧映射暂不可用'}
+      $('#video-time button').title=`点击输入时间跳转 · 原片 ${StudioVideoPlayer.formatTime(chosen.source_time)} · 结果 ${StudioVideoPlayer.formatTime(chosen.result_time)} · 第 ${chosen.index+1} 帧`;
+    }catch(error){if(error.status!==404&&current())$('#video-time button').title='点击输入时间跳转 · 当前按媒体时间对齐'}
   }
   videoPlayer.alignPaused=alignPaused;
   videoPlayer.source.addEventListener('play',()=>{alignRevision++;stepRevision++});
@@ -269,6 +269,26 @@
   for(const rangeInput of $$('input[name=stability],input[name=protect_skin],input[name=protect_highlights]')){
     rangeInput.addEventListener('input',()=>{paintRanges(rangeInput);rangeInput.closest('.advanced-range').querySelector('output').textContent=`${Math.round(Number(rangeInput.value)*100)}%`});
   }
+  let displayedMetrics;
+  function showPerformance(metrics){
+    if(displayedMetrics===metrics)return;
+    displayedMetrics=metrics;
+    const box=$('#job-performance'), rows=StudioCore.performanceRows(metrics);
+    const lines=rows.map(pair=>pair.join(' '));
+    $('#status-button').title=['查看处理日志与性能记录',...lines].join('\n');
+    box.hidden=!rows.length;
+    if(!rows.length){box.open=false;return}
+    box.querySelector('summary span').textContent=lines[0];
+    box.querySelector('dl').replaceChildren(...rows.flatMap(([name,value])=>{
+      const label=document.createElement('dt'), amount=document.createElement('dd');
+      label.textContent=name;amount.textContent=value;
+      return [label,amount];
+    }));
+    const note=box.querySelector('p');
+    note.hidden=!metrics.stack_processing_ms&&!metrics.validation_ms;
+    note.textContent='部分阶段并行执行，分项耗时不能直接相加。'+
+      (metrics.stack_processing_ms?'串联帧率包含预热帧，和成片导出速度不同。':'');
+  }
   function refresh(){
     if(drawing&&(drawingAsset!==state.asset?.id||state.busy||state.uploading||state.restoring))finishDrawing();
     const stage=selectedStage(),value=drawing?keyboardRegion:region();
@@ -286,20 +306,7 @@
     window.StudioLive?.refresh(current ? job : null);
     const canPause=current&&job.asset?.kind==='video'&&['queued','running','pausing','paused'].includes(job.status);
     $('#pause-job').hidden=!canPause;$('#pause-job').disabled=state.uploading||state.restoring||job?.status==='pausing'||job?.status==='paused'&&job.resumable===false;$('#pause-job').textContent=job?.status==='paused'?'继续':'暂停';
-    const m=job?.metrics, times=['查看处理日志与性能记录'];
-    const seconds=ms=>(ms/1000).toFixed(2)+' 秒';
-    if(m?.task_wall_ms)times.push('总耗时 '+seconds(m.task_wall_ms));
-    if(m?.timeline_scan_ms!=null)times.push('时间轴扫描 '+(['checkpoint','source_cache'].includes(m.timeline_source)?'已复用':seconds(m.timeline_scan_ms)));
-    if(m?.initialization_ms)times.push('引擎初始化累计 '+seconds(m.initialization_ms));
-    if(m?.stack_processing_ms)times.push(`${m.layers} 层串联 ${seconds(m.stack_processing_ms)} · ${m.stack_processing_fps.toFixed(2)} 帧/秒（含预热）`);
-    if(m?.stack_processed_frames && m.engine_gpu_stage_ms?.motion_compute>0){
-      const engines=new Set(m.nr_layers.map(row=>row.motion_backend));
-      const label=engines.size===1&&engines.has('lk')?'LK 光流计算':engines.size===1&&engines.has('nvof')?'运动向量校验（不含光流硬件耗时）':'运动处理（不含光流硬件耗时）';
-      times.push(label+' · GPU '+seconds(m.engine_gpu_stage_ms.motion_compute));
-    }
-    if(m?.validation_ms)times.push('分段校验 '+seconds(m.validation_ms)+'（可与初始化重叠）');
-    if(m?.preview_wall_ms)times.push('预览 '+seconds(m.preview_wall_ms));
-    $('#status-button').title=times.join('\n');
+    showPerformance(job?.metrics);
     if(!state.busy&&state.mode==='video')paintCoverage(lookupAsset===state.asset?.id?lookupRanges:!resultDirty()?(state.output?.coverage?.ranges||state.output?.coverage||[]):[]);
     watchSourcePreview();
   }

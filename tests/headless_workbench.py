@@ -150,16 +150,40 @@ def exercise(page, url, out, results, root):
     stable_lookup(page.evaluate("settings()"))
     first = run_job(pause=True)
     assert first["metrics"]["nr_evaluated_frames"] > 0
+    page.locator("#status-button").click()
+    panel = page.locator("#job-performance")
+    expect(panel.locator("summary span")).to_contain_text("总耗时")
+    panel.locator("summary").click()
+    expect(panel.locator("dl")).to_be_visible()
+    expect(panel.locator("dl")).to_contain_text("引擎初始化累计")
+    page.locator("#close-log").click()
     result = stable_lookup(first["settings"])
     assert result.json()["exact"], (first.get("cache_safe"), first["cache_key"], result.text())
     results["exact_lookup"] = True
     second = run_job()
     assert second["id"] != first["id"] and second.get("reused_from") == first["id"]
     assert second["metrics"]["nr_evaluated_frames"] == 0 and first["result_sha256"] == second["result_sha256"]
+    expect(panel.locator("summary span")).to_contain_text("查找与复用结果")
+    expect(panel.locator("dl")).not_to_contain_text("引擎初始化累计")
+    results["performance_panel"] = True
     # Switch during playback, not just before starting both decoders. A result
     # seek used to trigger a waiting/pause loop with almost no media progress.
     page.wait_for_function("videoPlayer.canCompare()")
     page.locator('[data-view="original"]').click()
+    clock = page.locator("#video-time")
+    clock.locator("button").click()
+    clock.locator("input").fill("99:59:59")
+    page.keyboard.press("Enter")
+    assert clock.locator("input").evaluate("el=>!!el.validationMessage")
+    clock.locator("input").fill("00:00.375")
+    page.keyboard.press("Enter")
+    page.wait_for_function("Math.abs(videoPlayer.source.currentTime - .375) < .01 && !videoPlayer.source.seeking")
+    clock.locator("button").click()
+    clock.locator("input").fill("0")
+    page.keyboard.press("Escape")
+    expect(clock.locator("button")).to_be_focused()
+    assert abs(page.evaluate("videoPlayer.source.currentTime") - .375) < .01
+    results["timecode"] = True
     page.evaluate("videoPlayer.seek(0)")
     page.wait_for_function("!videoPlayer.source.seeking && videoPlayer.canCapture()")
     page.evaluate("""() => {
@@ -224,6 +248,16 @@ def exercise(page, url, out, results, root):
         expect(page.locator(selector)).to_be_disabled()
     expect(page.locator("#download")).to_have_attribute("href", download)
     results["failed_preview_fallback"] = True
+    expect(page.locator(".view-switch")).to_be_hidden()
+    previous = page.evaluate("state.output.preview")
+    page.locator("#build-preview").click()
+    page.wait_for_function("old=>state.output?.preview && state.output.preview!==old && videoPlayer.canCompare()",
+                           arg=previous, timeout=90000)
+    expect(page.locator("#build-preview")).to_be_hidden()
+    expect(page.locator("#paired-view")).to_be_enabled()
+    expect(page.locator("#download")).to_have_attribute("href", download)
+    assert page.request.get(url + download, headers={"Range": "bytes=0-63"}).ok
+    results["rebuilt_preview"] = True
     results["video_layouts"] = True
     # A shorter range cannot reuse the complete output. It should hit the v3 neural cache.
     settings = dict(first["settings"], job_kind="clip", clip_start=0., clip_duration=1., request_id=None)
@@ -272,6 +306,11 @@ def exercise(page, url, out, results, root):
     page.wait_for_function("document.querySelector('#live-media').currentTime > .1")
     page.locator("[data-live-mode=pair]").click()
     page.wait_for_function("document.querySelector('#live-canvas').width === document.querySelector('#live-media').videoWidth")
+    page.locator("#live-clock button").click()
+    page.locator("#live-clock input").fill("0.25")
+    page.keyboard.press("Enter")
+    page.wait_for_function("Math.abs(document.querySelector('#live-media').currentTime - .25) < .02")
+    expect(page.locator("#live-play")).to_have_text("播放")
     page.locator("#live-time").focus()
     page.keyboard.press("Home")
     page.wait_for_function("document.querySelector('#live-media').currentTime < .5")
@@ -283,7 +322,9 @@ def exercise(page, url, out, results, root):
     page.wait_for_function("state.jobRecord?.status === 'done'", timeout=120000)
     final = get(path)
     assert final["metrics"]["reused_frames"] > 0
-    assert get(path + "/live")["available"] >= available
+    completed = get(path + "/live")
+    assert completed["available"] == final["comparison"]["duration"] >= available
+    assert completed["version"] == final["comparison"]["key"]
     results["live"] = dict(available=available, resumed=final["metrics"]["reused_frames"])
     # Opening a history item restores its settings, including shared image
     # intensity. Compare the two image frontends with the same defaults.

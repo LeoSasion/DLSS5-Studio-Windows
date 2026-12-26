@@ -12,6 +12,32 @@ const web = path.join(__dirname, '..', 'app', 'web');
 const read = name => fs.readFileSync(path.join(web, name), 'utf8').replace(/\r\n/g, '\n');
 const StudioCore = require(path.join(web, 'workbench-core.js'));
 
+test('性能明细区分缓存、串联处理和硬件光流校验，不把缺失计时显示为零', () => {
+  assert.deepEqual(StudioCore.performanceRows(), []);
+  assert.deepEqual(StudioCore.performanceRows({cache_lookup_ms:104, nr_evaluated_frames:0}), [['查找与复用结果','0.10 秒']]);
+  const metrics = {task_wall_ms:2400,timeline_source:'source_cache',timeline_scan_ms:7,layers:5,
+    stack_processing_ms:1200,stack_processing_fps:9.25,engine_stage_ms:{input_wait:0,output_wait:135.4},
+    nr_layers:[{motion_backend:'nvof'}],engine_gpu_stage_ms:{motion_compute:70}};
+  const rows = Object.fromEntries(StudioCore.performanceRows(metrics));
+  assert.equal(rows['总耗时'],'2.40 秒');
+  assert.equal(rows['时间轴扫描'],'已复用');
+  assert.equal(rows['5 层串联'],'1.20 秒 · 9.25 帧/秒（含预热）');
+  assert.equal(rows['处理线程等待输入'],'0.00 秒');
+  assert.equal(rows['处理线程等待输出'],'0.14 秒');
+  assert.equal(rows['引擎初始化累计'],undefined);
+  assert.match(rows['运动向量校验'],/不含光流硬件耗时/);
+  assert.equal(Object.fromEntries(StudioCore.performanceRows({...metrics,nr_layers:[],motion_backend:'lk'}))['LK 光流计算'],'GPU 0.07 秒');
+});
+
+test('timecode accepts seconds or a clock and keeps jumps within the available interval', () => {
+  for (const [input, seconds] of [['0',0],[' 307.25 ',307.25],['05:07.200',307.2],
+    ['１：０２：０３．０５０',3723.05],['62:03,05',3723.05],['120:00',7200]])
+    assert.equal(StudioCore.parseTimecode(input,7200),seconds);
+  for (const invalid of ['', '  ', '-1', '0:60', '1:60:00', '01:02:03:04', '3.2:2', '12.9999',
+    '10:00.601', '0x100', '1e2', 'Infinity', '25秒'])
+    assert.equal(StudioCore.parseTimecode(invalid,600.6),null);
+});
+
 test('checkpoint options explain which video settings allow direct encoding', () => {
   const settings = {codec:'hevc_nvenc',container:'mp4',checkpoint_mode:'stream',timing_mode:'preserve'};
   const hdr = {transfer:'smpte2084'};

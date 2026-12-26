@@ -8,13 +8,14 @@ import re
 import struct
 import subprocess
 import threading
+from contextlib import aclosing
 from dataclasses import dataclass
 from pathlib import Path
 
 import mp4_append as mp4
 import studio_cache
 from process_runner import ProcessGroup
-from video_pipeline import sdr_proxy_filter
+from video_pipeline import sdr_proxy_filter, PREVIEW_NVDEC, PREVIEW_DOWNLOAD
 
 
 WINDOW = 8
@@ -48,14 +49,27 @@ def shared_reader(path):
 @dataclass
 class Snapshot:
     path: Path
-    parts: list
+    parts: list | None
     duration: float
     origin: float
     key: str
 
     @property
     def end(self):
+        if self.parts is None:  # The finished MP4 already has a seekable index.
+            return self.duration
         return self.parts[-1]["end"] if self.parts else 0
+
+
+def finished(folder, job):
+    """A sealed result and its cache copies remain seekable after checkpoint cleanup."""
+    path = studio_cache.owned_path(folder, "result.mp4")
+    stamp = path.stat()
+    meta = job["comparison"]
+    duration, origin, key = meta["duration"], job["actual_start"], meta["key"]
+    mp4.require(Path(job["result_path"]) == path and job["result_stat"] == [stamp.st_size, stamp.st_mtime_ns])
+    mp4.require(0 < duration < math.inf and 0 <= origin < math.inf and re.fullmatch("[a-f0-9]{64}", key))
+    return Snapshot(path, None, duration, origin, key)
 
 
 def snapshot(work, source_hash):
@@ -133,7 +147,7 @@ def feed(source, pipe, header, left):
         pass
 
 
-def command(ffmpeg, original, info, snap, parts, start, end, sound):
+def command(ffmpeg, original, info, snap, parts, start, end, sound, *, nvdec=False):
     dar = info["display_aspect_ratio"].split(":")
     ratio = int(dar[0]) / int(dar[1])
     height = max(2, 2 * round(min(720, 1280 / ratio) / 2))
@@ -142,7 +156,8 @@ def command(ffmpeg, original, info, snap, parts, start, end, sound):
 
     def filters(src):
         conversion = sdr_proxy_filter(src, rgb_input=src.get("matrix") == "gbr")
-        return ",".join(filter(None, (f"fps={rate}:start_time=0:eof_action=pass",
+        download = PREVIEW_DOWNLOAD if nvdec else ""
+        return ",".join(filter(None, (download, f"fps={rate}:start_time=0:eof_action=pass",
                                       f"scale={width}:{height}:flags=bicubic", "setsar=1", conversion,
                                       "format=yuv420p", "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv")))
 
@@ -153,36 +168,67 @@ def command(ffmpeg, original, info, snap, parts, start, end, sound):
               "-ar", "48000", "-b:a", "128k"] if sound else ["-an"])
     # All stream parameters are present in our own moov. Probing a pipe reads
     # past the first keyframe and then tries to seek backwards on short seeks.
+    seek = start if parts is None else start - parts[0]["start"]
+    decode = PREVIEW_NVDEC if nvdec else ["-threads", "16"]
+    enhanced_input = ([] if parts is None else ["-nofind_stream_info"]) + [
+        *decode, "-f", "mov", "-i", str(snap.path) if parts is None else "pipe:0"]
     return [ffmpeg, "-nostdin", "-v", "error", "-filter_complex_threads", "8",
-            "-ss", f"{max(0, snap.origin + start - 1e-6):.6f}", "-threads", "16", "-i", str(original),
-            "-ss", f"{max(0, start - parts[0]['start'] - 1e-6):.6f}", "-nofind_stream_info",
-            "-threads", "16", "-f", "mov", "-i", "pipe:0", "-filter_complex", graph,
+            "-ss", f"{max(0, snap.origin + start - 1e-6):.6f}", *decode, "-i", str(original),
+            "-ss", f"{max(0, seek - 1e-6):.6f}", *enhanced_input, "-filter_complex", graph,
             "-map", "[out]", "-map_metadata", "-1", "-map_chapters", "-1", *audio, "-t", f"{end - start:.6f}", "-c:v", "libopenh264",
             "-threads:v", "4", "-b:v", "12M", "-allow_skip_frames", "0", "-g", str(max(1, rate // 2)),
             "-bf", "0", "-movflags", "+empty_moov+default_base_moof+frag_keyframe",
             "-frag_duration", "250000", "-flush_packets", "1", "-f", "mp4", "pipe:1"]
 
 
-async def stream(path, parts, args):
+async def stream(path, parts, args, accelerated=None):
+    # Retry before emitting any bytes. Concatenating another MP4 after a
+    # partial response would corrupt the browser's active media timeline.
+    if accelerated:
+        started = False
+        async with aclosing(_chunks(path, parts, accelerated, hardware=True)) as chunks:
+            async for chunk in chunks:
+                started = True
+                yield chunk
+        if started:
+            return
+    async with aclosing(_chunks(path, parts, args)) as chunks:
+        async for chunk in chunks:
+            yield chunk
+
+
+async def _chunks(path, parts, args, *, hardware=False):
     """Bound both the input and output. A disconnected viewer owns no render processes."""
-    group = ProcessGroup(priority=getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
+    # A seek is user-requested. A below-normal decoder can be starved by a render.
+    group = ProcessGroup()
     try:
-        source = shared_reader(path)
+        writer = None
+        if parts is None:
+            proc = group.start(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        else:
+            source = shared_reader(path)
+            try:
+                header, size = movie_header(source, parts)
+                proc = group.start(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            except BaseException:
+                source.close()
+                raise
+            writer = threading.Thread(target=feed, args=(source, proc.stdin, header, size), daemon=True)
+            writer.start()
         try:
-            header, size = movie_header(source, parts)
-            proc = group.start(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        except BaseException:
-            source.close()
-            raise
-        writer = threading.Thread(target=feed, args=(source, proc.stdin, header, size), daemon=True)
-        writer.start()
-        try:
+            # A failed hardware decoder can still write an empty MP4 header.
+            # A software seek through a long GOP may take longer under load.
+            first = await asyncio.wait_for(asyncio.to_thread(proc.stdout.read, 4096), timeout=10 if hardware else 45)
+            if not first or (hardware and len(first) < 4096):
+                return
+            yield first
             while chunk := await asyncio.wait_for(asyncio.to_thread(proc.stdout.read1, 65536), timeout=20):
                 yield chunk
         finally:
             if proc.poll() is None:
                 group.cancel()
-            writer.join(timeout=1)
+            if writer:
+                writer.join(timeout=1)
     except INVALID + (asyncio.TimeoutError,):
         # A fresh window can be requested after a rename, cleanup or bad index.
         # The client detects short media and never advances past a failed read.

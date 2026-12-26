@@ -1,5 +1,15 @@
 .version-actions{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:8px;flex:none;margin-left:auto}
 .diagnostic-actions{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 12px}
+#job-performance{font-size:13px;line-height:1.55;font-variant-numeric:tabular-nums}
+#job-performance[open]{border-bottom:1px solid var(--line)}
+#job-performance summary{padding:10px 12px;gap:10px;font-size:13px;font-weight:600}
+#job-performance summary span{margin-left:auto;font-weight:400;color:var(--muted)}
+#job-performance[open] summary span{visibility:hidden}
+#job-performance dl{display:grid;grid-template-columns:minmax(7em,auto) 1fr;gap:6px 20px;margin:14px 6px}
+#job-performance dt,#job-performance p{color:var(--muted)}
+#job-performance dd{margin:0;overflow-wrap:anywhere}
+#job-performance p{margin:0 6px 14px;font-size:12px}
+#job-performance[open]+pre{max-height:min(33dvh,260px)}
 #diagnostic-status{font-size:12px;color:var(--muted);margin:8px 0 0}
 .protection-setting{display:grid;gap:8px}
 .protection-layer{position:absolute;inset:0;z-index:6;pointer-events:none}

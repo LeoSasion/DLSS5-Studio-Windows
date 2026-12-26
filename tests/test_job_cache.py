@@ -260,6 +260,112 @@ class JobCacheTests(unittest.TestCase):
             submit.assert_called_once()
         self.assertEqual(self.client.get(record["download"]).content, b"lossless master")
 
+    def display_job(self):
+        item = self.upload()
+        item.update(kind="video", preview_status="not_needed", **server.video_metadata(dict(fps=24, duration=1)))
+        job = self.submit(item)
+        folder = self.outputs / job["id"]
+        folder.mkdir()
+        master = folder / "result.mp4"
+        master.write_bytes(b"finished video")
+        job.update(status="done", phase="done", resume_supported=True, preview_deferred=True,
+                   result_path=str(master), result_sha256=studio_cache.digest_file(master),
+                   result_stat=[master.stat().st_size,master.stat().st_mtime_ns])
+        return job, master, "/api/jobs/" + job["id"] + "/display-preview"
+
+    def test_preview_deferral_needs_five_minutes_and_a_seekable_master(self):
+        defer = server.studio_previews.defer_display
+        self.assertFalse(defer({"duration": 299.99}, {"checkpoint_mode": "append"}))
+        self.assertFalse(defer({"duration": 600}, {"checkpoint_mode": "stream"}))
+        self.assertFalse(defer({}, {"checkpoint_mode": "append"}))
+        self.assertTrue(defer({"duration": 300}, {"checkpoint_mode": "append"}))
+
+    def test_preview_failure_preserves_existing_copy_and_discards_unverified_output(self):
+        _, master, _ = self.display_job()
+        display = server.studio_previews
+        target = master.with_name("result_preview.mp4")
+        target.write_bytes(b"previous preview")
+
+        def encode(source, *, destination, **kwargs):
+            self.assertNotEqual(Path(destination), target)
+            Path(destination).write_bytes(b"short preview")
+            return destination
+
+        with patch.object(display.engine, "make_preview", side_effect=encode) as make, \
+                patch.object(display.shutil, "disk_usage") as usage, \
+                patch.object(display.nr_video, "probe", return_value={"video_codec": "h264", "trc": "bt709", "duration": 1}):
+            for free, reason in [(1024, "可用空间"), (2 << 30, "时长")]:
+                usage.return_value = SimpleNamespace(free=free)
+                with self.assertRaisesRegex(display.DisplayError, reason):
+                    display.build_result(master, target, Mock(), True, None, {"duration": 300, "fps": 24})
+                self.assertEqual(target.read_bytes(), b"previous preview")
+                self.assertEqual(master.read_bytes(), b"finished video")
+                self.assertFalse(list(master.parent.glob("*.partial.mp4")))
+            make.assert_called_once()
+
+    def test_rebuild_missing_result_preview_is_owned_cancellable_and_durable(self):
+        job, master, path = self.display_job()
+        entering, ready = threading.Event(), threading.Event()
+
+        def build(source, output, group, nvenc, progress):
+            self.assertEqual(source, master)
+            progress({"progress": 31})
+            entering.set()
+            ready.wait(5)
+            group.check()
+            output.write_bytes(b"display")
+
+        with patch.object(server.studio_previews, "build_result", side_effect=build) as make:
+            self.assertEqual(self.client.post(path).json()["status"], "queued")
+            self.assertTrue(entering.wait(5))
+            self.assertTrue(server.health()["busy"])
+            self.assertEqual(self.client.post(path).json()["progress"], 31)
+            self.assertEqual(self.client.get(path).json()["status"], "running")
+            self.assertEqual(self.client.get(path.rsplit("/",1)[0]).json()["preview_build"]["progress"], 31)
+            self.assertEqual(self.client.post(path + "/cancel").json()["status"], "cancelling")
+            ready.set()
+            server.preview_worker.submit(lambda:None).result(5)
+            self.assertEqual(make.call_count, 1)
+            self.assertFalse(server.health()["busy"])
+            self.assertIsNone(self.client.get(path).json()["preview"])
+            self.assertNotIn("preview_path", job)
+            self.assertEqual(self.client.post(path).status_code, 200)
+            server.preview_worker.submit(lambda:None).result(5)
+        self.assertEqual(self.client.get(self.client.get(path).json()["preview"]).content, b"display")
+        self.assertEqual(master.read_bytes(), b"finished video")
+        _, history, warning = server.studio_storage.open_history(server.STATE_FILE, self.root)
+        self.assertFalse(warning)
+        self.assertFalse(history[job["id"]]["preview_deferred"])
+        self.assertEqual(Path(history[job["id"]]["preview_path"]).read_bytes(), b"display")
+
+    def test_queued_result_preview_cancels_without_waiting_for_source_preview(self):
+        job, master, path = self.display_job()
+        block = threading.Event()
+        with patch.object(server.studio_previews, "build_result") as make:
+            running = server.preview_worker.submit(block.wait, 10)
+            try:
+                self.assertEqual(self.client.post(path).json()["status"], "queued")
+                self.assertEqual(self.client.post(path + "/cancel").json()["status"], "idle")
+                self.assertNotIn(job["id"], server.playback_runners)
+                self.assertNotIn(job["id"], server.preview_futures)
+                self.assertEqual(master.read_bytes(), b"finished video")
+            finally:
+                block.set()
+                running.result(5)
+            make.assert_not_called()
+
+    def test_preview_rebuild_rejects_changed_and_foreign_masters(self):
+        job, master, path = self.display_job()
+        master.write_bytes(b"new file")
+        with patch.object(server.studio_previews, "build_result") as make:
+            self.assertEqual(self.client.post(path).status_code, 200)
+            server.preview_worker.submit(lambda:None).result(5)
+            self.assertTrue(self.client.get(path).json()["error"])
+            self.assertEqual(job["status"], "done")
+            job["result_path"] = str(self.outputs / "unowned.mp4")
+            self.assertEqual(self.client.post(path).status_code, 404)
+            make.assert_not_called()
+
     def test_close_guard_remains_busy_while_pause_is_not_durable(self):
         job = self.submit(self.upload())
         with patch.object(server, "persist", side_effect=lambda: self.assertTrue(server.health()["busy"])):

@@ -91,6 +91,8 @@ class ProcessGroup:
     def start(self, args, **kwargs):
         with self.lock:
             self.check()
+            if self.process and self.process.poll() is not None:
+                self._close_pipes()
             kwargs.setdefault("creationflags", getattr(subprocess, "CREATE_NO_WINDOW", 0) | self.priority)
             if os.name != "nt":
                 kwargs["start_new_session"] = True
@@ -153,7 +155,7 @@ class ProcessGroup:
                 value = messages.get(timeout=.2)
             except queue.Empty:
                 if idle_timeout and time.monotonic() - state["last_output"] > idle_timeout:
-                    self.cancel()
+                    self.terminate()
                     raise TimeoutError("渲染长时间没有进度，任务已停止；已完成的视频片段仍可继续。")
                 continue
             if value is end:
@@ -163,16 +165,27 @@ class ProcessGroup:
         try:
             process.wait(timeout=idle_timeout or None)
         except subprocess.TimeoutExpired as exc:
-            self.cancel()
+            self.terminate()
             raise TimeoutError("渲染输出已关闭但进程未退出，任务已停止；已完成片段仍保留。") from exc
 
     def cancel(self):
         self.cancelled.set()
+        self.terminate(wait=False)
+
+    def terminate(self, wait=True):
+        """Stop a stalled child without treating a timeout as user cancellation."""
         with self.lock:
             if self.handle:
                 self.kernel.TerminateJobObject(self.handle, 1)
             elif self.process is not None and self.process.poll() is None:
                 os.killpg(self.process.pid, signal.SIGKILL)
+            if wait and self.process is not None:
+                self.process.wait(timeout=5)
+
+    def _close_pipes(self):
+        for stream in (self.process.stdout, self.process.stderr):
+            if stream:
+                stream.close()
 
     def close(self):
         with self.lock:
@@ -186,6 +199,4 @@ class ProcessGroup:
                     else:
                         os.killpg(self.process.pid, signal.SIGKILL)
                 self.process.wait()
-                for stream in (self.process.stdout, self.process.stderr):
-                    if stream:
-                        stream.close()
+                self._close_pipes()

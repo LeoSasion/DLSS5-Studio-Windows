@@ -7,8 +7,13 @@
   const picture = $('#live-picture'), stage = $('#live-stage'), wipe = $('#live-wipe');
   const slider = $('#live-time'), message = $('#live-message'), play = $('#live-play');
   const sound = $('#live-sound'), clock = StudioVideoPlayer.playbackTime;
+  const tools = $('#result-tools'), compare = $('#watch-result'), build = $('#build-preview'), modes = $('.view-switch');
+  let shown = null, revision = 0, retry, sending = false;
   let jobId, meta, timer, watch, session, scrub, frame, playing = false, waiting = false;
   const position = () => (session?.base || 0) + (video.currentTime || 0);
+  const timeLabel = $('#live-clock button');
+  StudioVideoPlayer.bindTimecode(timeLabel, () => setPlaying(false), () => slider.valueAsNumber,
+    () => meta?.available, time => seek(time));
 
   function draw() {
     if (!dialog.open || video.readyState < 2) return;
@@ -27,7 +32,8 @@
   function paintTime(t) {
     slider.value = t;
     slider.style.setProperty('--range', (100 * t / meta.available) + '%');
-    $('#live-clock').textContent = clock(t) + ' / ' + clock(meta.available);
+    const stamp = clock(t) + ' / ' + clock(meta.available);
+    if (timeLabel.textContent !== stamp) timeLabel.textContent = stamp;
     slider.setAttribute('aria-valuetext', clock(t + meta.origin));
   }
   function paintFrame() {
@@ -157,11 +163,17 @@
   function report(data) {
     const old = meta;
     meta = data;
-    open.hidden = !data.version;
+    const done = data.status === 'done';
+    open.hidden = done || !data.version;
+    compare.hidden = !done || !data.available;
     open.disabled = !data.available;
     open.title = data.available ? '可播放至 ' + clock(data.available) : '首段保存后可播放';
     if (!dialog.open) return;
     if (!data.available || old.version !== data.version) { dialog.close(); return; }
+    $('#live-title').textContent = done ? '对比成片' : '实时对比';
+    $('#live-close').setAttribute('aria-label', done ? '关闭成片对比' : '关闭实时对比');
+    $('#live-tail').textContent = done ? '看片尾' : '看最新';
+    $('#live-tail').title = done ? '跳到成片最后 5 秒' : '跳到已完成部分的最后 5 秒';
     $('#live-range').textContent = '已完成 ' + clock(data.available) + ' / ' + clock(data.duration)
       + (data.origin ? ' · 原片起点 ' + clock(data.origin) : '');
     slider.max = data.available;
@@ -183,19 +195,22 @@
         if (watch === controller && jobId === id && (data.version || !dialog.open)) report(data);
       }
     } catch (error) { if (error.name === 'AbortError') return; }
-    if (id === jobId && watch === controller && (dialog.open || !meta || ['running','queued','pausing'].includes(meta.status)))
+    if (id === jobId && watch === controller && meta?.status !== 'done' &&
+        (dialog.open || !meta || ['running','queued','pausing'].includes(meta.status)))
       timer = setTimeout(() => update(id), dialog.open ? 1500 : 4000);
   }
   function refresh(job) {
-    const id = job?.resume_supported && !job.diagnostic && (job.status !== 'done' || dialog.open) ? job.id : null;
+    if (!job || job.status === 'done') job = shown || (dialog.open ? job : null);
+    const id = job?.resume_supported && !job.diagnostic && (job.status !== 'done' || job.comparison ||
+               job.output_profile?.checkpoint_mode === 'append' || dialog.open) ? job.id : null;
     if (jobId === id && (!id || !meta || job.status === meta.status)) return;
     clearTimeout(timer); watch?.abort();
     if (jobId === id) { update(id); return; }
     if (dialog.open) dialog.close();
-    jobId = id; meta = null; open.hidden = true;
+    jobId = id; meta = null; open.hidden = compare.hidden = true;
     if (id) update(id);
   }
-  open.onclick = () => {
+  compare.onclick = open.onclick = () => {
     if (!meta?.available) return;
     videoPlayer.pause();
     stage.prepend(video);
@@ -209,16 +224,20 @@
     }
     frame = video.requestVideoFrameCallback(paintFrame);
     playing = true;
-    seek(0);
+    const cursor = videoPlayer.source.currentTime - meta.origin;
+    seek(meta.status === 'done' && cursor >= 0 && cursor < meta.available - .05 ? cursor : 0);
   };
   $('#live-close').onclick = () => dialog.close();
   dialog.onclose = () => {
     clearTimeout(scrub); scrub = null;
     video.cancelVideoFrameCallback?.(frame);
+    if (meta?.status === 'done' && session && currentOutput()?.id === jobId && video.readyState >= 2) {
+      videoPlayer.seek(meta.origin + Math.min(meta.available, position()));
+    }
     stopStream(); setPlaying(false); waiting = false;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     video.muted = true; video.remove(); syncSound();
-    if (meta?.status === 'done') refresh(null);
+    if (meta?.status === 'done') refresh(shown);
   };
   video.onloadeddata = () => {
     if (!session) return;
@@ -263,5 +282,72 @@
       event.preventDefault(); seek(position() + (event.key === 'ArrowLeft' ? -5 : 5));
     }
   };
-  window.StudioLive = {refresh};
+  // A failed, removed or deferred display copy never requires a new render.
+  function display() {
+    const job = state.mode === 'video' && !state.busy && !state.framePreview && currentOutput();
+    const next = job?.status === 'done' && job.resume_supported && !hasPreview() ? job : null;
+    const hideModes = !state.asset || !!next;
+    if (modes.hidden !== hideModes) modes.hidden = hideModes;
+    if (shown !== next) {
+      shown = next;
+      clearTimeout(retry); revision++; sending = false;
+      tools.hidden = !shown;
+      if (shown) {
+        refresh(shown);
+        if (shown.preview_build) retry = setTimeout(() => request(), 250);
+      } else if (meta?.status === 'done' && !dialog.open) refresh(null);
+    }
+    if (!shown) return;
+    const task = shown.preview_build;
+    build.disabled = state.uploading || state.restoring || !!options.storage_warning;
+    build.setAttribute('aria-disabled', String(build.disabled || sending || task?.status === 'cancelling'));
+    const label = task?.status === 'cancelling' ? '正在取消…' : task ?
+      (task.status === 'queued' ? '取消等待' : '取消生成 · ' + task.progress + '%') :
+      (shown.preview_deferred ? '生成整片预览' : '重新生成预览');
+    if (build.textContent !== label) build.textContent = label;
+    build.title = task ? '仅取消预览，保留成片' : '生成本地 SDR 显示副本，用于主画面缩放和逐帧对比。成片保持原样。';
+  }
+  async function request(action = '') {
+    if (!shown) return;
+    clearTimeout(retry);
+    const job = shown, token = ++revision;
+    const url = '/api/jobs/' + job.id + '/display-preview';
+    sending = !!action;
+    display();
+    try {
+      const data = await apiRequest(url + (action === 'cancel' ? '/cancel' : ''), action ? {method:'POST'} : {});
+      if (token !== revision || shown !== job) return;
+      if (data.status !== 'idle') {
+        job.preview_build = data;
+        retry = setTimeout(() => request(), 1000);
+        return;
+      }
+      delete job.preview_build;
+      if (data.error) { showNotice(data.error, true); return; }
+      if (!data.preview || data.preview === job.preview) {
+        showNotice('已停止生成预览，成片仍可下载。');
+        return;
+      }
+      const focused = document.activeElement === build;
+      job.preview = data.preview;
+      job.preview_deferred = false;
+      videoPlayer.setResult(data.preview, job.preview_offset ?? job.actual_start ?? job.clip_start ?? 0, job.job_kind === 'clip');
+      if (!dialog.open) view('result');
+      refreshControls(); saveSession();
+      if (focused) $('[data-view=result]').focus({preventScroll:true});
+      showNotice('预览已就绪，下载的成片保持原样。');
+    } catch (error) {
+      if (token !== revision) return;
+      showNotice(error.message, true);
+      if (!error.status || error.status >= 500) retry = setTimeout(() => request(), 3000);
+      else delete job.preview_build;
+    } finally {
+      if (token === revision) { sending = false; display(); }
+    }
+  }
+  build.onclick = () => {
+    if (!sending && shown && shown.preview_build?.status !== 'cancelling') request(shown.preview_build ? 'cancel' : 'start');
+  };
+  window.StudioLive = {refresh, display};
+  display();
 })();

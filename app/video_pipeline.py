@@ -549,6 +549,7 @@ def monitor_pipeline(commands, total, offset, warm, overall, args, interpolation
     process_started, process_finished = {}, {}
     last_activity = [time.monotonic()]
     unavailable = threading.Event()
+    flow_failed = threading.Event()
     visible = [offset]
     lock = threading.Lock()
     started = time.monotonic()
@@ -563,6 +564,14 @@ def monitor_pipeline(commands, total, offset, warm, overall, args, interpolation
         visible[0] = offset + total * layer // layers
         emit("NRJOB", {"frame": visible[0], "total_frames": overall, "phase": "render",
                        "progress": round(94 * visible[0] / overall), "message": message})
+    def check_report(failed):
+        if flow_failed.is_set():
+            raise LayerPaused("NVIDIA 光流计算中断。已保留完成片段，请检查显卡负载和驱动后继续，当前片段会重新处理。")
+        if failed:
+            if unavailable.is_set():
+                raise RuntimeError("NRSTACK_UNAVAILABLE")
+            raise RuntimeError("视频处理阶段失败：\n" + "\n".join(logs)[-5000:])
+
     def drain(pipe, engine=False, vfx=False):
         for raw in iter(pipe.readline, b""):
             line = raw.decode("utf-8", "replace").strip()
@@ -572,12 +581,17 @@ def monitor_pipeline(commands, total, offset, warm, overall, args, interpolation
                 del logs[:-60]
             if engine and "NRSTACK_UNAVAILABLE" in line:
                 unavailable.set()
+            if engine and "NVOFA execute failed" in line:
+                flow_failed.set()
             progress = re.match(r"NRPROG (\d+) ([\d.]+)", line) if engine else None
             if progress:
                 count = min(total, max(0, int(progress.group(1)) - warm))
                 visible[0] = offset + (total * layer + count) // layers
-                elapsed = time.monotonic() - started
-                fps = count / (elapsed * layers) if elapsed else 0
+                # Use this run's visible work, including previous segment costs.
+                # Warmup, new layers and checkpoint hits must not reset or inflate ETA.
+                reused, origin = getattr(args, "_progress_origin", None) or (offset, started)
+                elapsed = time.monotonic() - origin
+                fps = (offset - reused + (total * layer + count) / layers) / elapsed if elapsed > 0 else 0
                 emit("NRJOB", {"frame": visible[0], "total_frames": overall,
                      "progress": min(94, round(94 * visible[0] / overall)), "fps": round(fps, 2),
                      "eta": nv.fmt_eta((overall-visible[0])/fps) if fps else "--:--",
@@ -641,17 +655,17 @@ def monitor_pipeline(commands, total, offset, warm, overall, args, interpolation
                 for process, thread in zip(processes, threads):
                     if process.poll() not in (None, 0):
                         thread.join(timeout=1)
-                if unavailable.is_set():
-                    raise RuntimeError("NRSTACK_UNAVAILABLE")
-                raise RuntimeError("视频处理阶段失败：\n" + "\n".join(logs)[-5000:])
+                check_report(True)
             if time.monotonic() - last_activity[0] > args.stall_timeout:
                 raise RuntimeError("视频处理长时间没有进展，已停止本段；已完成片段可继续使用。")
-            # The resident engine reports only after its writer has flushed
+            # The native engine reports only after its writer has flushed
             # and joined. Use teardown time to start the next bounded pipe.
             # The encoder still waits for a validated, committed predecessor.
             if next_input and metrics:
                 expected, decoder, tool = next_input
-                if (metrics[-1].get("frames") == expected and metrics[-1].get("stack_mode") == "resident"
+                report = metrics[-1]
+                if (report.get("frames") == expected and (report.get("stack_mode") == "resident"
+                        or report.get("nr_evaluated_frames") == expected)
                         and not (args.pause_file and Path(args.pause_file).exists())):
                     prepare_next_segment(args, decoder, tool)
                     prepared_early = bool(getattr(args, "_prepared_segment", None))
@@ -667,10 +681,7 @@ def monitor_pipeline(commands, total, offset, warm, overall, args, interpolation
         for thread in threads:
             thread.join(timeout=5)
         codes = [process.wait() for process in processes]
-        if any(codes):
-            if unavailable.is_set():
-                raise RuntimeError("NRSTACK_UNAVAILABLE")
-            raise RuntimeError("视频处理阶段失败：\n" + "\n".join(logs)[-5000:])
+        check_report(any(codes))
         end=time.monotonic()
         return {"wall_ms": (end - started) * 1000, "engine": metrics[-1] if metrics else {},
                 "prepared_input": bool(pending and processes[:2] == pending[1]),
@@ -737,14 +748,19 @@ def seam_graph(segment, previous, timeline, raw_pixel, compact, fade, current):
     # blend's N is one-based in the bundled FFmpeg; clamp both endpoints.
     weight=f"clip((N-1)/{max(1,fade-1)},0,1)"
     graph += f"[old][new]blend=all_expr='A*(1-({weight}))+B*({weight})':shortest=1:repeatlast=0[head];"
+    packed = "rgba64le" if raw_pixel == "rgba64le" else "bgra"
     if has_rest:
-        graph += (f"[restsrc]trim=start_frame={fade}:end_frame={segment['frames']},setpts=PTS-STARTPTS,format=gbrap16le[rest];"
-                  "[head][rest]concat=n=2:v=1:a=0[joined];")
+        # Pack only the blended head for 16-bit input. For 8-bit input the
+        # historical planar round trip can affect alpha, so keep it intact.
+        join_format = "rgba64le" if raw_pixel == "rgba64le" else "gbrap16le"
+        graph += (f"[head]format={join_format}[blended];"
+                  f"[restsrc]trim=start_frame={fade}:end_frame={segment['frames']},setpts=PTS-STARTPTS,format={join_format}[rest];"
+                  "[blended][rest]concat=n=2:v=1:a=0[joined];")
         label="joined"
     else:
         label="head"
     local_times=[t-segment["source_start"] for t in timeline["pts"][segment["first"]:segment["stop"]]]
-    graph += f"[{label}]settb=1/1000000,setpts='{pts_expression(local_times)}',format={raw_pixel if raw_pixel=='rgba64le' else 'bgra'}"
+    graph += f"[{label}]settb=1/1000000,setpts='{pts_expression(local_times)}',format={packed}"
     if compact:
         graph += "," + compact_filters(raw_pixel, compact)
     return graph + "[resolved]"
@@ -1012,7 +1028,7 @@ def process_layers(args, src, dimensions, raw_pixel, transfer, segment, work, de
                     metrics = monitor_pipeline(commands, segment["frames"], segment["first"] - overall[0]["first"],
                                 segment["first"] - segment["warm_first"], overall[-1]["stop"] - overall[0]["first"],
                                 args, names=names, input_stream=previous, output_stream=output, layer=index, layers=layers,
-                                next_input=next_input if resident else None)
+                                next_input=next_input)
                     break
                 except RuntimeError as exc:
                     if attempt or model is None or "NR cache identity mismatch" not in str(exc):
@@ -1416,6 +1432,19 @@ def restore_stream_tail(args, src, timeline, previous, work, ffmpeg, ffprobe, ra
     return restored["metrics"]
 
 
+PREVIEW_NVDEC = ("-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-threads", "1")
+PREVIEW_DOWNLOAD = "hwdownload,format=p010le,format=yuv420p10le"
+
+
+def can_decode_hdr(info):
+    # Both the PQ/HLG input and an appended 10-bit output have a known
+    # surface format. Keep the original planar samples for all SDR filters.
+    return (info.get("trc") in {"smpte2084", "arib-std-b67"}
+            and info.get("video_codec") in {"hevc", "av1"}
+            and info.get("pix_fmt") == "yuv420p10le" and not info.get("rotation")
+            and info["w"] * info["h"] >= 1920 * 1080)
+
+
 def sdr_proxy_filter(src, rgb_input=True, *, bounds=None):
     """Explicit HDR-to-SDR conversion; never attach HDR tags to an 8-bit proxy."""
     if src.get("trc") not in {"smpte2084", "arib-std-b67"}:
@@ -1794,21 +1823,30 @@ def add_stage_times(target, values):
             target[name] = target.get(name, 0) + value
 
 
-def resident_timings(metrics, runs):
-    """Count non-overlapping layer calls once, including warmup and restored tails."""
+def engine_timings(metrics, runs):
+    """Report only work done in this run, including warmup and restored tails."""
     for key in ("stack_processing_ms", "stack_processed_frames", "stack_processing_fps", "stack_fence_waits",
-                "direct_readback_frames"):
+                "direct_readback_frames", "motion_backend"):
         metrics.pop(key, None)
-    if not runs or any(run.get("stack_mode") != "resident" for run in runs):
+    if not runs:
+        return
+    engines = [run.get("engine", {}) for run in runs]
+    if all("direct_readback_frames" in part for part in engines):
+        metrics["direct_readback_frames"] = sum(part["direct_readback_frames"] for part in engines)
+    if not metrics.get("nr_layers"):
+        backends = {part.get("motion_backend") for part in engines}
+        if None not in backends:
+            metrics["motion_backend"] = backends.pop() if len(backends) == 1 else "mixed"
+        return
+    if any(run.get("stack_mode") != "resident" for run in runs):
         return
     elapsed = sum(row["wall_ms"] for row in metrics["nr_layers"])
-    frames = sum(run["engine"]["frames"] for run in runs)
+    frames = sum(part["frames"] for part in engines)
     if elapsed > 0 and frames:
         metrics.update(stack_processing_ms=elapsed, stack_processed_frames=frames,
                        stack_processing_fps=1000 * frames / elapsed)
-    for key in ("stack_fence_waits", "direct_readback_frames"):
-        if all(key in run["engine"] for run in runs):
-            metrics[key] = sum(run["engine"][key] for run in runs)
+    if all("stack_fence_waits" in part for part in engines):
+        metrics["stack_fence_waits"] = sum(part["stack_fence_waits"] for part in engines)
 
 
 def run_pipeline(args):
@@ -2025,7 +2063,7 @@ def run_pipeline(args):
                 metrics = dict(checkpoint["metrics"], **timeline_metrics, reused_frames=checkpoint["total_frames"],
                                nr_evaluated_frames=0, initialization_ms=0, render_wall_ms=0, encode_wall_ms=0,
                                engine_stage_ms={}, engine_gpu_stage_ms={}, total_wall_ms=(time.monotonic()-started)*1000)
-                resident_timings(metrics, [])
+                engine_timings(metrics, [])
                 metrics["validation_ms"] = 0
                 for row in metrics.get("nr_layers", []):
                     for field in ("nr_evaluated_frames", "frames", "wall_ms", "initialization_ms", "reset_count"):
@@ -2118,11 +2156,13 @@ def run_pipeline(args):
                 if len(completed) == 1 and not existing:
                     warn_remaining_space(work, completed[0], checkpoint["total_frames"] - completed[0]["frames"])
                 if args._stream and completed and prediction_frames(completed[-1]) and not completed[-1].get("raw_path"):
+                    args._progress_origin = None
                     recovery = restore_stream_tail(args, src, timeline, completed[-1], work, ffmpeg, ffprobe,
                                                    raw_pixel, transfer, dimensions, plan, verified)
                     render_ms += recovery["wall_ms"]
                     recovered.append(recovery)
             attempt_started = time.monotonic()
+            args._progress_origin = (reused, attempt_started - render_ms / 1000)
             try:
                 value = render_segment(args, src, timeline, segment, work, ffmpeg, ffprobe, raw_pixel, transfer,
                                        dimensions, plan, completed[-1] if completed else None, verified=verified, compact=compact)
@@ -2247,13 +2287,14 @@ def run_pipeline(args):
             checkpoint["metrics"]["stack_fallback"] = any(part["metrics"].get("stack_fallback") for part in completed)
             checkpoint["metrics"]["layers"] = len(layers)
             checkpoint["metrics"]["nr_layers"] = layer_totals
-            resident_timings(checkpoint["metrics"], run_metrics)
+        engine_timings(checkpoint["metrics"], run_metrics)
         checkpoint["metrics"]["engine_stage_ms"] = engine_totals
         checkpoint["metrics"]["seam_wall_ms"]=sum(segment.get("seam_wall_ms",0) for segment in completed if segment["index"] not in reused_indexes)
         checkpoint["metrics"].update(engine_gpu_stage_ms=gpu_totals,cached_nr_frames=cached_nr_frames,
                 nr_evaluated_frames=evaluated_nr_frames,bypassed_nr_frames=bypassed_nr_frames,initialization_ms=initialization_ms,
                 engine_timing_note=("stage_ms includes synchronization; gpu_stage_ms is native timestamp timing. "
                     "NR cache writes may overlap frame work; cached-frame readback includes GPU wait. "
+                    "Input/output waits measure blocked time on the processing thread, not total I/O. "
                     "Counts include pre-roll. Reused final segments do not count as this-run NR work. "
                     "Resident stack_processing_ms sums layer calls including GPU waits and handoffs. "
                     "Flow submission excludes deferred waits. motion_compute measures GPU LK or NVOFA output filtering, "
@@ -2299,9 +2340,9 @@ def run_pipeline(args):
         emit("NRJOB", {"frame": checkpoint["total_frames"], "total_frames": checkpoint["total_frames"],
                        "progress": 100, "phase": "done", "message": "视频导出完成"})
         return 0
-    except LayerPaused:
+    except LayerPaused as exc:
         emit("NRSTATE", {"status": "paused", "reason": "paused", "completed_frames": sum(s["frames"] for s in completed),
-                         "message": "已在层间暂停。继续时保留已完成片段，当前片段从首层恢复并校验模型缓存。"})
+                         "message": str(exc) or "已在层间暂停。继续时保留已完成片段，当前片段从首层恢复并校验模型缓存。"})
         return PAUSED
     except EncodePaused:
         emit("NRSTATE", {"status": "paused", "reason": "paused",
