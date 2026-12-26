@@ -159,11 +159,12 @@ def command(ffmpeg, original, info, snap, parts, start, end, sound, *, nvdec=Fal
         download = PREVIEW_DOWNLOAD if nvdec else ""
         return ",".join(filter(None, (download, f"fps={rate}:start_time=0:eof_action=pass",
                                       f"scale={width}:{height}:flags=bicubic", "setsar=1", conversion,
-                                      "format=yuv420p", "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv")))
+                                      "format=yuv420p")))
 
     enhanced = dict(info, range="tv", matrix="bt2020nc" if info["matrix"] == "gbr" else info["matrix"])
+    # hstack creates new frames and discards input primaries and transfer tags.
     graph = (f"[0:v:{info['video_ordinal']}]{filters(info)}[a];[1:v:0]{filters(enhanced)}[b];"
-             "[a][b]hstack=shortest=1[out]")
+             "[a][b]hstack=shortest=1,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv[out]")
     audio = (["-map", "0:a:0", "-af", "aresample=async=1:first_pts=0", "-c:a", "aac", "-ac", "2",
               "-ar", "48000", "-b:a", "128k"] if sound else ["-an"])
     # All stream parameters are present in our own moov. Probing a pipe reads

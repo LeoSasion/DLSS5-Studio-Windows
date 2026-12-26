@@ -419,6 +419,9 @@ class VideoPipelineTests(unittest.TestCase):
                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 video, audio = json.loads(data.stdout)["streams"]
                 self.assertEqual((video["codec_name"], audio["codec_name"]), ("h264", "aac"))
+                self.assertEqual([video.get(field) for field in
+                                  ("color_space", "color_primaries", "color_transfer", "color_range")],
+                                 ["bt709", "bt709", "bt709", "tv"])
                 self.assertAlmostEqual(int(video["nb_read_frames"]), (state["available"] - start) * 8, delta=1)
                 self.assertAlmostEqual(video["width"] / video["height"], 2 * 160 / 96, places=2)
             asset["fingerprint_stat"] = None
