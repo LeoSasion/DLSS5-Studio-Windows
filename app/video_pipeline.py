@@ -1436,11 +1436,12 @@ PREVIEW_NVDEC = ("-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-threads
 PREVIEW_DOWNLOAD = "hwdownload,format=p010le,format=yuv420p10le"
 
 
-def can_decode_hdr(info):
-    # Both the PQ/HLG input and an appended 10-bit output have a known
-    # surface format. Keep the original planar samples for all SDR filters.
+def prefer_preview_nvdec(info, *, window=False):
+    # Seeking two streams benefits from NVDEC. For a whole HEVC preview,
+    # software decode already provides the planar 10-bit input zscale needs,
+    # avoiding a full P010 download and conversion on every frame.
     return (info.get("trc") in {"smpte2084", "arib-std-b67"}
-            and info.get("video_codec") in {"hevc", "av1"}
+            and (info.get("video_codec") == "av1" or (window and info.get("video_codec") == "hevc"))
             and info.get("pix_fmt") == "yuv420p10le" and not info.get("rotation")
             and info["w"] * info["h"] >= 1920 * 1080)
 

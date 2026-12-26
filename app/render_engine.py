@@ -148,7 +148,7 @@ def make_preview(out, runner=None, nvenc=True, progress=None, destination=None, 
         return None
     prev = str(destination) if destination is not None else os.path.splitext(out)[0] + "_preview.mp4"
     from nr_video import probe
-    from video_pipeline import can_decode_hdr, PREVIEW_NVDEC, PREVIEW_DOWNLOAD
+    from video_pipeline import prefer_preview_nvdec, PREVIEW_NVDEC, PREVIEW_DOWNLOAD
     if info is None:
         info = probe(find_tool("ffprobe"), out)
     filters = preview_filters(info, 1280, 720) if playback else preview_filters(info, 1920, 1080)
@@ -168,7 +168,7 @@ def make_preview(out, runner=None, nvenc=True, progress=None, destination=None, 
     attempts = [(False, software)]
     if nvenc:
         attempts.insert(0, (False, hardware))
-        if can_decode_hdr(info):
+        if prefer_preview_nvdec(info):
             attempts.insert(0, (True, hardware))
     # Converting downloaded P010 to planar 10-bit keeps the samples but can
     # drop their siting. Restore it before zscale resizes and tone maps them.

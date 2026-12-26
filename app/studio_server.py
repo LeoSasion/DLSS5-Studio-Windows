@@ -77,7 +77,7 @@ with ThreadPoolExecutor(max_workers=2, thread_name_prefix="studio-startup") as s
     import studio_stack_image
     from process_runner import ProcessGroup, RenderCancelled
     from runtime_identity import pending_ota_only
-    from video_pipeline import EXPORT_PARTIAL_PREFIX, can_decode_hdr, source_timeline_window, stream_supported
+    from video_pipeline import EXPORT_PARTIAL_PREFIX, prefer_preview_nvdec, source_timeline_window, stream_supported
 
     GPU = gpu_probe.result()
     ENCODER_AVAILABLE = encoder_probe.result()
@@ -1841,7 +1841,7 @@ def live_window(jid: str, version: str, start: float):
         parts = None if snap.parts is None else [p for p in snap.parts if p["start"] < end and p["end"] > start]
         params = (engine.find_tool("ffmpeg"), source, info, snap, parts, start, end, bool(item.get("audio_codecs")))
         args = live_preview.command(*params)
-        accelerated = live_preview.command(*params, nvdec=True) if can_decode_hdr(info) else None
+        accelerated = live_preview.command(*params, nvdec=True) if prefer_preview_nvdec(info, window=True) else None
     except live_preview.INVALID:
         raise HTTPException(409, "暂时无法读取预览，已保存的进度不受影响。")
     return LiveResponse(live_preview.stream(snap.path, parts, args, accelerated), media_type="video/mp4",

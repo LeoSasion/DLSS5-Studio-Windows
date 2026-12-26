@@ -430,9 +430,9 @@ class VideoPipelineTests(unittest.TestCase):
 
     def test_live_hdr_decoder_falls_back_without_mixing_mp4_headers(self):
         info = dict(trc="smpte2084", pix_fmt="yuv420p10le", video_codec="hevc", w=3840, h=2160)
-        self.assertTrue(video_pipeline.can_decode_hdr(info))
+        self.assertTrue(video_pipeline.prefer_preview_nvdec(info, window=True))
         for changes in (dict(rotation=90), dict(pix_fmt="yuv422p10le"), dict(trc="bt709")):
-            self.assertFalse(video_pipeline.can_decode_hdr(dict(info, **changes)))
+            self.assertFalse(video_pipeline.prefer_preview_nvdec(dict(info, **changes), window=True))
 
         def send(text, n):
             return [sys.executable, "-c", f"import sys;sys.stdout.buffer.write(b'{text}'*{n})"]
@@ -1448,8 +1448,20 @@ class VideoPipelineTests(unittest.TestCase):
         self.assertEqual(video_pipeline.sdr_proxy_filter(small),
                          video_pipeline.sdr_proxy_filter(small, bounds=(1280, 720)))
 
+    def test_whole_preview_uses_planar_hevc_decode_and_falls_back_on_av1_errors(self):
+        info = dict(trc="arib-std-b67", pix_fmt="yuv420p10le", w=3840, h=2160,
+                    primaries="bt2020", matrix="bt2020nc", range="tv")
+        with patch.object(render_engine, "find_tool", return_value=self.ffmpeg), \
+                patch.object(subprocess, "run", side_effect=[SimpleNamespace(returncode=n) for n in (0, 1, 0)]) as run:
+            for codec in ("hevc", "av1"):
+                self.assertTrue(render_engine.make_preview("test.mp4", info=dict(info, video_codec=codec)))
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(["-hwaccel" in cmd for cmd in commands], [False, True, False])
+        self.assertTrue(all("h264_nvenc" in cmd for cmd in commands))
+        self.assertEqual(["hwdownload" in cmd[cmd.index("-vf") + 1] for cmd in commands], [False, True, False])
+
     def test_nvdec_proxy_preserves_chroma_siting_before_tone_mapping(self):
-        stream = dict(codec_type="video", codec_name="hevc", width=3840, height=2160,
+        stream = dict(codec_type="video", codec_name="av1", width=3840, height=2160,
                       pix_fmt="yuv420p10le", color_transfer="smpte2084", color_space="bt2020nc",
                       color_primaries="bt2020", avg_frame_rate="24/1", chroma_location="topleft")
         with patch.object(nr_video, "_probe_bytes", return_value=json.dumps({"streams": [stream]})):
