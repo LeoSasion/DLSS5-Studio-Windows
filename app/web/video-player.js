@@ -113,6 +113,7 @@ class PlaybackMeter {
 window.StudioVideoPlayer = class StudioVideoPlayer {
   constructor({onChange,onFrameCleared,onError,onSelectionChange,onViewChange}) {
     this.source=document.querySelector('#video-preview');
+    this.still=document.querySelector('#video-source-still');
     this.result=document.querySelector('#video-result');
     this.stage=document.querySelector('#video-stage');
     this.picture=document.querySelector('#video-picture');
@@ -132,7 +133,7 @@ window.StudioVideoPlayer = class StudioVideoPlayer {
     this.muteButton=document.querySelector('#video-mute');
     this.loading=document.querySelector('#video-loading');
     this.timeLabel=document.querySelector('#video-time button');
-    StudioVideoPlayer.bindTimecode(this.timeLabel,()=>this.pause(),()=>this.pendingSourceTime??this.source.currentTime,
+    StudioVideoPlayer.bindTimecode(this.timeLabel,()=>this.pause(),()=>this.sourceTime(),
       ()=>this.sourceDuration(),time=>this.seek(time));
     this.steps=[document.querySelector('#previous-frame'),document.querySelector('#next-frame')];
     this.clearTrim=document.querySelector('#clear-trim');
@@ -147,7 +148,7 @@ window.StudioVideoPlayer = class StudioVideoPlayer {
     this.resultOffset=0;this.resultFailed=false;this.sourceFailed=false;this.sourcePreparing=false;this.displayUrl=null;this.pendingSourceTime=null;this.wantPlaying=false;this.buffering=false;this.raf=0;
     this.playRevision=0;this.lastCorrection=null;this.stillTarget=null;
     this.meter=new PlaybackMeter(this);
-    document.addEventListener('visibilitychange',()=>{if(document.hidden)this.meter.interrupt('hidden')});
+    document.addEventListener('visibilitychange',()=>{if(document.hidden)this.meter.interrupt('hidden');this.queueStill()});
     this.result.muted=true;
     this.playButton.addEventListener('click',()=>this.wantPlaying||!this.source.paused?this.pause():this.play());
     this.timeline.addEventListener('input',()=>this.seek(Number(this.timeline.value)));
@@ -271,15 +272,58 @@ window.StudioVideoPlayer = class StudioVideoPlayer {
     const total=Math.floor(Number.isFinite(value)?Math.max(0,value):0),hours=Math.floor(total/3600);
     return `${hours?String(hours).padStart(2,'0')+':':''}${String(Math.floor(total/60)%60).padStart(2,'0')}:${String(total%60).padStart(2,'0')}`;
   }
+  sourceTime(){return this.pendingSourceTime??this.source.currentTime}
+  setSourceProgress(progress){
+    const value=Math.max(0,Math.min(99,Math.floor(Number(progress)||0)));
+    if(value!==this.previewPercent){this.previewPercent=value;this.paintView()}
+  }
+  // One in-flight image, one latest intent. Dragging the timeline must not
+  // spawn a decoder for every input event or show the previous video's frame.
+  queueStill(){
+    const url=this.visible&&!document.hidden&&this.sourcePreparing&&this.assetId?
+      `/api/assets/${this.assetId}/still?at=${this.sourceTime().toFixed(6)}`:null;
+    if(this.stillUrl===url)return;
+    this.stillUrl=url;
+    clearTimeout(this.stillTimer);
+    if(!url||this.stillOwner!==this.assetId)this.still.hidden=true;
+    if(!url){
+      delete this.picture.dataset.locating;
+      if(!this.stillBusy)this.still.removeAttribute('src');
+      return;
+    }
+    this.picture.dataset.locating='正在定位 '+StudioVideoPlayer.formatTime(this.sourceTime());
+    this.stillTimer=setTimeout(()=>{this.stillTimer=0;this.loadStill()},160);
+  }
+  loadStill(){
+    if(this.stillBusy||!this.stillUrl)return;
+    const url=this.stillUrl;
+    this.stillBusy=true;
+    this.still.onload=this.still.onerror=event=>{
+      this.stillBusy=false;
+      this.still.onload=this.still.onerror=null;
+      if(!this.stillUrl){this.still.removeAttribute('src');return}
+      if(this.stillUrl!==url){if(!this.stillTimer)this.loadStill();return}
+      this.still.hidden=event.type!=='load';
+      if(this.still.hidden){
+        this.picture.dataset.locating='暂时无法显示静帧，可换个时间点';
+        return;
+      }
+      delete this.picture.dataset.locating;
+      this.stillOwner=this.assetId;
+      this.paintView();this.fit();
+    };
+    this.still.src=url;
+  }
   setSource(asset){
     const url=asset?.preview_url||(asset?.preview_status==='preparing'?null:asset?.url)||null;
     this.sourcePreparing=asset?.preview_status==='preparing';this.sourcePreviewFailed=asset?.preview_status==='failed';
+    this.previewPercent=asset?.preview_progress||0;
     if(this.assetId===asset?.id){
       if(this.displayUrl===url)return;
       this.pendingSourceTime=this.pendingSourceTime??this.source.currentTime??0;
       this.pause();this.displayUrl=url;this.sourceFailed=false;
       if(url)this.source.src=url;else this.source.removeAttribute('src');
-      this.source.load();this.paint();return;
+      this.source.load();this.queueStill();this.paint();return;
     }
     this.cancelTrim();
     this.vfr=!!asset?.variable_frame_rate;
@@ -289,9 +333,9 @@ window.StudioVideoPlayer = class StudioVideoPlayer {
     this.selection={start:0,end:null};
     this.clearFrame(false);this.setResult(null);
     if(url)this.source.src=url;else this.source.removeAttribute('src');
-    this.source.load();this.paint();
+    this.source.load();this.queueStill();this.paint();
   }
-  setVisible(visible){this.visible=visible;this.stage.hidden=!visible;if(!visible){this.pause();this.viewKey=null;this.loading.hidden=true;}else{this.fit();this.paintView()}}
+  setVisible(visible){this.visible=visible;this.stage.hidden=!visible;this.queueStill();if(!visible){this.pause();this.viewKey=null;this.loading.hidden=true;}else{this.fit();this.paintView()}}
   setResult(url,offset=0,isClip=false){
     this.resultClip=isClip;
     if(this.resultUrl===url&&this.resultOffset===offset&&!this.resultFailed)return;
@@ -510,6 +554,7 @@ window.StudioVideoPlayer = class StudioVideoPlayer {
     const duration=this.duration();
     const target=Math.max(this.startTime(),Math.min(time,Math.max(this.startTime(),duration-.0001)));
     if(this.source.readyState<1)this.pendingSourceTime=target;else this.source.currentTime=target;
+    this.queueStill();
     this.sync(true);this.paintTransport();
   }
   resultTime(still){
@@ -594,7 +639,7 @@ window.StudioVideoPlayer = class StudioVideoPlayer {
   }
   fit(){
     if(!this.visible)return;
-    const media=this.view==='result'?(this.frame?this.frameResult:this.result):this.source;
+    const media=this.view==='result'?(this.frame?this.frameResult:this.result):this.still.hidden?this.source:this.still;
     const ratio=media===this.result&&this.proxy?.width?this.proxy.width/this.proxy.height:
       (media.videoWidth||media.naturalWidth)/(media.videoHeight||media.naturalHeight)||this.source.videoWidth/this.source.videoHeight;
     if(!Number.isFinite(ratio)||ratio<=0)return;
@@ -608,7 +653,7 @@ window.StudioVideoPlayer = class StudioVideoPlayer {
   paintView(){
     const frame=!!this.frame,compare=this.view==='compare'&&this.canCompare(),enhanced=this.view!=='original';
     const key=[this.visible,frame,this.frame?.time,compare,enhanced,this.slider.value,!!this.resultUrl,this.resultFailed,
-      this.resultClip,this.buffering,!!this.assetId,this.sourcePreparing,this.sourceFailed,this.source.readyState>=2,this.canCompare()].join(':');
+      this.resultClip,this.buffering,!!this.assetId,this.sourcePreparing,this.previewPercent,this.sourceFailed,this.source.readyState>=2,this.canCompare()].join(':');
     if(this.viewKey===key)return;
     this.viewKey=key;
     this.result.hidden=frame||!enhanced||!this.resultUrl||this.resultFailed;
@@ -618,16 +663,17 @@ window.StudioVideoPlayer = class StudioVideoPlayer {
     this.result.style.clipPath=clip;this.frameResult.style.clipPath=clip;
     this.slider.hidden=!compare;this.line.hidden=!compare;this.line.style.left=`${this.slider.value}%`;
     const sourceLabel=document.querySelector('#video-source-label'),resultLabel=document.querySelector('#video-result-label');
-    sourceLabel.hidden=enhanced&&!compare;sourceLabel.textContent=frame?`当前帧 · ${StudioVideoPlayer.formatTime(this.frame.time)}`:'原视频';
+    sourceLabel.hidden=enhanced&&!compare;sourceLabel.textContent=frame?`当前帧 · ${StudioVideoPlayer.formatTime(this.frame.time)}`:this.sourcePreparing?'原片静帧':'原视频';
     resultLabel.hidden=!enhanced;resultLabel.textContent=frame?'单帧增强':this.resultClip?'片段增强':'增强后';
     let loading='';
-    if(this.assetId&&!this.sourceFailed&&this.source.readyState<2&&(!enhanced||!this.resultUrl))loading=this.sourcePreparing?'正在准备 HDR 原片显示预览…':'正在加载视频…';
+    if(this.assetId&&!this.sourceFailed&&this.source.readyState<2&&(!enhanced||!this.resultUrl))
+      loading=this.sourcePreparing?`原片播放预览 ${this.previewPercent}% · 可先拖动定位或开始增强`:'正在加载视频…';
     else if(this.buffering)loading='正在同步视频…';
     else if(enhanced&&(frame||this.resultUrl)&&!this.canCompare()&&!this.resultFailed)loading='正在加载增强预览…';
     this.loading.textContent=loading;this.loading.hidden=!this.visible||!loading;
   }
   paintTransport(){
-    const duration=this.sourceDuration(),time=Math.min(this.pendingSourceTime??this.source.currentTime??0,duration),paused=this.source.paused&&!this.wantPlaying;
+    const duration=this.sourceDuration(),time=Math.min(this.sourceTime()??0,duration),paused=this.source.paused&&!this.wantPlaying;
     const cache=this.transportCache;
     if(cache.duration!==duration||cache.lock!==this.selectionLocked){
       this.timeline.max=String(duration);cache.duration=duration;cache.lock=this.selectionLocked;

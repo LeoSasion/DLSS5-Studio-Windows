@@ -129,12 +129,14 @@ test('a disk pause shows the actionable reason from the worker', async () => {
   assert.equal(context.state.busy, false);
 });
 
-function makePlayer() {
-  const context = vm.createContext({ window: {}, StudioCore, clearTimeout });
+function makePlayer(environment = {}) {
+  const context = vm.createContext({ window: {}, StudioCore, clearTimeout, ...environment });
   vm.runInContext(playerSource, context, { filename: 'app/web/video-player.js' });
   const player = Object.create(context.window.StudioVideoPlayer.prototype);
   Object.assign(player, {
     assetId: 'source', view: 'compare', frame: null, buffering: false,
+    still: { hidden: true, removeAttribute() {} },
+    picture: { dataset: {} },
     source: { paused: true, currentTime: 10, playbackRate: 1 },
     result: { readyState: 2, duration: 12, seeking: false, currentTime: 0, pause() {}, load() {} },
     resultUrl: 'clip-A', resultOffset: 8, resultFailed: false,
@@ -191,6 +193,7 @@ function frameStepper() {
     $:()=>title,StudioVideoPlayer:{formatTime:String},
     videoPlayer: {
       source: { currentTime: 10, paused:true, addEventListener(name,listener){handlers[name]=listener} },
+      sourceTime(){return this.pendingSourceTime??this.source.currentTime},
       result: {addEventListener(){}},fps:30,pause(){this.source.paused=true},sync(){},
       usingResult(){return context.state.view!=='original'},
       sourceTimeline(time){return context.apiRequest(`/api/assets/${context.state.asset.id}/timeline?time=${time}`)},
@@ -508,6 +511,41 @@ test('result summaries describe actual output, encoder fallback and skipped inte
   profile.requested_codec='hevc_nvenc';
   profile.interpolation_note='已保留原始帧率。';
   assert.match(StudioCore.outputSummary({output_profile:profile}),/AV1.*HEVC.*编码失败.*已保留原始帧率/);
+});
+
+test('准备播放时只保留最新的定位请求，换素材或预览就绪后丢弃迟到的静帧',()=>{
+  const requests=[],timers=new Map(),document={hidden:false};
+  let next=0;
+  const player=makePlayer({document,setTimeout(fn){timers.set(++next,fn);return next},clearTimeout:id=>timers.delete(id)});
+  const fire=()=>{assert.equal(timers.size,1);const run=timers.values().next().value;timers.clear();run()};
+  const image={hidden:true,set src(url){requests.push(url)},removeAttribute(){this.cleared=true}};
+  Object.assign(player,{visible:true,sourcePreparing:true,still:image,paintView(){},fit(){}});
+  for(const time of [0,2,7.25]){player.pendingSourceTime=time;player.queueStill()}
+  fire();
+  assert.deepEqual(requests,['/api/assets/source/still?at=7.250000']);
+  player.pendingSourceTime=12;player.queueStill();fire();
+  assert.equal(requests.length,1);
+  image.onload({type:'load'});
+  assert.equal(image.hidden,true);
+  assert.equal(requests[1],'/api/assets/source/still?at=12.000000');
+  image.onload({type:'load'});
+  assert.equal(image.hidden,false);
+  assert.equal(player.picture.dataset.locating,undefined);
+  player.assetId='next';player.pendingSourceTime=0;player.queueStill();
+  assert.match(player.picture.dataset.locating,/00:00\.000/);
+  assert.equal(image.hidden,true);fire();
+  assert.equal(requests[2],'/api/assets/next/still?at=0.000000');
+  player.sourcePreparing=false;player.queueStill();
+  image.onload({type:'load'});
+  assert.equal(image.hidden,true);
+  assert.equal(image.cleared,true);
+  assert.equal(timers.size,0);
+  player.sourcePreparing=true;player.queueStill();fire();
+  image.onerror({type:'error'});
+  assert.equal(image.hidden,true);
+  assert.match(player.picture.dataset.locating,/换个时间点/);
+  player.sourcePreparing=false;player.queueStill();
+  assert.equal(player.picture.dataset.locating,undefined);
 });
 
 test('VFR trimming works on the original PTS grid, including intervals shorter than the average frame',async()=>{

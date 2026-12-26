@@ -1,5 +1,8 @@
 """Build a validated SDR display proxy without modifying the HDR source."""
+import math
+import os
 import shutil
+import subprocess
 import uuid
 from pathlib import Path
 
@@ -15,6 +18,31 @@ class DisplayError(RuntimeError):
 def defer_display(info, profile):
     """Completed append jobs can be compared immediately, one window at a time."""
     return profile.get("checkpoint_mode") == "append" and (info.get("duration") or 0) >= 300
+
+
+def source_still(source, seconds, runner):
+    """One disposable SDR frame while the seekable source proxy is being prepared."""
+    info = nr_video.probe(engine.find_tool("ffprobe"), str(source))
+    fps = max(.001, info["fps"])
+    seek = min(seconds, max(0, info["duration"] - 1 / fps))
+    if not info["vfr"]:
+        # An accurate input seek otherwise advances to the following frame.
+        origin = info["start_time"] - info["format_start_time"]
+        seek = max(0, origin + math.floor((seek - origin + .000001) * fps) / fps - .000001)
+    filters = engine.preview_filters(info, 1280, 720)
+    if info["sample_aspect_ratio"] != "1:1":
+        filters.append("scale=1280:720:force_original_aspect_ratio=decrease:reset_sar=1")
+    # Deeper seeks decode a full GOP. Bound parallelism alongside the proxy encoder.
+    threads = min(8, os.cpu_count() or 2) if seek > 0 else 2
+    command = [engine.find_tool("ffmpeg"), "-nostdin", "-v", "error", "-threads", str(threads),
+               "-filter_threads", "2", "-ss", f"{seek:.6f}", "-i", str(source),
+               "-map", f"0:v:{info['video_ordinal']}", "-an", "-frames:v", "1", "-vf", ",".join(filters),
+               "-c:v", "png", "-threads", "1", "-compression_level", "1", "-pix_fmt", "rgb24",
+               "-f", "image2pipe", "pipe:1"]
+    process = runner.start(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    data, _ = process.communicate(timeout=12)
+    runner.check()
+    return data if process.returncode == 0 and data.startswith(b"\x89PNG\r\n\x1a\n") else None
 
 
 def build_result(source, target, runner, nvenc, progress, info=None):

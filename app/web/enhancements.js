@@ -160,10 +160,10 @@
   });
   async function stepFrame(forward){
     if(state.mode!=='video'||!state.asset||videoPlayer.locked||drawing)return;
-    videoPlayer.pause();const time=videoPlayer.source.currentTime;
+    videoPlayer.pause();const time=videoPlayer.sourceTime();
     const assetId=state.asset.id,jobId=state.output?.id,revision=++stepRevision,epoch=state.epoch;
     const current=()=>revision===stepRevision&&epoch===state.epoch&&inspecting()&&!videoPlayer.locked&&!drawing&&
-      state.asset?.id===assetId&&state.output?.id===jobId&&Math.abs(videoPlayer.source.currentTime-time)<.002;
+      state.asset?.id===assetId&&state.output?.id===jobId&&Math.abs(videoPlayer.sourceTime()-time)<.002;
     try{
       const map=await videoPlayer.sourceTimeline(time);
       if(!current())return;
@@ -323,7 +323,7 @@
         const next=await apiRequest(`/api/assets/${id}/info`);
         if(revision!==previewWatchRevision||state.mode!=='video'||state.asset?.id!==id)return;
         Object.assign(state.asset,next);
-        if(next.preview_status==='preparing')return;
+        if(next.preview_status==='preparing'){videoPlayer.setSourceProgress(next.preview_progress);return}
         videoPlayer.setSource(state.asset);refreshControls();saveSession();
         if(next.preview_status==='failed')showNotice('原片显示预览未能生成，仍可处理并下载增强结果。',true);
         if(next.preview_status!=='preparing')return;

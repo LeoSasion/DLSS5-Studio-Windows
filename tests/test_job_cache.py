@@ -33,7 +33,7 @@ class JobCacheTests(unittest.TestCase):
         values = dict(ROOT=self.root, UPLOADS=self.uploads, OUTPUTS=self.outputs,
                       STATE_FILE=self.root / "studio-state.json", assets={}, jobs={}, runners={},
                       cancellation={}, uploading_ids=set(), shutdown_requested=threading.Event(),
-                      source_preview_queued=set(), source_preview_runners={}, source_preview_cancellation={})
+                      source_preview_queued=set(), source_preview_runners={}, source_preview_cancellation={}, still_runners={})
         self.patches = [patch.object(server, key, value) for key, value in values.items()]
         self.patches += [patch.object(server.GPU, "prepare", return_value=self.selection),
                          patch.object(server.GPU, "identity", return_value=self.identity),
@@ -188,6 +188,49 @@ class JobCacheTests(unittest.TestCase):
             after = server.Settings(**before.model_dump())
             for key in (server.studio_cache.render_keys, server.studio_cache.model_stage_key):
                 self.assertEqual(key(before, item, self.identity), key(after, item, self.identity))
+
+    def test_source_still_is_bounded_and_disposable(self):
+        item = self.upload()
+        url = f"/api/assets/{item['id']}/still"
+        self.assertEqual(self.client.get(url).status_code, 404)
+        item.update(kind="video", preview_status="preparing")
+        for timecode in ("nan", "inf", "-1"):
+            self.assertEqual(self.client.get(url, params={"at": timecode}).status_code, 400)
+        before = set(self.uploads.rglob("*"))
+        def capture(path, seconds, runner):
+            self.assertEqual(path, Path(item["path"]))
+            self.assertEqual(seconds, 17.25)
+            self.assertEqual(server.still_runners, {item["id"]: runner})
+            self.assertEqual(server.source_still(item["id"]).status_code, 204)
+            return b"frame"
+        with patch.object(server.studio_previews, "source_still", side_effect=capture):
+            response = self.client.get(url, params={"at": 17.25})
+            self.assertEqual(response.content, b"frame")
+            self.assertEqual(response.headers["cache-control"], "no-store")
+            self.assertEqual(response.headers["content-type"], "image/png")
+        self.assertFalse(server.still_runners)
+        self.assertEqual(set(self.uploads.rglob("*")), before)
+        with patch.object(server.studio_previews, "source_still", side_effect=OSError):
+            self.assertEqual(self.client.get(url).status_code, 204)
+        self.assertFalse(server.still_runners)
+        self.assertEqual(item["preview_status"], "preparing")
+        item["preview_status"] = "ready"
+        self.assertEqual(self.client.get(url).status_code, 204)
+
+    def test_source_still_only_reads_the_owned_upload(self):
+        item = self.upload()
+        other = self.upload()
+        item.update(kind="video", preview_status="preparing", path=other["path"])
+        with patch.object(server.studio_previews, "source_still") as decode:
+            self.assertEqual(self.client.get(f"/api/assets/{item['id']}/still").status_code, 404)
+            decode.assert_not_called()
+
+    def test_checkpoint_validation_keeps_render_percentage(self):
+        job = {"progress": 45}
+        job.update(server.progress_values('NRINFO {"phase":"checkpoint_hash","bytes":0,"total_bytes":4096}'))
+        self.assertEqual(job["progress"], 45)
+        self.assertEqual(job["checkpoint_total_bytes"], 4096)
+        self.assertEqual(job["phase"], "analyzing")
 
     def test_existing_preview_is_preserved_when_refreshing_media_metadata(self):
         item = self.upload()

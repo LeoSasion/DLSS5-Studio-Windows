@@ -224,7 +224,7 @@
     }
     frame = video.requestVideoFrameCallback(paintFrame);
     playing = true;
-    const cursor = videoPlayer.source.currentTime - meta.origin;
+    const cursor = videoPlayer.sourceTime() - meta.origin;
     seek(meta.status === 'done' && cursor >= 0 && cursor < meta.available - .05 ? cursor : 0);
   };
   $('#live-close').onclick = () => dialog.close();

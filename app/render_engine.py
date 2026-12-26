@@ -126,17 +126,10 @@ BROWSER_PLAYABLE = {("mp4", "h264_nvenc"), ("mp4", "h264_cpu"), ("mp4", "av1_nve
                     ("webm", "av1_nvenc"), ("webm", "av1_svt")}
 
 
-def make_preview(out, runner=None, nvenc=True, progress=None, destination=None, *, playback=False, info=None):
-    """An explicitly SDR H.264 display proxy; the high-precision master is untouched."""
-    ffmpeg = find_tool("ffmpeg")
-    if not ffmpeg:
-        return None
-    prev = str(destination) if destination is not None else os.path.splitext(out)[0] + "_preview.mp4"
-    from nr_video import probe, colour_tags
-    from video_pipeline import sdr_proxy_filter, can_decode_hdr, PREVIEW_NVDEC, PREVIEW_DOWNLOAD
-    if info is None:
-        info = probe(find_tool("ffprobe"), out)
-    width, height = (1280, 720) if playback else (1920, 1080)
+def preview_filters(info, width, height):
+    """Use the same color conversion for a seek still and the full display proxy."""
+    from nr_video import colour_tags
+    from video_pipeline import sdr_proxy_filter
     rgb = info.get("matrix") == "gbr"
     conversion = sdr_proxy_filter(info, rgb_input=rgb, bounds=(width, height))
     if not conversion:
@@ -145,7 +138,20 @@ def make_preview(out, runner=None, nvenc=True, progress=None, destination=None, 
                       f"rin={'full' if info.get('range') == 'pc' else 'limited'}:p=bt709:t=bt709:m=bt709:r=limited,"
                       f"scale='min({width},iw)':'min({height},ih)':force_original_aspect_ratio=decrease:"
                       "force_divisible_by=2:flags=bicubic")
-    filters = [conversion, "format=yuv420p", "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"]
+    return [conversion, "format=yuv420p", "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"]
+
+
+def make_preview(out, runner=None, nvenc=True, progress=None, destination=None, *, playback=False, info=None):
+    """An explicitly SDR H.264 display proxy; the high-precision master is untouched."""
+    ffmpeg = find_tool("ffmpeg")
+    if not ffmpeg:
+        return None
+    prev = str(destination) if destination is not None else os.path.splitext(out)[0] + "_preview.mp4"
+    from nr_video import probe
+    from video_pipeline import can_decode_hdr, PREVIEW_NVDEC, PREVIEW_DOWNLOAD
+    if info is None:
+        info = probe(find_tool("ffprobe"), out)
+    filters = preview_filters(info, 1280, 720) if playback else preview_filters(info, 1920, 1080)
     # The comparison result is always muted. Preserve every frame timestamp.
     strict = ["-xerror"] if playback else []
     audio_map = ["-an"] if playback else ["-map", "0:a:0?"]

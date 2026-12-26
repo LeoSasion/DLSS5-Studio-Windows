@@ -58,7 +58,7 @@ with ThreadPoolExecutor(max_workers=2, thread_name_prefix="studio-startup") as s
     gpu_probe = startup.submit(GpuRuntime, ROOT)
 
     from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
-    from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+    from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
     from fastapi.staticfiles import StaticFiles
     from pydantic import BaseModel, Field, ConfigDict, model_validator
     from PIL import Image, ImageOps, UnidentifiedImageError
@@ -114,6 +114,7 @@ async def lifespan(_api):
         for event in source_preview_cancellation.values():
             event.set()
         owned = list(runners.values()) + list(source_preview_runners.values()) + list(playback_runners.values())
+        owned.extend(still_runners.values())
         owned.extend(sequence_runners.values())
     for group in owned:
         group.cancel()
@@ -149,6 +150,7 @@ uploading_ids = set()
 cache_leases = set()
 transition_pending = threading.Event()
 source_preview_queued, source_preview_runners, source_preview_cancellation = set(), {}, {}
+still_runners = {}
 playback_runners = {}
 result_previews = {}
 preview_futures = {}
@@ -346,7 +348,7 @@ def health():
     states = [j.get("status") for j in jobs.copy().values()]
     return {"app": "dlss-studio", "instance": hashlib.sha256(str(ROOT).lower().encode()).hexdigest(),
             "busy": (transition_pending.is_set() or any(status in ACTIVE for status in states)
-                     or bool(uploading_ids or source_preview_queued or result_previews or sequence_runners or sequence_downloads)),
+                     or bool(uploading_ids or source_preview_queued or still_runners or result_previews or sequence_runners or sequence_downloads)),
             "queued": states.count("queued"), "paused": states.count("paused"),
             "storage_warning": storage_warning}
 
@@ -654,6 +656,42 @@ def asset_info(aid: str):
         return public_asset(assets[aid])
 
 
+@api.get("/api/assets/{aid}/still")
+def source_still(aid: str, at: float = 0):
+    """Serve at most one in-memory positioning frame across all workspaces."""
+    if not math.isfinite(at) or at < 0:
+        raise HTTPException(400, "请输入有效的时间。")
+    headers = {"Cache-Control": "no-store"}
+    with mutex:
+        item = assets.get(aid)
+        if not item or item.get("kind") != "video":
+            raise HTTPException(404, "视频素材已失效。")
+        if still_runners or shutdown_requested.is_set() or item.get("preview_status") != "preparing":
+            return Response(status_code=204, headers=headers)
+        try:
+            path = Path(item["path"])
+            if studio_cache.owned_path(UPLOADS, aid + "/" + path.name) != path or not path.is_file():
+                raise ValueError
+        except ValueError as exc:
+            raise HTTPException(404, "视频素材已失效。") from exc
+        group = ProcessGroup(threading.Event())
+        still_runners[aid] = group
+    try:
+        data = studio_previews.source_still(path, at, group)
+        if data:
+            return Response(data, media_type="image/png", headers=headers)
+    except (OSError, RenderCancelled, subprocess.SubprocessError, ValueError, RuntimeError):
+        # An optional seek snapshot must never interrupt the full proxy or render.
+        logging.debug("Source positioning frame unavailable", exc_info=True)
+    finally:
+        try:
+            group.close()
+        finally:
+            with mutex:
+                still_runners.pop(aid, None)
+    return Response(status_code=204, headers=headers)
+
+
 @api.get("/api/assets/{aid}/preview")
 def source_preview_file(aid: str):
     with mutex:
@@ -701,7 +739,8 @@ def progress_values(line):
                 done, total = max(0, int(value.get("bytes") or 0)), max(0, int(value.get("total_bytes") or 0))
                 amount = f"{done / 1048576:.1f} / {total / 1048576:.1f} MiB" if total else f"{done / 1048576:.1f} MiB"
                 if value["phase"] == "checkpoint_hash":
-                    return {"phase": "analyzing", "progress": None, "message": "正在校验增强片段 · " + amount,
+                    # Keep render progress while verifying individual checkpoint files.
+                    return {"phase": "analyzing", "message": "正在校验增强片段 · " + amount,
                             "checkpoint_bytes_checked": done, "checkpoint_total_bytes": total, "eta": None}
                 return {"phase": "analyzing", "progress": None, "message": "正在校验源视频 · " + amount,
                         "source_bytes_checked": done, "source_total_bytes": total, "eta": None}
@@ -2062,7 +2101,7 @@ def cache_stats():
 def cleanup_scope(request):
     leases = cache_leases | set(runners) | set(playback_runners) | set(sequence_runners) | sequence_downloads
     return studio_cleanup.scope(request, jobs, assets, leases,
-                                uploading_ids | source_preview_queued, time.time())
+                                uploading_ids | source_preview_queued | set(still_runners), time.time())
 
 
 def cleanup_plan(request):
