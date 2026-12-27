@@ -69,6 +69,7 @@
 #layer-controls .check-row:has(input:disabled){color:var(--muted)}
 #layer-ranges{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 24px}
 #layer-ranges span{display:flex;justify-content:space-between}
+#layer-ranges .skin-hint{margin:0 auto 0 6px;font-size:12px;color:var(--muted)}
 #layer-ranges output{color:var(--muted);font-variant-numeric:tabular-nums}
 #layer-ranges label,#layer-controls .layer-selects label,#layer-controls select{margin-bottom:0}
 #layer-ranges input{margin:8px 0 4px;height:5px;display:block;width:100%}

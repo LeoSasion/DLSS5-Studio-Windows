@@ -48,6 +48,8 @@ test('stills distinguish the model controls from the blend and protection contro
   const tip=StudioLayers.tip;
   const [layer]=normalize([{}]);
   assert.match(tip(layer,'skin',false),/自动遮罩已关闭/);
+  assert.match(tip(layer,'skin',true),/全部层/);
+  assert.match(tip(layer,'local_structure'),/70% 至 85%/);
   assert.doesNotMatch(tip(layer,'skin',true),/已关闭/);
   assert.match(tip(layer,'protect_skin'),/按颜色/);
   assert.match(tip(layer,'detail'),/下一层/);

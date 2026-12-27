@@ -33,44 +33,88 @@ def parse_layers(raw: str) -> list[dict]:
     return [Layer.model_validate(row).model_dump() for row in values]
 
 
-def image_recipes():
-    """Measured SDR still-image starting points. Leave output and global switches alone."""
-    def character(key, name, description, *layers):
-        return dict(id=key, category="character", name=name, description=description,
-                    layers=[layer.model_dump() for layer in layers])
+STRUCTURE = "https://www.reddit.com/r/DLSS/comments/1wbni06/favourite_dlss5_settings/"
+DUO = "https://www.reddit.com/r/DLSS/comments/1xbqcjj/dlss5_lecram/"
+THREAD = "https://www.reddit.com/r/DLSS/comments/1y2pfaa/dlss_5_how_do_you_get_the_best_image_quality/"
 
-    # One pass for mild compression is also the first comparable step on grainy photos.
+
+def image_recipes():
+    """Measured still-image settings. Only explicitly labelled SDR recipes opt into auto mask."""
+    def character(key, name, description, *layers, source=None, mask=False, category="character"):
+        item = dict(id=key, category=category, name=name, description=description,
+                    layers=[layer.model_dump() for layer in layers])
+        if source:
+            item["source"], item["url"] = source
+        if mask:
+            item["auto_mask"] = True
+        return item
+
+    # Cleanup happens before NR and does not diminish with the NR blend.
     photo = Layer(detail=.35, color=.1, local_tone=0, local_structure=1.2, skin=0,
                   light_guard=.9, denoise=1)
+    cleanup = Layer(detail=.2, color=.05, local_tone=0, local_structure=1.1, skin=0,
+                    light_guard=.95, denoise=.55)
+    first = Layer(preset=1, detail=.9, color=.3, local_tone=0, local_structure=.85, skin=0,
+                  protect_highlights=.95, light_guard=.8)
+    second = Layer(preset=3, intensity=.8, detail=.3, color=.15, local_tone=.15, local_structure=.75,
+                   skin=0, protect_highlights=1, light_guard=.9, edge_restore=.3)
+    portrait = (
+        first.model_copy(update={"skin": .2, "detail": .65}),
+        second.model_copy(update={"skin": .15, "detail": .35, "edge_restore": .15}),
+        Layer(preset=1, local_structure=.7, local_tone=0, skin=.1, detail=.2, color=.1,
+              protect_skin=.35, protect_highlights=.95, light_guard=.95),
+        second.model_copy(update={"detail": .1, "local_tone": 0.0, "edge_restore": 0.0}),
+        second.model_copy(update={"detail": .05, "local_tone": 0.0, "edge_restore": .15}),
+    )
+    # Keep the final two C passes at zero skin detail. Very low colour blending can
+    # amplify an almost black pixel's existing colour cast as it brightens.
+    late = tuple(layer.model_copy(update={"detail": blend, "color": .8 if i >= 3 else layer.color})
+                 for i, (layer, blend) in enumerate(zip(portrait, (.05, .1, .2, .6, .95), strict=True)))
     return [
-        character("real3d", "写实 3D", "游戏人物与数字人。推理比例从 75% 回到 100%，轻提发丝与衣领。",
-                  Layer(detail=.8, color=.45, local_tone=.25, local_structure=1.35, skin=0,
-                        render_scale=.75, edge_aware=True, protect_skin=.2, protect_highlights=.9, light_guard=.55),
-                  Layer(detail=.4, color=.2, local_tone=.05, local_structure=1.35, skin=0,
-                        protect_skin=.4, protect_highlights=.95, light_guard=.7, edge_restore=.3)),
-        character("cinematic", "CG 光影", "逆光、彩色布光与面部特写。两层都用完整尺寸，重点保留肤色和轮廓光。",
-                  Layer(detail=.8, color=.3, local_tone=.15, local_structure=1.05, skin=0,
+        character("real3d", "写实 3D", "游戏人物与数字人。75% 推理接完整尺寸。两层局部色调归零，轻提发丝和衣领。",
+                  Layer(detail=.8, color=.45, local_tone=0, local_structure=.7, skin=.45,
+                        render_scale=.75, edge_aware=True, protect_skin=.2, protect_highlights=.9, light_guard=.75),
+                  Layer(detail=.4, color=.2, local_tone=0, local_structure=.7, skin=.25,
+                        protect_skin=.4, protect_highlights=.95, light_guard=.9, edge_restore=.4),
+                  source=("r/DLSS · 参考零色调与 70% 结构", STRUCTURE)),
+        character("cinematic", "CG 光影", "逆光和舞台布光。自然接电影，局部结构从 85% 降至 55%，减少明暗偏移。",
+                  Layer(intensity=.8, detail=.85, color=.3, local_tone=.15, local_structure=.85, skin=.5,
                         protect_skin=.35, protect_highlights=.95, light_guard=.9),
-                  Layer(detail=.4, color=.15, local_tone=0, local_structure=1.15, skin=0,
-                        protect_skin=.5, protect_highlights=1, light_guard=1)),
+                  Layer(style=2, intensity=.7, detail=.35, color=.15, local_tone=0, local_structure=.55, skin=.25,
+                        protect_skin=.5, protect_highlights=1, light_guard=1, edge_restore=.35),
+                  source=("r/DLSS · 双风格改调", DUO)),
+        character("acface", "人像保护 A → C", "让发丝和衣料多保留细节，减少面部改动。两层皮肤细节归零，特写请检查眼下纹理。",
+                  first, second, mask=True, source=("r/DLSS · 分色调改调", THREAD)),
         character("compressed3d", "低清 3D", "用于转码或反复缩放的游戏截图。首层降噪 65%，末层轻提轮廓。",
                   Layer(detail=.7, color=.1, local_tone=0, local_structure=1.35, skin=0, render_scale=.75,
                         edge_aware=True, protect_highlights=1, light_guard=.9, denoise=.65),
                   Layer(detail=.2, color=.05, local_tone=0, local_structure=1.1, skin=0, protect_skin=.25,
                         protect_highlights=1, light_guard=.95, edge_restore=.6)),
-        character("softphoto", "轻微失焦", "老照片或镜头偏软。关闭降噪，末层增强轮廓。镜框过硬时降低轮廓增强。",
-                  Layer(detail=.65, color=.25, local_tone=0, local_structure=1.15, skin=0,
-                        render_scale=.75, edge_aware=True, protect_skin=.2, protect_highlights=1, light_guard=.65),
-                  Layer(detail=.35, color=.15, local_tone=0, local_structure=1.25, skin=0,
-                        protect_skin=.35, protect_highlights=1, light_guard=.8, edge_restore=.65)),
+        character("softphoto", "轻微失焦", "照片干净但偏软。两层均不降噪。镜框有白边时，先把末层轮廓增强降至 50%。",
+                  Layer(detail=.65, color=.25, local_tone=0, local_structure=.7, skin=0,
+                        render_scale=.75, edge_aware=True, protect_skin=.2, protect_highlights=1, light_guard=.85),
+                  Layer(detail=.35, color=.15, local_tone=0, local_structure=.7, skin=0,
+                        protect_skin=.35, protect_highlights=1, light_guard=.95, edge_restore=.8)),
         character("grain", "轻度降噪", "实拍或胶片有细颗粒时，先用 60% 降噪。检查眼尾、笑纹和发丝。",
                   photo.model_copy(update={"denoise": .6})),
-        character("jpeg", "压缩照片", "转存照片或小脸合影。单次降噪 100%，减轻色块。皮肤过于平滑可改用轻度降噪。", photo),
-        character("noisy", "高噪实拍", "暗部有密集颗粒时使用。从首层看起，睫毛开始变软就下载前一层。", photo,
-                  Layer(detail=.2, color=.05, local_tone=0, local_structure=1.1, skin=0,
-                        light_guard=.95, denoise=1),
-                  Layer(detail=.1, color=.05, local_tone=0, local_structure=1.1, skin=0, protect_skin=.25,
-                        protect_highlights=.25, light_guard=.95, denoise=1)),
+        character("jpeg", "压缩照片", "转存照片或小脸合影。单次降噪 85%，减轻色块。发丝过软可改用轻度降噪。",
+                  photo.model_copy(update={"denoise": .85})),
+        character("noisy", "高噪实拍", "降噪从 100% 降至 55%。睫毛变软时用第一层，暗部仍有密集颗粒再试暗部重噪。",
+                  photo, cleanup),
+        character("deepnoise", "暗部重噪", "保留原三层强降噪。适合大面积暗部密集颗粒。小脸、胡须和细镜框优先用高噪实拍。",
+                  photo, cleanup.model_copy(update={"denoise": 1.0}),
+                  cleanup.model_copy(update={"detail": .1, "denoise": 1.0, "protect_skin": .25, "protect_highlights": .25})),
+        character("portrait5", "人像五层试调", "A → C → A → C → C，逐层减弱。先对比第 2 层和末层的眉眼、发丝。噪点多时先用高噪实拍。",
+                  *portrait, mask=True, source=("Studio · 参考 A 与 C 混用", THREAD)),
+        character("shade5", "五层后段增强", "适合明暗反差大的数字人。前三层轻处理，后两层加强。放大检查瞳孔和肤色，偏色时试人像保护。",
+                  *late, mask=True, source=("Studio · 参考 A 与 C 混用", THREAD)),
+        character("cinema70", "电影零色调", "单层电影风格，局部结构 70%，皮肤细节 50%。用来对照光影和轮廓。",
+                  Layer(style=2, local_structure=.7, local_tone=0, skin=.5),
+                  category="community", mask=True, source=("r/DLSS · 玩家参数，补 B 与遮罩", STRUCTURE)),
+        character("dualstyle", "自然接电影", "按游戏参数近似，局部色调 80% → 60%，全量融合。脸部过暗可改用 CG 光影。",
+                  Layer(intensity=.8, local_structure=.85, local_tone=.8, skin=.75),
+                  Layer(style=2, intensity=.7, local_structure=.55, local_tone=.6, skin=.8),
+                  category="community", mask=True, source=("r/DLSS · 双风格对照，补 B 与遮罩", DUO)),
         dict(id="portrait", name="人像保真",
              description="写实角色与低清人像。融合从 65% 降至 30%，提高末层肤色保护。放大看睫毛与面颊。",
              layers=[
@@ -108,7 +152,6 @@ def image_recipes():
     ]
 
 
-THREAD = "https://www.reddit.com/r/DLSS/comments/1y2pfaa/dlss_5_how_do_you_get_the_best_image_quality/"
 PLAYER = "https://github.com/2600th/dlss5-video-player/blob/main/docs/USAGE.md"
 CHAIN = "https://github.com/aiplatforms-ru/ComfyUI-DLSS5-Neural-Rendering#inputs-and-video-behavior"
 GUIDE = "https://github.com/CyanKe/dlssnr-filter/commit/0c5721519ec11023e4e921353a733111a4ff9436"

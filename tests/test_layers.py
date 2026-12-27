@@ -59,8 +59,13 @@ class ChainContract(unittest.TestCase):
                 self.assertEqual(s.model_dump()["layers"], item["layers"])
                 self.assertFalse(s.layer_previews)
                 self.assertTrue(all(layer.stability == 0 for layer in s.layers))
-                self.assertGreaterEqual(len(s.layers), 1 if item["id"] in ("jpeg", "grain") else 2)
-                self.assertTrue(all(a.detail > b.detail for a, b in zip(s.layers, s.layers[1:])))
+                if item.get("category") == "community":
+                    self.assertTrue(all(layer.detail == 1 for layer in s.layers))
+                elif item["id"] == "shade5":
+                    self.assertEqual([layer.detail for layer in s.layers], [.05, .1, .2, .6, .95])
+                else:
+                    self.assertGreaterEqual(len(s.layers), 1 if item["id"] in ("jpeg", "grain") else 2)
+                    self.assertTrue(all(a.detail > b.detail for a, b in zip(s.layers, s.layers[1:])))
             library[0]["layers"][0]["detail"] = 0
             self.assertNotEqual(library, server.options()["image_recipes"])
 
@@ -68,9 +73,14 @@ class ChainContract(unittest.TestCase):
         with patch.object(server.GPU, "public", return_value={}):
             library = server.options()["image_recipes"]
         entries = {r["id"]: r["layers"] for r in library if r.get("category") == "character"}
-        self.assertEqual(set(entries), {"real3d", "compressed3d", "cinematic", "softphoto", "grain", "jpeg", "noisy"})
+        self.assertEqual(set(entries), {"real3d", "compressed3d", "cinematic", "softphoto", "grain", "jpeg", "noisy",
+                                        "deepnoise", "acface", "portrait5", "shade5"})
         self.assertEqual(entries["grain"], [{**entries["jpeg"][0], "denoise": .6}])
-        self.assertEqual(entries["noisy"][:1], entries["jpeg"])
+        self.assertEqual(entries["jpeg"][0]["denoise"], .85)
+        self.assertEqual(entries["noisy"][0], {**entries["jpeg"][0], "denoise": 1})
+        self.assertEqual([row["denoise"] for row in entries["noisy"]], [1, .55])
+        self.assertEqual([row["denoise"] for row in entries["deepnoise"]], [1, 1, 1])
+        self.assertEqual(entries["deepnoise"][0], entries["noisy"][0])
         self.assertIsNot(entries["noisy"][0], entries["jpeg"][0])
         image = dict(self.item, kind="image")
         for name, layers in entries.items():
@@ -79,10 +89,34 @@ class ChainContract(unittest.TestCase):
             self.assertEqual(parse_layers(json.dumps(layers)), layers)
             self.assertTrue({"light_guard", "denoise", "edge_restore"}.isdisjoint(settings.model_dump()))
             self.assertEqual(server.Settings.model_validate(settings.model_dump()), settings)
-            if name not in ("compressed3d", "grain", "jpeg", "noisy"):
+            if name not in ("compressed3d", "grain", "jpeg", "noisy", "deepnoise"):
                 self.assertTrue(all(layer.denoise == 0 for layer in settings.layers))
             if name == "real3d":
                 self.assertEqual([layer.render_scale for layer in settings.layers], [.75, 1])
+
+    def test_sdr_community_controls_are_explicit_and_derived_recipes_keep_separate_values(self):
+        from studio_layers import image_recipes
+        rows = {r["id"]: r for r in image_recipes()}
+        self.assertEqual({k for k, r in rows.items() if r.get("auto_mask")},
+                         {"acface", "portrait5", "shade5", "cinema70", "dualstyle"})
+        self.assertFalse(self.settings().auto_mask)
+        self.assertFalse(any("auto_mask" in r for r in recipes()))
+        for key in ("acface", "portrait5", "shade5", "cinema70", "dualstyle", "real3d", "cinematic"):
+            self.assertTrue(rows[key]["url"].startswith("https://www.reddit.com/r/DLSS/"))
+        for k in ("dualstyle", "cinematic"):
+            self.assertEqual([(r["style"], r["intensity"], r["local_structure"]) for r in rows[k]["layers"]],
+                             [(1, .8, .85), (2, .7, .55)])
+        self.assertEqual([r["local_tone"] for r in rows["dualstyle"]["layers"]], [.8, .6])
+        self.assertEqual([r["local_tone"] for r in rows["cinematic"]["layers"]], [.15, 0])
+        self.assertEqual([r["preset"] for r in rows["portrait5"]["layers"]], [1, 3, 1, 3, 3])
+        self.assertEqual([r["detail"] for r in rows["portrait5"]["layers"]], [.65, .35, .2, .1, .05])
+        for i, (orig, late) in enumerate(zip(rows["portrait5"]["layers"], rows["shade5"]["layers"], strict=True)):
+            self.assertEqual(late, {**orig, "detail": [.05, .1, .2, .6, .95][i],
+                                    "color": .8 if i >= 3 else orig["color"]})
+        self.assertEqual([r["skin"] for r in rows["acface"]["layers"]], [0, 0])
+        rows["portrait5"]["layers"][0]["skin"] = 1
+        self.assertEqual(rows["acface"]["layers"][0]["skin"], 0)
+        self.assertEqual(rows["shade5"]["layers"][0]["skin"], .2)
 
     def test_still_filters_are_opt_in_part_of_exact_result_only(self):
         image = dict(self.item, kind="image")

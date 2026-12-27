@@ -448,47 +448,60 @@ def still_layers(page, url, out, report, root):
     expect(page.locator("#layer-recipes [data-recipe=real3d]")).to_be_visible()
     expect(page.locator("#layer-recipes [data-recipe=cel]")).to_be_hidden()
     page.locator("[data-recipe=real3d] button").first.click()
-    expect(page.locator("#layer-light_guard")).to_have_value("0.55")
+    expect(page.locator("#layer-light_guard")).to_have_value("0.75")
+    expect(page.locator("#layer-local_structure")).to_have_value("0.7")
     expect(page.locator("#layer-denoise")).to_have_value("0")
     page.locator("#layer-list button").nth(1).click()
-    expect(page.locator("#layer-edge_restore")).to_have_value("0.3")
+    expect(page.locator("#layer-edge_restore")).to_have_value("0.4")
     page.locator("#layers-library").click()
     page.locator("[data-recipe=grain] button").first.click()
     expect(page.locator("#layer-list button")).to_have_count(1)
     expect(page.locator("#layer-denoise")).to_have_value("0.6")
     page.locator("#layers-library").click()
     page.locator("[data-recipe=jpeg] button").first.click()
-    expect(page.locator("#layer-denoise")).to_have_value("1")
+    expect(page.locator("#layer-denoise")).to_have_value("0.85")
     expect(page.locator("#layer-edge_restore")).to_have_value("0")
     expect(page.locator("#layers-test")).to_have_text("处理并对比")
     page.locator("#layers-library").click()
     page.locator("#layer-recipes summary").click()
     expect(page.locator("#layer-recipes [data-recipe=scenery]")).to_be_visible()
     page.locator("#layers-dialog").screenshot(path=out / "library.png")
-    selected = "noisy" if portrait else "scenery"
-    page.locator(f"[data-recipe={selected}] button").first.click()
-    expect(page.locator("#layer-list button")).to_have_count(3)
+    page.locator("[data-recipe=acface] button").first.click()
+    expect(page.locator("#layer-mask")).to_be_checked()
+    expect(page.locator("#layer-ranges .skin-hint")).to_be_hidden()
+    assert not page.evaluate("settings().auto_mask")
+    page.locator("#layers-library").click()
+    page.locator("[data-recipe=noisy] button").first.click()
+    expect(page.locator("#layer-list button")).to_have_count(2)
+    expect(page.locator("#layer-denoise")).to_have_value("1")
+    expect(page.locator("#layer-ranges .skin-hint")).to_be_visible()
     page.locator("#layer-skin").focus()
     expect(page.locator("#layer-tip")).to_contain_text("自动遮罩已关闭")
     page.locator("#layer-mask").check()
+    expect(page.locator("#layer-ranges .skin-hint")).to_be_hidden()
     expect(page.locator("#layer-tip")).to_contain_text("交给模型")
     assert not page.evaluate("settings().auto_mask")
     page.locator("#layer-mask").uncheck()
     page.locator("#layer-taper").click()
-    expect(page.locator("#layer-detail")).to_have_value("0.5")
+    expect(page.locator("#layer-detail")).to_have_value("0.7")
     page.locator("#layer-taper").click()
-    expect(page.locator("#layer-detail")).to_have_value("0.35" if portrait else "0.45")
+    expect(page.locator("#layer-detail")).to_have_value("0.35")
     if portrait:
         page.locator("#layer-add").click()
-        expect(page.locator("#layer-detail")).to_have_value("0.05")
+        expect(page.locator("#layer-detail")).to_have_value("0.15")
         expect(page.locator("#layer-denoise")).to_have_value("0")
         expect(page.locator("#layer-light_guard")).to_have_value("0.95")
         expect(page.locator("#layer-tip")).to_contain_text("未重复降噪")
         page.locator("#layer-remove").click()
         page.locator("#layer-copy").click()
-        expect(page.locator("#layer-denoise")).to_have_value("1")
+        expect(page.locator("#layer-denoise")).to_have_value("0.55")
         page.locator("#layer-remove").click()
         page.locator("#layer-list button").first.click()
+    page.locator("#layers-library").click()
+    selected = "portrait5" if portrait else "scenery"
+    page.locator(f"[data-recipe={selected}] button").first.click()
+    expect(page.locator("#layer-list button")).to_have_count(5 if portrait else 3)
+    expect(page.locator("#layer-mask")).to_be_checked(checked=bool(portrait))
     page.locator("#layers-dialog").screenshot(path=out / "editor.png")
     recipe = page.evaluate("key=>options.image_recipes.find(i=>i.id===key).layers", selected)
     for repeat in range(2):
@@ -500,8 +513,19 @@ def still_layers(page, url, out, report, root):
         job = page.request.get(url + "/api/jobs/" + jid).json()
         assert job["status"] == "done", job.get("message")
         assert job["settings"]["layers"] == recipe
+        assert job["settings"]["auto_mask"] is bool(portrait)
         assert len(job["layer_previews"]) == len(recipe) - 1
-        assert job["metrics"]["nr_evaluated_frames"] == (0 if repeat else len(recipe))
+        identity = job.get("runtime", {})
+        report.setdefault("attempts", []).append({
+            "evaluated": job["metrics"]["nr_evaluated_frames"],
+            "cache_hit": job.get("cache_hit", False),
+            "cache_safe": job.get("cache_safe", True),
+            "cache_key": job.get("cache_key"),
+            "runtime": identity.get("digest"),
+            "cacheable": identity.get("cacheable", True),
+            "model": identity.get("model", {}).get("digest"),
+        })
+        assert job["metrics"]["nr_evaluated_frames"] == (0 if repeat else len(recipe)), report["attempts"]
         hashes = []
         for path in [*job["layer_previews"], job["download"]]:
             response = page.request.get(url + path)
@@ -531,6 +555,7 @@ def still_layers(page, url, out, report, root):
     page.locator(".lv-strip button").first.click()
     page.locator("#compare-edit").click()
     expect(page.locator("#layer-list button")).to_have_count(1)
+    expect(page.locator("#layer-mask")).to_be_checked(checked=bool(portrait))
     expect(page.locator("#layers-test")).to_have_text("处理并对比")
     expect(page.locator("#layers-test")).to_be_enabled()
     page.keyboard.press("Escape")

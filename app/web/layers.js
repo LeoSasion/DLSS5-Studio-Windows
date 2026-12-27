@@ -63,8 +63,8 @@
     return normalize([{...last,detail,render_scale:1,edge_aware:false,denoise:0,edge_restore:0}])[0];
   }
   function tip(row,key,mask=false){
-    if(key==='skin')return mask?'皮肤细节交给模型处理。要减少脸部改动，可调高肤色保护。'
-      :'自动遮罩已关闭。部分运行库此时不响应皮肤细节，想保留原貌可调肤色保护。';
+    if(key==='skin')return mask?'皮肤区域交给模型识别。先试 50%，放大看眼睑和面颊。遮罩对全部层生效，皮肤细节可逐层调。'
+      :'自动遮罩已关闭，部分运行库会忽略皮肤细节。要试这个滑杆，请勾选下方的自动遮罩。只想减少改动可调高肤色保护。';
     if(row.detail===0)return '融合为 0%，输出与进入此层的画面相同。移除此层可省一次推理。';
     if(key==='detail')return row.denoise||row.edge_restore
       ?'融合大于 0% 时，降噪和轮廓增强仍按各自的强度生效。眼周变软或边缘过硬时，单独调低这两项。'
@@ -78,7 +78,7 @@
     if(key==='color')return '降低色彩融合可减轻肤色偏移，亮度仍会变化。彩色灯光下可先试 15% 至 30%。';
     if(key==='local_tone')return '局部色调影响明暗对比。眉眼发黑、鼻梁发白时，先试 0% 至 30%。';
     if(key==='global_tone')return '全局色调由运行库处理。部分环境下它不会改变输出，可先试局部色调和色彩融合。';
-    if(key==='local_structure')return '调结构时放大检查眉眼、胡须和发丝。出现假纹理时，优先减弱末层。';
+    if(key==='local_structure')return '放大检查眉眼、胡须和发丝。轮廓出现白边时，先把局部结构降到 70% 至 85%，再减弱末层融合。';
     if(key==='render_scale'||key==='edge_aware')return '推理比例只影响本层模型输入。需要保留细线时可在末层使用 100%。';
     if(!key&&row.denoise)return '本层会先降噪。轻度压缩通常只需一层。放大看眼周，睫毛变软时先减弱降噪。';
     if(!key&&row.edge_restore)return '这层会加强已有轮廓。放大看眉眼和镜框，噪点明显时先减弱轮廓增强。';
@@ -153,10 +153,10 @@
     button.onclick=handler;
     return button;
   }
-  function apply(rows,name='',fromEditor=false){
+  function apply(rows,name='',autoMask){
     if(state.busy||state.restoring||state.uploading)return;
     const values=first(rows);
-    if(fromEditor&&state.mode==='image')values.auto_mask=mask.checked;
+    if(state.mode==='image'&&autoMask!==undefined)values.auto_mask=autoMask;
     if(name){
       const error=savePreset(name,{...settings(),...values,motion_vis:false,layers:rows});
       if(error){statusText.textContent=error;nameInput.focus();return}
@@ -179,7 +179,7 @@
     editor.hidden=$('#layer-save').hidden=!edit;
     cost.hidden=true;
     $('#layer-note').textContent=state.mode==='image'&&!edit
-      ?'点「微调」可处理图片并查看每层变化。「套用」保留当前遮罩和输出尺寸。'
+      ?'「微调」可逐层对比。「开遮罩套用」会开启自动遮罩，普通「套用」保留当前遮罩。输出尺寸不变。'
       :'每层接着处理上一层的结果。层数越多，处理时间通常越长。';
     statusText.textContent='';
     $('.layers-body').scrollTop=0;
@@ -206,12 +206,13 @@
       info.append(source);
     }
     const buttons=element('div',null,'layer-actions');
+    const autoMask=sdrStill()&&recipe.auto_mask===true?true:undefined;
     buttons.append(action('微调',()=>{
       draft=normalize(rows);index=0;
-      mask.checked=form.elements.auto_mask.checked;
+      mask.checked=autoMask??form.elements.auto_mask.checked;
       nameInput.value='';nameInput.oninput();showEditor(true);
     }),
-      action('套用',()=>apply(rows)));
+      action(autoMask?'开遮罩套用':'套用',()=>apply(rows,'',autoMask)));
     item.append(info,buttons);
     container.append(item);
   }
@@ -226,17 +227,18 @@
     if(state.mode==='image'&&options.image_recipes?.length){
       const characters=options.image_recipes.filter(r=>r.category==='character');
       if(sdrStill()&&characters.length){
-        library.append(element('h4','写实角色 · SDR 图片 · B 自然'));
+        library.append(element('h4','写实角色 · SDR 图片'));
         for(const recipe of characters)addRecipe(recipe);
       }else if(characters.length){
         library.append(element('p','写实角色配方需要关闭 HDR 输出。','layer-note'));
       }
       const more=element('details');
       more.append(element('summary','其他图片配方'));
-      for(const recipe of options.image_recipes)if(recipe.category!=='character')addRecipe(recipe,more);
+      for(const recipe of options.image_recipes)if(!recipe.category)addRecipe(recipe,more);
       library.append(more);
     }
     library.append(element('h4','社区配方与实验组合'));
+    if(sdrStill())for(const recipe of options.image_recipes||[])if(recipe.category==='community')addRecipe(recipe);
     for(const recipe of options.layer_recipes||[])addRecipe(recipe);
   }
   function layerTitle(layer,i){
@@ -303,6 +305,7 @@
       control.closest('label').hidden=control.disabled=!sdrStill();
     }
     mask.closest('label').hidden=state.mode!=='image';
+    updateSkinHint();
     test.hidden=cost.hidden=state.mode!=='image';
     updateTestLabel();
     test.disabled=$('#start-button').disabled;
@@ -325,6 +328,7 @@
   for(const [key,title,max] of [...ranges,...stillRanges]){
     const label=element('label'),input=element('input');
     const caption=element('span',title);
+    if(key==='skin')caption.append(element('small','遮罩已关','skin-hint'));
     caption.append(element('output'));
     input.type='range';input.min=0;input.max=max;input.step=.05;
     input.id='layer-'+key;input.dataset.field=key;
@@ -367,11 +371,14 @@
   $('#layers-custom').onclick=()=>showEditor(true);
   $('#layers-close').onclick=()=>dialog.close();
   dialog.addEventListener('close',()=>StudioFinish.estimateDraft(null));
-  mask.onchange=()=>explain('skin');
-  $('#layers-apply').onclick=()=>apply(draft,nameInput.value.trim(),true);
+  function updateSkinHint(){
+    $('#layer-ranges .skin-hint').hidden=state.mode!=='image'||mask.checked;
+  }
+  mask.onchange=()=>{updateSkinHint();explain('skin')};
+  $('#layers-apply').onclick=()=>apply(draft,nameInput.value.trim(),mask.checked);
   test.onclick=()=>{
     if(state.mode!=='image'||!draft.length||$('#start-button').disabled)return;
-    if(!apply(draft,nameInput.value.trim(),true))return;
+    if(!apply(draft,nameInput.value.trim(),mask.checked))return;
     inspectRequest=crypto.randomUUID();
     startRender(inspectRequest);
   };

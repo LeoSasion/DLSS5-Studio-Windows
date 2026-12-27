@@ -15,7 +15,23 @@ import sys
 import zlib
 from pathlib import Path
 
-from PIL import Image, ImageCms, ImageOps
+from PIL import Image, ImageChops, ImageCms, ImageOps
+
+
+GRAY_MISMATCH = "图片含有彩色像素，但内嵌的是灰度 ICC 配置。请转换为 sRGB 后重新导入。"
+
+
+def gray_samples(image):
+    """Some exporters expand grayscale to RGB but retain the grayscale ICC."""
+    if image.mode in {"L", "LA"}:
+        return image.getchannel("L")
+    if image.mode not in {"RGB", "RGBA"}:
+        image = image.convert("RGB")
+    gray = image.getchannel("R")
+    for channel in ("G", "B"):
+        if ImageChops.difference(gray, image.getchannel(channel)).getbbox():
+            raise ValueError(GRAY_MISMATCH)
+    return gray
 
 
 def srgb_profile():
@@ -124,7 +140,10 @@ def write_png16(raw_path, output, width, height, profile, transform=None, gray=F
                 rgba.byteswap()
             if transform:
                 rgb = rgba[0::4] if gray else array.array("H", [0]) * (width * rows * 3)
-                if not gray:
+                if gray:
+                    if rgb != rgba[1::4] or rgb != rgba[2::4]:
+                        raise ValueError(GRAY_MISMATCH)
+                else:
                     rgb[0::3], rgb[1::3], rgb[2::3] = rgba[0::4], rgba[1::4], rgba[2::4]
                 mapped = transform.convert(rgb, width, rows, gray)
                 rgba[0::4], rgba[1::4], rgba[2::4] = mapped[0::3], mapped[1::3], mapped[2::3]
@@ -170,14 +189,21 @@ def normalize(path, output, ffmpeg):
         elif original.format == "TIFF":
             bits = original.tag_v2.get(258, (8,))
             depth = max(bits if isinstance(bits, tuple) else (bits,))
+        if profile_in:
+            try:
+                source_profile = ImageCms.ImageCmsProfile(io.BytesIO(profile_in))
+                space = source_profile.profile.xcolor_space.strip()
+            except (OSError, ValueError, ImageCms.PyCMSError) as exc:
+                raise ValueError("图片 ICC 配置无法读取，请重新导出。") from exc
         if depth <= 8:
             image = ImageOps.exif_transpose(original)
             if profile_in:
+                alpha = image.convert("RGBA").getchannel("A")
+                if space == "GRAY":
+                    image = gray_samples(image)
+                elif image.mode not in {"RGB", "CMYK", "LAB"}:
+                    image = image.convert("RGB")
                 try:
-                    source_profile = ImageCms.ImageCmsProfile(io.BytesIO(profile_in))
-                    alpha = image.convert("RGBA").getchannel("A")
-                    if image.mode not in {"RGB", "CMYK", "LAB", "L"}:
-                        image = image.convert("RGB")
                     image = ImageCms.profileToProfile(image, source_profile,
                         ImageCms.ImageCmsProfile(io.BytesIO(profile_out)), outputMode="RGB", renderingIntent=1)
                     image.putalpha(alpha)
@@ -189,11 +215,6 @@ def normalize(path, output, ffmpeg):
             raise ValueError("暂不将浮点 HDR 图片隐式压缩为 SDR，请先导出 16 位 RGB 图片。")
         gray = False
         if profile_in:
-            try:
-                source_profile = ImageCms.ImageCmsProfile(io.BytesIO(profile_in))
-                space = source_profile.profile.xcolor_space.strip()
-            except (OSError, ValueError, ImageCms.PyCMSError) as exc:
-                raise ValueError("图片 ICC 配置无法读取，请重新导出。") from exc
             if space not in {"RGB", "GRAY"}:
                 raise ValueError("高位深图片需使用 RGB 或灰度 ICC 配置，请先转换为 16 位 RGB。")
             gray = space == "GRAY"

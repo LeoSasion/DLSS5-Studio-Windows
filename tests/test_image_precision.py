@@ -31,6 +31,22 @@ def linear_profile():
     return bytes(profile)
 
 
+def gray_profile():
+    # Reuse the linear curve and white point as a single-channel input profile.
+    profile = bytearray(linear_profile())
+    profile[16:20] = b"GRAY"
+    count = struct.unpack_from(">I", profile, 128)[0]
+    tags = []
+    for i in range(count):
+        name, offset, size = struct.unpack_from(">4sII", profile, 132 + 12 * i)
+        if name in {b"wtpt", b"cprt", b"desc", b"rTRC"}:
+            tags.append((b"kTRC" if name == b"rTRC" else name, offset, size))
+    struct.pack_into(">I", profile, 128, len(tags))
+    for i, tag in enumerate(tags):
+        struct.pack_into(">4sII", profile, 132 + 12 * i, *tag)
+    return bytes(profile)
+
+
 class ImagePrecisionTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="dlss-image-precision-")
@@ -101,6 +117,44 @@ class ImagePrecisionTests(unittest.TestCase):
             self.assertLess(abs(pixel[0] - 137), 2)
             self.assertEqual(pixel[3], 111)
         self.assertEqual(metadata["color_space"], "sRGB")
+
+    def test_gray_profile_accepts_neutral_rgb_and_preserves_alpha(self):
+        for mode, pixel in (("L", 64), ("LA", (64, 123)), ("RGB", (64,)*3), ("RGBA", (64, 64, 64, 123))):
+            with self.subTest(mode=mode):
+                source, output = self.root / "input.png", self.root / "output.png"
+                Image.new(mode, (2, 1), pixel).save(source, icc_profile=gray_profile())
+                self.assertTrue(normal.normalize(source, output, self.ffmpeg)["icc_converted"])
+                with Image.open(output) as result:
+                    r, g, b, a = result.getpixel((0, 0))
+                    self.assertEqual(a, 123 if "A" in mode else 255)
+                    self.assertTrue(all(abs(v - 137) < 2 for v in (r, g, b)))
+
+    def test_gray_profile_must_not_discard_color(self):
+        source = self.root / "color.png"
+        image = Image.new("RGB", (2, 1), (64, 64, 64))
+        image.putpixel((1, 0), (64, 64, 65))
+        image.save(source, icc_profile=gray_profile())
+        with self.assertRaisesRegex(ValueError, "彩色像素"):
+            normal.normalize(source, self.root / "output.png", self.ffmpeg)
+
+    @unittest.skipUnless(os.name == "nt", "Windows 16-bit ICM regression")
+    def test_sixteen_bit_neutral_rgba_uses_gray_curve_and_keeps_alpha(self):
+        source = self.png([16384, 16384, 16384, 12345, 32768, 32768, 32768, 45678], 2, 1, gray_profile())
+        output = self.root / "output.png"
+        metadata = normal.normalize(source, output, self.ffmpeg)
+        self.assertTrue(metadata["icc_converted"])
+        self.assertEqual(metadata["bit_depth"], 16)
+        rgba = self.decode(output)
+        self.assertEqual(list(rgba[3::4]), [12345, 45678])
+        # Windows ICM interpolates the gray ramp. Allow for the profile precision.
+        for offset, expected in ((0, 35199), (4, 48192)):
+            self.assertTrue(all(abs(v - expected) < 300 for v in rgba[offset:offset + 3]))
+
+    @unittest.skipUnless(os.name == "nt", "Windows 16-bit ICM regression")
+    def test_gray_profile_checks_low_bytes_before_discarding_channels(self):
+        source = self.png([12345, 12346, 12345, 12000], 1, 1, gray_profile())
+        with self.assertRaisesRegex(ValueError, "彩色像素"):
+            normal.normalize(source, self.root / "output.png", self.ffmpeg)
 
 
 if __name__ == "__main__":
