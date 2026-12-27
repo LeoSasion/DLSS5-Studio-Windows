@@ -8,6 +8,7 @@ struct NrImageLayer {
     NrModelParams model{};
     float detail = 1, colour = 1;
     NrPostSettings post;
+    float lightGuard = 0, denoise = 0, edgeRestore = 0;  // Optional SDR still filters.
 };
 
 // The forwarder latches these values at creation. Post settings are applied on

@@ -1,4 +1,5 @@
 #include "nr_post.h"
+#include "nr_image_detail.h"
 #include "nr_subtitles.h"
 #include <cstdio>
 #include <stdexcept>
@@ -149,9 +150,86 @@ static void TestTemporalMotionAndRejection(){
     Require(delta[4*3]>.1f,"motion compensation follows source feature");
     Near(delta[4*2],0,1e-6f,"motion compensation does not leave source ghost");
 }
+static void TestImageDetail() {
+    using NrImageDetail::Pass;
+    NrPostSettings s;
+    for (int size : {1, 2, 7, 17}) {
+        std::vector<float> input(size*size*4, .25f), flat = input;
+        for (size_t i=0; i<input.size(); i+=4) {
+            flat[i] += .05f;
+            flat[i+2] -= .1f;
+        }
+        auto output = flat;
+        NrImageDetail::Filter<Pass::LightGuard>(input, output, size, size, 0, s);
+        Require(output == flat, "disabled light guard is exact");
+        NrImageDetail::Filter<Pass::LightGuard>(input, output, size, size, 1, s);
+        for (size_t i=0; i<input.size(); ++i)
+            Near(output[i], input[i], 1e-6f, "constant lighting shift removed");
+        const int center = size*size/2*4;
+        output = input;
+        output[center] += .02f;
+        NrImageDetail::Filter<Pass::LightGuard>(input, output, size, size, 1, s);
+        if (size>=7) Require(output[center] > .265f, "isolated texture retained");
+        for (size_t i=0; i<input.size(); ++i)
+            if (i!=center) Near(output[i], input[i], 0, "no spill onto unchanged data");
+    }
+    constexpr int w=18, h=19;
+    std::vector<float> noisy(w*h*4, .5f);
+    for (int y=0; y<h; ++y) for (int x=0; x<w; ++x) {
+        const int i=(y*w+x)*4;
+        for (int c=0;c<3;++c) noisy[i+c] = (x<w/2?.2f:.8f) + ((x+y)%2?.01f:-.01f);
+    }
+    auto a=noisy, b=noisy;
+    Require(NrImageDetail::NoiseLevel(a, w, h) > .012f, "detect grain");
+    for (int i=0; i<w*h; ++i)
+        for (int c=0; c<3; ++c) b[i*4+c] = i%w<w/2 ? .2f : .8f;
+    Near(NrImageDetail::NoiseLevel(b, w, h), 0, 0, "do not classify a straight edge as grain");
+    b=noisy;
+    NrImageDetail::Filter<Pass::Denoise>(a, a, w, h, 0, s);
+    Require(a==noisy, "disabled denoise is exact");
+    NrImageDetail::Filter<Pass::Denoise>(a, a, w, h, 1, s);
+    NrImageDetail::Filter<Pass::Denoise>(noisy, b, w, h, 1, s);
+    Require(a==b, "in-place filtering does not feed back across rows");
+    for (int i=0; i<w*h; ++i) {
+        Near(a[4*i+3], noisy[4*i+3], 0, "filter alpha passthrough");
+        Near(a[4*i], i%w<w/2?.2f:.8f, .008f, "reduce noise up to the edge");
+    }
+    s.protect={0,0,1,1};
+    a=noisy;
+    NrImageDetail::Filter<Pass::Denoise>(a, a, w, h, 1, s);
+    Require(a==noisy, "protect region takes precedence over denoising");
+    s.protect={};
+    std::fill(a.begin(),a.end(),0.f);
+    a[0]=a[1]=a[2]=a[3]=1;
+    Near(NrImageDetail::NoiseLevel(a, w, h), 0, 0, "ignore transparent blocks");
+    b=a;
+    NrImageDetail::Filter<Pass::Denoise>(a, a, w, h, 1, s);
+    Require(std::fabs(a[0]-1)<1e-6f && a[4]==0, "ignore transparent neighbors");
+    NrImageDetail::Filter<Pass::Edges>(b, b, w, h, 1, s);
+    Require(b[0]==1 && b[4]==0, "no outlines from transparent pixels");
+    const float ramp[] = {.1f,.1f,.1f,.17f,.35f,.6f,.8f,.8f,.8f};
+    constexpr int width = 9;
+    for (int i=0;i<w*h;++i) {
+        a[4*i]=a[4*i+1]=ramp[i%width];
+        a[4*i+2]=ramp[i%width]/2;
+        a[4*i+3]=.5f;
+    }
+    b=a;
+    NrImageDetail::Filter<Pass::Edges>(a,b,width,h*2,1,s);
+    Require(b[3*4]<a[3*4] && b[5*4]>a[5*4], "increase contrast on a soft transition");
+    for (int i=0;i<w*h;++i) {
+        Require(b[4*i]>=.1f && b[4*i]<=.8f, "do not overshoot");
+        Near(b[4*i+2]*2,b[4*i],1e-6f,"preserve chromaticity");
+        Near(b[4*i+3],.5f,0,"edge alpha passthrough");
+    }
+    s.protect={0,0,1,1};
+    b=a;
+    NrImageDetail::Filter<Pass::Edges>(a,b,width,h*2,1,s);
+    Require(b==a,"edges respect the protection rectangle");
+}
 int main(){
     try{TestTransferReference();TestPrecisionAndIdentity();TestProtection();TestTemporalMotionAndRejection();
-        TestGuidedReconstruction();TestCaptionMask();}
+        TestGuidedReconstruction();TestCaptionMask();TestImageDetail();}
     catch(const std::exception& e){std::fprintf(stderr,"FAIL: %s\n",e.what());return 1;}
     std::printf("PASS: %d numerical checks (HDR reference, precision, texture, alpha, protection, temporal motion)\n",checks);
     return 0;

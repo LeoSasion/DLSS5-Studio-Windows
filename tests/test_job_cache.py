@@ -69,16 +69,20 @@ class JobCacheTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return server.jobs[response.json()["id"]]
 
-    def render_image(self, job, expected_stage=False):
-        event = server.cancellation[job["id"]]
+    def render_image(self, job, *, fallback=False):
         calls = []
         def start(command, **kwargs):
             calls.append(command)
             folder = Path(command[command.index("--out") + 1])
             def wait():
                 Image.new("RGB", (160, 120), "green").save(folder / "source_nr.png")
+                if fallback:
+                    stage = folder / "nr-cache" / "source.nrstage"
+                    stage.parent.mkdir(exist_ok=True)
+                    stage.write_bytes(b"degraded")
                 return 0
-            return SimpleNamespace(stdout=io.StringIO("done\n"), wait=wait)
+            log = "DLSS pass refused (test); finishing the rest bilinear\n" + "progress\n"*65 if fallback else ""
+            return SimpleNamespace(stdout=io.StringIO(log + "done\n"), wait=wait)
         group = SimpleNamespace(start=start, check=lambda: None, close=Mock())
         with patch.object(server, "ProcessGroup", return_value=group):
             server.run_queued(job["id"])
@@ -124,6 +128,24 @@ class JobCacheTests(unittest.TestCase):
         changed = a.model_copy(update={"intensity": .5})
         self.assertNotEqual(studio_cache.model_stage_key(a, item, self.identity),
                             studio_cache.model_stage_key(changed, item, self.identity))
+
+    def test_sr_fallback_warns_and_never_supplies_a_cached_result_or_stage(self):
+        item = self.upload()
+        first = self.submit(item)
+        self.render_image(first, fallback=True)
+        self.assertNotIn("bilinear", first["log"])  # warning has scrolled out
+        self.assertTrue(first["sr_fallback"])
+        self.assertIn("双线性插值", first["message"])
+        self.assertTrue(Path(first["result_path"]).is_file())
+        self.assertFalse(first["cache_safe"])
+        self.assertFalse(list(self.outputs.rglob("*.nrstage")))
+        self.assertIsNone(server.completed_match(first["cache_key"]))
+        self.assertIsNone(server.image_stage_match(first["nr_key"]))
+        self.assertEqual(server.cache_stats()["reusable_results"], 0)
+        second = self.submit(item, request_id="retry")
+        self.assertEqual(len(self.render_image(second)), 1)
+        self.assertFalse(second.get("sr_fallback"))
+        self.assertIs(server.completed_match(first["cache_key"]), second)
 
     def test_new_exact_job_has_private_result_and_old_cleanup_is_safe(self):
         item = self.upload(); first = self.submit(item)

@@ -10,6 +10,31 @@ const read = name => fs.readFileSync(path.join(web, name), 'utf8');
 const StudioLayers = require(path.join(web,'layers.js'));
 const {normalize,first,equal,summary,fromControls} = StudioLayers;
 
+test('adding to a filtered SDR stack preserves light and never repeats sharpening or cleanup',()=>{
+  const {appendLayer}=StudioLayers;
+  const rows=normalize([{detail:.7,denoise:.65},{detail:.2,preset:1,light_guard:.95,protect_skin:.25,edge_restore:.6}]);
+  const original=JSON.stringify(rows);
+  for(const d of [.15,.10,.05]){
+    const next=appendLayer(rows,true);
+    assert.equal(next.detail,d);
+    assert.equal(next.light_guard,.95);
+    assert.equal(next.protect_skin,.25);
+    assert.equal(next.preset,1);
+    assert.equal(next.render_scale,1);
+    assert.equal(next.edge_restore,undefined);
+    assert.equal(next.denoise,undefined);
+    rows.push(next);
+  }
+  assert.equal(appendLayer(rows,true),null);
+  assert.equal(JSON.stringify(rows.slice(0,2)),original);
+  const high=normalize([{denoise:1,detail:.35},{denoise:1,detail:.2},{denoise:1,detail:.1}]);
+  assert.equal(appendLayer(high,true).detail,.05);
+  assert.equal(appendLayer(high.slice(0,1),true).detail,.2);
+  assert.deepEqual(appendLayer(high,false),normalize([{}])[0]);
+  assert.deepEqual(appendLayer(normalize([{detail:.35}]),true),normalize([{}])[0]);
+  assert.match(StudioLayers.tip(high[0],'detail'),/各自的强度/);
+});
+
 test('the still-image taper has one decreasing control value per layer',()=>{
   for(let n=2;n<=5;n++){
     const amounts=StudioLayers.tapers[n];
@@ -82,6 +107,24 @@ test('history dirtiness compares later layers and distinguishes single-layer req
   output.settings={};
   assert.equal(context.resultDirty({layers:[rows[0]]}),true);
   assert.equal(context.resultDirty({}),false);
+});
+
+test('still filters are layer-only and have symmetric comparisons even when absent',()=>{
+  const base=normalize([{preset:1},{preset:2}]);
+  for(const key of ['light_guard','denoise','edge_restore']){
+    const rows=normalize([{preset:1,[key]:.6},{preset:2,[key]:1.8}]);
+    assert.equal(rows[1][key],1);
+    assert.equal(equal(rows,base),false);
+    assert.equal(equal(base,rows),false);
+    assert.equal(equal(base,rows,true),true);
+    assert.deepEqual(normalize(rows,false),base);
+    assert.deepEqual(normalize([{}, {[key]:-1}]),normalize([{},{}]));
+    assert.deepEqual(normalize([{}, {[key]:0}]),normalize([{},{}]));
+    assert.deepEqual(first(rows),first(base));
+    assert.equal(fromControls(first(rows),rows[0])[key],.6);
+    assert.match(StudioLayers.tip({...rows[0],detail:0},key),/相同/);
+    assert.notEqual(StudioLayers.tip(rows[0],key),StudioLayers.tip(rows[0],'preset'));
+  }
 });
 
 test('frame capture submits every layer but drops video options', async () => {

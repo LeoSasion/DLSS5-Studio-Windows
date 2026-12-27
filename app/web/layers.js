@@ -8,13 +8,16 @@
     ['color','色彩融合',1,1],['protect_skin','肤色保护',1,0],
     ['protect_highlights','高光保护',1,0],['stability','时序稳定',1,0]
   ];
+  const stillRanges=[['light_guard','保留光影',1],['denoise','低清降噪',1],['edge_restore','轮廓增强',1]];
+  const stillKeys=new Set(stillRanges.map(([key])=>key));
+  const hasFilters=row=>stillRanges.some(([key])=>row[key]>0);
   const maxLayers=5;
   // These are starting values, not a linear equivalence to a single 100% pass.
   const tapers={2:[.7,.3],3:[.5,.3,.2],4:[.4,.3,.2,.1],5:[.35,.25,.2,.15,.05]};
   const model=layer=>'ABC'[layer.preset-1];
   const percent=n=>Math.round(n*100)+'%';
   const summary=layers=>layers.length+' 层 · '+layers.map(model).join(' → ');
-  function normalize(rows){
+  function normalize(rows,allowStill=true){
     if(!Array.isArray(rows)||rows.length>maxLayers||rows.some(v=>!v||typeof v!=='object'))return [];
     return rows.map(v=>{
       const row={
@@ -26,39 +29,64 @@
       for(const [key,,max,initial] of ranges){
         row[key]=Number.isFinite(v[key])?Math.max(0,Math.min(max,v[key])):initial;
       }
+      if(allowStill)for(const [key,,max] of stillRanges){
+        if(Number.isFinite(v[key])&&v[key]>0)row[key]=Math.min(max,v[key]);
+      }
       return row;
     });
   }
   function first(rows){
-    const {preset,style,...parameters}=rows[0];
+    const {preset,style,light_guard,denoise,edge_restore,...parameters}=rows[0];
     return {...parameters,style:styles[style]};
   }
   function equal(a=[],b=[],video=false){
-    return a.length===b.length&&a.every((row,i)=>Object.keys(row).every(key=>{
-      if(key==='stability'&&!video||key==='edge_aware'&&row.render_scale===1)return true;
-      return row[key]===b[i]?.[key];
-    }));
+    return a.length===b.length&&a.every((row,i)=>{
+      const other=b[i];
+      if(!video&&stillRanges.some(([key])=>(row[key]||0)!==(other?.[key]||0)))return false;
+      return Object.keys(row).every(key=>{
+        if(key==='stability'&&!video||key==='edge_aware'&&row.render_scale===1)return true;
+        return stillKeys.has(key)||row[key]===other?.[key];
+      });
+    });
   }
   function fromControls(values,base={}){
     return normalize([{...base,...values,preset:base.preset,style:styles.indexOf(values.style)}])[0];
   }
+  // A small NR blend does not attenuate either spatial filter. Only an
+  // explicit copy should repeat them. Keep the preceding layers intact.
+  function appendLayer(rows,sdr){
+    if(rows.length>=maxLayers)return null;
+    if(!sdr||!rows.some(hasFilters))return normalize([{}])[0];
+    const last=rows.at(-1);
+    const cap=[.20,.15,.10,.05][rows.length-1];
+    const detail=Math.min(cap,Math.max(.05,(Math.round(last.detail*20)-1)/20));
+    return normalize([{...last,detail,render_scale:1,edge_aware:false,denoise:0,edge_restore:0}])[0];
+  }
   function tip(row,key,mask=false){
     if(key==='skin')return mask?'皮肤细节交给模型处理。要减少脸部改动，可调高肤色保护。'
       :'自动遮罩已关闭。部分运行库此时不响应皮肤细节，想保留原貌可调肤色保护。';
-    if(key==='detail'||row.detail===0)return row.detail===0?'融合为 0%，输出与进入此层的画面相同。移除此层可省一次推理。'
+    if(row.detail===0)return '融合为 0%，输出与进入此层的画面相同。移除此层可省一次推理。';
+    if(key==='detail')return row.denoise||row.edge_restore
+      ?'融合大于 0% 时，降噪和轮廓增强仍按各自的强度生效。眼周变软或边缘过硬时，单独调低这两项。'
       :'效果融合决定本层传给下一层的改动量。叠加过重时，先把末层降到 20% 至 35%。';
     if(key==='intensity')return '增强强度传给模型，部分运行库在 100% 以上变化很小。要减弱成图，优先调效果融合。';
     if(key==='protect_skin')return '肤色保护按颜色减弱本层效果，也可能保护木色、橙色衣物。不能精确识别人脸。';
     if(key==='protect_highlights')return '强光、白云或积雪发灰时，可提高每层的高光保护。末层不能恢复前面已丢失的层次。';
-    if(key==='color')return '降低色彩融合可保留进入此层的颜色，亮度仍会变化。平涂角色可先试 10% 至 20%。';
-    if(key==='local_tone')return '局部色调影响明暗对比。眉眼发黑、屋檐发白时，先试 0% 至 30%。';
+    if(key==='denoise')return '在模型推理前降噪。轻度压缩只开首层，噪点密集再开第二层。融合大于 0% 时，降噪强度独立调节。';
+    if(key==='edge_restore')return '在本层完成后加强已有轮廓。轻微失焦先调末层，放大看镜框和睫毛。不能还原已经丢失的五官。';
+    if(key==='light_guard')return '减少模型对原有明暗和颜色的改动。逆光或有色轮廓光可先试 75% 至 90%，细节偏弱时调低。';
+    if(key==='color')return '降低色彩融合可减轻肤色偏移，亮度仍会变化。彩色灯光下可先试 15% 至 30%。';
+    if(key==='local_tone')return '局部色调影响明暗对比。眉眼发黑、鼻梁发白时，先试 0% 至 30%。';
     if(key==='global_tone')return '全局色调由运行库处理。部分环境下它不会改变输出，可先试局部色调和色彩融合。';
-    if(key==='local_structure')return '调结构时放大检查眉眼、线稿和瓦片。出现假纹理时，优先减弱末层。';
+    if(key==='local_structure')return '调结构时放大检查眉眼、胡须和发丝。出现假纹理时，优先减弱末层。';
     if(key==='render_scale'||key==='edge_aware')return '推理比例只影响本层模型输入。需要保留细线时可在末层使用 100%。';
+    if(!key&&row.denoise)return '本层会先降噪。轻度压缩通常只需一层。放大看眼周，睫毛变软时先减弱降噪。';
+    if(!key&&row.edge_restore)return '这层会加强已有轮廓。放大看眉眼和镜框，噪点明显时先减弱轮廓增强。';
+    if(!key&&row.light_guard)return '这层会保留原有光影。放大检查眼周、肤色和发丝，再决定是否继续叠加。';
     return '模型是向运行库提交的偏好。部分环境下 B 与 C 输出相同。';
   }
   if(typeof module!=='undefined'&&module.exports){
-    module.exports={normalize,first,equal,summary,fromControls,tip,tapers};
+    module.exports={normalize,first,equal,summary,fromControls,appendLayer,tip,tapers};
     return;
   }
   const dialog=$('#layers-dialog'),open=$('#open-layers'),library=$('#layer-recipes');
@@ -66,9 +94,11 @@
   const statusText=$('#layers-status'),test=$('#layers-test'),cost=$('#layers-cost');
   const inspect=$('#inspect-result'),comparison=$('#layer-comparison');
   const taper=$('#layer-taper'),mask=$('#layer-mask');
+  const add=$('#layer-add');
   let draft=[],index=0,inspectRequest=null,undoBlend=null;
+  const sdrStill=()=>state.mode==='image'&&!form.elements.hdr.checked;
   function read(values){
-    const rows=normalize(state.layers);
+    const rows=normalize(state.layers,sdrStill());
     // The image view hides the video controls, but the recipe must survive mode switches.
     rows[0]=fromControls({...values,stability:Number(form.elements.stability.value)},rows[0]);
     return rows;
@@ -149,20 +179,23 @@
     editor.hidden=$('#layer-save').hidden=!edit;
     cost.hidden=true;
     $('#layer-note').textContent=state.mode==='image'&&!edit
-      ?'点「微调」可处理图片并对比每一层。套用只改各层参数，保留当前遮罩和输出尺寸。'
+      ?'点「微调」可处理图片并查看每层变化。「套用」保留当前遮罩和输出尺寸。'
       :'每层接着处理上一层的结果。层数越多，处理时间通常越长。';
     statusText.textContent='';
     $('.layers-body').scrollTop=0;
     if(edit)selectLayer(index);
     else StudioFinish.estimateDraft(null);
   }
-  function addRecipe(recipe){
-    const rows=normalize(recipe.layers);
+  function addRecipe(recipe,container=library){
+    const rows=normalize(recipe.layers,sdrStill());
     if(!rows.length)return;
     const item=element('article'),info=element('div');
     item.dataset.recipe=recipe.id;
     const heading=element('h3',recipe.name);
-    heading.append(element('span',summary(rows)));
+    const caption=recipe.category==='character'
+      ?rows.length+' 层 · 融合 '+rows.map(row=>percent(row.detail)).join(' → '):summary(rows);
+    heading.append(element('span',caption));
+    heading.title=summary(rows);
     info.append(heading);
     if(recipe.description)info.append(element('p',recipe.description));
     if(recipe.source){
@@ -180,18 +213,28 @@
     }),
       action('套用',()=>apply(rows)));
     item.append(info,buttons);
-    library.append(item);
+    container.append(item);
   }
   function populateLibrary(){
     library.replaceChildren();
-    const personal=userPresets.filter(p=>p.settings.layers?.length);
+    const personal=userPresets.filter(p=>p.settings.layers?.length&&
+      (sdrStill()||!p.settings.layers.some(hasFilters)));
     if(personal.length){
       library.append(element('h4','我的设置 · 仅套用各层参数'));
       for(const p of personal)addRecipe({...p,layers:p.settings.layers});
     }
     if(state.mode==='image'&&options.image_recipes?.length){
-      library.append(element('h4','图片实测 · 角色与景观'));
-      for(const recipe of options.image_recipes)addRecipe(recipe);
+      const characters=options.image_recipes.filter(r=>r.category==='character');
+      if(sdrStill()&&characters.length){
+        library.append(element('h4','写实角色 · SDR 图片 · B 自然'));
+        for(const recipe of characters)addRecipe(recipe);
+      }else if(characters.length){
+        library.append(element('p','写实角色配方需要关闭 HDR 输出。','layer-note'));
+      }
+      const more=element('details');
+      more.append(element('summary','其他图片配方'));
+      for(const recipe of options.image_recipes)if(recipe.category!=='character')addRecipe(recipe,more);
+      library.append(more);
     }
     library.append(element('h4','社区配方与实验组合'));
     for(const recipe of options.layer_recipes||[])addRecipe(recipe);
@@ -204,6 +247,7 @@
   }
   function explain(key){
     const layer=draft[index];
+    add.title=sdrStill()&&draft.some(hasFilters)?'沿用末层的模型和光影设置，降低融合，关闭新层的降噪与轮廓增强。':'添加默认参数的一层';
     $('#layer-edge').disabled=layer.render_scale===1||(state.mode==='image'&&form.elements.hdr.checked);
     const text=tip(layer,key,mask.checked);
     if($('#layer-tip').textContent!==text)$('#layer-tip').textContent=text;
@@ -251,16 +295,22 @@
     $('#layer-up').disabled=i===0;
     $('#layer-down').disabled=i===draft.length-1;
     $('#layer-remove').disabled=draft.length===1;
-    $('#layer-copy').disabled=$('#layer-add').disabled=draft.length>=maxLayers;
+    $('#layer-copy').disabled=add.disabled=draft.length>=maxLayers;
     updateTaper();
     $('#layer-stability').closest('label').hidden=state.mode!=='video';
+    for(const [key] of stillRanges){
+      const control=$('#layer-'+key);
+      control.closest('label').hidden=control.disabled=!sdrStill();
+    }
     mask.closest('label').hidden=state.mode!=='image';
-    test.hidden=cost.hidden=state.mode!=='image'||draft.length<2;
+    test.hidden=cost.hidden=state.mode!=='image';
+    updateTestLabel();
     test.disabled=$('#start-button').disabled;
-    cost.textContent=!state.asset?'请先选择图片，再处理并逐层对比。':test.disabled?'当前无法处理，请先检查工作台状态。':
+    cost.textContent=!state.asset?'请先选择图片，再处理并对比。':test.disabled?'当前无法处理，请先检查工作台状态。':
+      draft.length===1?'处理后可与原图、同一张图的其他结果对比。':
       '逐层对比会保留 '+(draft.length-1)+' 张中间 PNG'+(sizeKey().startsWith('原始')?'':'，调整尺寸时再加 1 张')+'。常规处理只保存最终图。';
     for(const input of $$('#layer-controls [data-field]')){
-      const value=row[input.dataset.field];
+      const value=row[input.dataset.field]??0;
       if(input.type==='checkbox')input.checked=value;
       else input.value=value;
       if(input.type==='range')paint(input);
@@ -272,7 +322,7 @@
     paintRanges(input);
     input.closest('label').querySelector('output').value=percent(input.value);
   }
-  for(const [key,title,max] of ranges){
+  for(const [key,title,max] of [...ranges,...stillRanges]){
     const label=element('label'),input=element('input');
     const caption=element('span',title);
     caption.append(element('output'));
@@ -306,7 +356,13 @@
   $('#layer-down').onclick=()=>move(1);
   $('#layer-remove').onclick=()=>{draft.splice(index,1);selectLayer(Math.min(index,draft.length-1))};
   $('#layer-copy').onclick=()=>{draft.splice(index+1,0,{...draft[index]});selectLayer(index+1)};
-  $('#layer-add').onclick=()=>{draft.push(normalize([{}])[0]);selectLayer(draft.length-1)};
+  add.onclick=()=>{
+    const next=appendLayer(draft,sdrStill());
+    if(!next)return;
+    draft.push(next);
+    selectLayer(draft.length-1);
+    if(sdrStill()&&draft.some(hasFilters))$('#layer-tip').textContent='新层融合 '+percent(next.detail)+'，未重复降噪或轮廓增强。要沿用全部参数，请用“复制”。';
+  };
   $('#layers-library').onclick=()=>showEditor(false);
   $('#layers-custom').onclick=()=>showEditor(true);
   $('#layers-close').onclick=()=>dialog.close();
@@ -314,28 +370,31 @@
   mask.onchange=()=>explain('skin');
   $('#layers-apply').onclick=()=>apply(draft,nameInput.value.trim(),true);
   test.onclick=()=>{
-    if(state.mode!=='image'||draft.length<2||$('#start-button').disabled)return;
+    if(state.mode!=='image'||!draft.length||$('#start-button').disabled)return;
     if(!apply(draft,nameInput.value.trim(),true))return;
     inspectRequest=crypto.randomUUID();
     startRender(inspectRequest);
   };
+  function updateTestLabel(){
+    test.textContent=(nameInput.value.trim()?'保存并':'处理并')+(draft.length>1?'逐层对比':'对比');
+  }
   nameInput.oninput=()=>{
     const save=!!nameInput.value.trim();
     statusText.textContent='';
     $('#layers-apply').textContent=save?'保存并应用':'应用配方';
-    test.textContent=save?'保存并逐层对比':'处理并逐层对比';
+    updateTestLabel();
   };
   $('#layers-reset').onclick=()=>{
     state.layers=[];
     settingsChanged({type:'change'});
     dialog.close();
-    showNotice('已恢复普通单层，保留了首层参数。');
+    showNotice('已恢复普通单层，保留首层通用参数。');
   };
   function edit(rows,autoMask=form.elements.auto_mask.checked){
     const current=settings();
     mask.checked=autoMask;
     index=rows?rows.length-1:0;
-    draft=rows||current.layers||[fromControls({...current,stability:Number(form.elements.stability.value)})];
+    draft=rows?normalize(rows,sdrStill()):current.layers||[fromControls({...current,stability:Number(form.elements.stability.value)})];
     nameInput.value='';nameInput.oninput();
     $('#layers-reset').hidden=!state.layers.length;
     populateLibrary();
@@ -344,24 +403,35 @@
   }
   open.onclick=()=>edit();
 
-  // Keep the main preview, download, clipboard and unsaved controls on the final result.
-  const fineTune=$('#compare-edit');
+  // The intermediate PNG has its own link. The main download always stays on the final result.
+  const fineTune=$('#compare-edit'),downloadStep=$('#compare-download');
   let revision=0,selected;
   const viewer=new LayerViewer($('#layer-viewer'),(a,b)=>{
     selected=b;
+    downloadStep.hidden=!b.prefix;
+    if(b.prefix){
+      const name=state.asset.name.replace(/\.[^.]+$/,'').slice(0,100);
+      downloadStep.download=name+'-DLSS-'+b.rows.length+'.png';
+      downloadStep.href=b.url;
+      downloadStep.textContent='下载第 '+b.rows.length+' 层';
+    }else downloadStep.removeAttribute('href');
     fineTune.hidden=!b.rows?.length;
+    fineTune.textContent=b.prefix?'微调前 '+b.rows.length+' 层':'微调右侧配方';
     $('#compare-detail').textContent=b.detail+(b.rows?.length?' · 遮罩'+(b.mask?'开':'关'):'');
   });
   function describe(rows){
     const row=rows.at(-1);
     return layerTitle(row,rows.length-1)+' · '+layerDetail(row)+' · 强度 '+percent(row.intensity)
-      +' · 局部色调 '+percent(row.local_tone)+' · 色彩融合 '+percent(row.color);
+      +' · 局部色调 '+percent(row.local_tone)+' · 色彩融合 '+percent(row.color)
+      +(row.light_guard?' · 保留光影 '+percent(row.light_guard):'')
+      +(row.denoise?' · 降噪 '+percent(row.denoise):'')
+      +(row.edge_restore?' · 轮廓 '+percent(row.edge_restore):'');
   }
   function resultItem(job,recent=false){
     const rows=normalize(job.settings?.layers);
     const info=rows.length?summary(rows):'单层 · '+(job.settings?.style||'默认');
     const time=new Date(job.created_at*1000).toLocaleTimeString('zh-CN',{hour12:false});
-    return {name:(recent?time+' · ':'最终图 · ')+info,url:job.preview,rows,mask:!!job.settings?.auto_mask,
+    return {name:(job.sr_fallback?'插值放大 · ':'')+(recent?time+' · ':'最终图 · ')+info,url:job.preview,rows,mask:!!job.settings?.auto_mask,
       detail:rows.length?describe(rows):settingSummary(job.settings)};
   }
   async function compare(job){
@@ -370,17 +440,18 @@
     const items=[{name:'原图',url:asset.url,detail:asset.name}];
     const snapshots=job.layer_previews||[];
     if(snapshots.length===final.rows.length-1&&snapshots.length){
-      if(job.resized_preview)items.push({name:'仅调整尺寸',url:job.resized_preview,step:'调尺寸',
+      if(job.resized_preview)items.push({name:job.sr_fallback?'双线性插值放大':'仅调整尺寸',url:job.resized_preview,step:'调尺寸',
         detail:'已调整至 '+job.width+' × '+job.height+'，尚未进入第 1 层。'});
       snapshots.forEach((url,i)=>{
         const rows=final.rows.slice(0,i+1);
-        items.push({name:layerTitle(rows[i],i),url,rows,mask:final.mask,detail:describe(rows),step:'第 '+(i+1)+' 层'});
+        items.push({name:layerTitle(rows[i],i),url,rows,mask:final.mask,detail:describe(rows),step:'第 '+(i+1)+' 层',prefix:true});
       });
       final.step='第 '+final.rows.length+' 层';
     }
     items.push(final);
     $('#compare-title').textContent=final.step?'逐层对比':'配方对比';
-    $('#compare-info').textContent=final.step?'点层号看这一步的变化，或选择任意两张图。':'左右可选同一张图片的最近结果。';
+    $('#compare-info').textContent=job.sr_fallback?'DLSS 超分未完成，剩余放大使用了双线性插值。':
+      final.step?'点层号看前后变化。右侧选中间层时可直接下载。':'左右可选同一张图片的最近结果。';
     comparison.showModal();
     viewer.show(items,job.width||asset.width,job.height||asset.height,0,items.length-1);
     try{
@@ -389,7 +460,7 @@
       const others=history.jobs.filter(j=>j.status==='done'&&j.preview&&j.asset_id===asset.id&&j.id!==job.id);
       viewer.add(others.map(j=>resultItem(j,true)));
     }catch{
-      if(ticket===revision)$('#compare-info').textContent='暂时无法读取其他结果，当前画面仍可对比。';
+      if(ticket===revision&&!job.sr_fallback)$('#compare-info').textContent='暂时无法读取其他结果，当前画面仍可对比。';
     }
   }
   function completed(job){
@@ -402,12 +473,13 @@
   comparison.onclose=()=>{
     revision++;
     viewer.clear();
+    downloadStep.removeAttribute('href');
     selected=null;
   };
   fineTune.onclick=()=>{
     if(!selected?.rows?.length)return;
     const {rows,mask}=selected;
     comparison.close();
-    edit(normalize(rows),mask);
+    edit(rows,mask);
   };
 })();

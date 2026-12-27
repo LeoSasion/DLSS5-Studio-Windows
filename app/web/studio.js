@@ -331,7 +331,7 @@ async function poll(id,attempt=0,epoch=state.epoch){
         if(state.mode==='image'&&job.preview)$('#result-image').src=job.preview;
         if(state.mode==='video')videoPlayer.setResult(job.preview||null,job.preview_offset??job.actual_start??job.clip_start??0,job.job_kind==='clip');
         view(job.preview?'result':'original');
-        showNotice(completionMessage(job));
+        showNotice(job.sr_fallback?job.message:completionMessage(job),!!job.sr_fallback);
         window.StudioLayers?.completed(job);
       }
     }else if(job.status==='paused'){status('已暂停');showNotice(job.message||'已保存处理进度。',job.phase==='disk_space')}
@@ -379,8 +379,8 @@ async function startRender(inspectRequest){
   if(!form.reportValidity()||!$('#intensity-number').reportValidity())return;
   const payload=settings();
   if(inspectRequest){
-    if(state.mode!=='image'||!(payload.layers?.length>=2))return;
-    payload.layer_previews=true;
+    if(state.mode!=='image'||!payload.layers?.length)return;
+    if(payload.layers.length>1)payload.layer_previews=true;
     payload.request_id=inspectRequest;
   }
   // Timeline handles own the range; legacy history frame caps never limit exports.

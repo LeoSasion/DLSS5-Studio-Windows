@@ -1,6 +1,7 @@
 """Run a real, headless GPU smoke test on a private copy of a staged portable package.
 
 Usage: python -B tests/headless_workbench.py --package "path/to/DLSS Studio" --out "path/to/evidence"
+Use --still-layers with STUDIO_TEST_STILL_IMAGE pointing to a portrait PNG to exercise character presets.
 Requires an RTX GPU and Playwright's Python bindings with Chromium in the test environment.
 The service-only --smoke-test path returns before desktop creation or single-instance activation.
 """
@@ -437,12 +438,35 @@ def still_layers(page, url, out, report, root):
     """Image-only path. No timeline, video fixture, desktop window or Gradio launch."""
     page.goto(url, wait_until="load")
     expect(page.locator("#try-sample")).to_be_enabled(timeout=30000)
-    page.locator("#try-sample").click()
+    portrait = os.environ.get("STUDIO_TEST_STILL_IMAGE")
+    if portrait:
+        page.locator("#file-input").set_input_files(Path(portrait).resolve(strict=True))
+    else:
+        page.locator("#try-sample").click()
     expect(page.locator("#start-button")).to_be_enabled(timeout=30000)
     page.locator("#open-layers").click()
+    expect(page.locator("#layer-recipes [data-recipe=real3d]")).to_be_visible()
+    expect(page.locator("#layer-recipes [data-recipe=cel]")).to_be_hidden()
+    page.locator("[data-recipe=real3d] button").first.click()
+    expect(page.locator("#layer-light_guard")).to_have_value("0.55")
+    expect(page.locator("#layer-denoise")).to_have_value("0")
+    page.locator("#layer-list button").nth(1).click()
+    expect(page.locator("#layer-edge_restore")).to_have_value("0.3")
+    page.locator("#layers-library").click()
+    page.locator("[data-recipe=grain] button").first.click()
+    expect(page.locator("#layer-list button")).to_have_count(1)
+    expect(page.locator("#layer-denoise")).to_have_value("0.6")
+    page.locator("#layers-library").click()
+    page.locator("[data-recipe=jpeg] button").first.click()
+    expect(page.locator("#layer-denoise")).to_have_value("1")
+    expect(page.locator("#layer-edge_restore")).to_have_value("0")
+    expect(page.locator("#layers-test")).to_have_text("处理并对比")
+    page.locator("#layers-library").click()
+    page.locator("#layer-recipes summary").click()
     expect(page.locator("#layer-recipes [data-recipe=scenery]")).to_be_visible()
     page.locator("#layers-dialog").screenshot(path=out / "library.png")
-    page.locator("[data-recipe=scenery] button").first.click()
+    selected = "noisy" if portrait else "scenery"
+    page.locator(f"[data-recipe={selected}] button").first.click()
     expect(page.locator("#layer-list button")).to_have_count(3)
     page.locator("#layer-skin").focus()
     expect(page.locator("#layer-tip")).to_contain_text("自动遮罩已关闭")
@@ -453,9 +477,20 @@ def still_layers(page, url, out, report, root):
     page.locator("#layer-taper").click()
     expect(page.locator("#layer-detail")).to_have_value("0.5")
     page.locator("#layer-taper").click()
-    expect(page.locator("#layer-detail")).to_have_value("0.45")
+    expect(page.locator("#layer-detail")).to_have_value("0.35" if portrait else "0.45")
+    if portrait:
+        page.locator("#layer-add").click()
+        expect(page.locator("#layer-detail")).to_have_value("0.05")
+        expect(page.locator("#layer-denoise")).to_have_value("0")
+        expect(page.locator("#layer-light_guard")).to_have_value("0.95")
+        expect(page.locator("#layer-tip")).to_contain_text("未重复降噪")
+        page.locator("#layer-remove").click()
+        page.locator("#layer-copy").click()
+        expect(page.locator("#layer-denoise")).to_have_value("1")
+        page.locator("#layer-remove").click()
+        page.locator("#layer-list button").first.click()
     page.locator("#layers-dialog").screenshot(path=out / "editor.png")
-    recipe = page.evaluate("options.image_recipes.find(i=>i.id==='scenery').layers")
+    recipe = page.evaluate("key=>options.image_recipes.find(i=>i.id===key).layers", selected)
     for repeat in range(2):
         with page.expect_response(lambda r: r.url == url + "/api/jobs" and r.request.method == "POST") as accepted:
             page.locator("#layers-test").click()
@@ -480,6 +515,10 @@ def still_layers(page, url, out, report, root):
         page.locator(".lv-strip button").nth(1).click()
         expect(page.locator(".lv-pair select").first).to_have_value("1")
         expect(page.locator(".lv-pair select").last).to_have_value("2")
+        expect(page.locator("#compare-download")).to_have_attribute("href", job["layer_previews"][1])
+        with page.expect_download() as transfer:
+            page.locator("#compare-download").click()
+        assert hashlib.sha256(transfer.value.path().read_bytes()).hexdigest() == hashes[1]
         page.locator(".lv-zoom [data-zoom='1']").click()
         expect(page.locator(".lv-images")).to_be_visible()
         assert page.locator(".lv-images img").last.get_attribute("src") == job["layer_previews"][1]
@@ -492,7 +531,8 @@ def still_layers(page, url, out, report, root):
     page.locator(".lv-strip button").first.click()
     page.locator("#compare-edit").click()
     expect(page.locator("#layer-list button")).to_have_count(1)
-    expect(page.locator("#layers-test")).to_be_hidden()
+    expect(page.locator("#layers-test")).to_have_text("处理并对比")
+    expect(page.locator("#layers-test")).to_be_enabled()
     page.keyboard.press("Escape")
     assert page.evaluate("settings().layers") == recipe
     assert not report["errors"], report["errors"]

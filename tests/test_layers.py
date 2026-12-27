@@ -59,10 +59,48 @@ class ChainContract(unittest.TestCase):
                 self.assertEqual(s.model_dump()["layers"], item["layers"])
                 self.assertFalse(s.layer_previews)
                 self.assertTrue(all(layer.stability == 0 for layer in s.layers))
-                self.assertGreaterEqual(len(s.layers), 2)
+                self.assertGreaterEqual(len(s.layers), 1 if item["id"] in ("jpeg", "grain") else 2)
                 self.assertTrue(all(a.detail > b.detail for a, b in zip(s.layers, s.layers[1:])))
             library[0]["layers"][0]["detail"] = 0
             self.assertNotEqual(library, server.options()["image_recipes"])
+
+    def test_character_presets_target_sdr_and_can_be_edited_independently(self):
+        with patch.object(server.GPU, "public", return_value={}):
+            library = server.options()["image_recipes"]
+        entries = {r["id"]: r["layers"] for r in library if r.get("category") == "character"}
+        self.assertEqual(set(entries), {"real3d", "compressed3d", "cinematic", "softphoto", "grain", "jpeg", "noisy"})
+        self.assertEqual(entries["grain"], [{**entries["jpeg"][0], "denoise": .6}])
+        self.assertEqual(entries["noisy"][:1], entries["jpeg"])
+        self.assertIsNot(entries["noisy"][0], entries["jpeg"][0])
+        image = dict(self.item, kind="image")
+        for name, layers in entries.items():
+            settings = self.settings(layers)
+            server.validate_media(settings, image)
+            self.assertEqual(parse_layers(json.dumps(layers)), layers)
+            self.assertTrue({"light_guard", "denoise", "edge_restore"}.isdisjoint(settings.model_dump()))
+            self.assertEqual(server.Settings.model_validate(settings.model_dump()), settings)
+            if name not in ("compressed3d", "grain", "jpeg", "noisy"):
+                self.assertTrue(all(layer.denoise == 0 for layer in settings.layers))
+            if name == "real3d":
+                self.assertEqual([layer.render_scale for layer in settings.layers], [.75, 1])
+
+    def test_still_filters_are_opt_in_part_of_exact_result_only(self):
+        image = dict(self.item, kind="image")
+        key = lambda rows: cache.render_keys(self.settings(rows), image, {})[0]
+        for name in ("light_guard", "denoise", "edge_restore"):
+            self.assertNotIn(name, Layer(**{name: 0}).model_dump())
+            self.assertEqual(key([{}, {}]), key([{}, {name: 0}]))
+            self.assertNotEqual(key([{}, {}]), key([{}, {name: .5}]))
+            self.assertNotEqual(key([{}, {name: .5}]), key([{name: .5}, {}]))
+            for value in (-.01, 1.01, float("nan")):
+                with self.assertRaises(ValidationError):
+                    self.settings([{name: value}])
+            rows = [{}, {name: .75}]
+            server.validate_media(self.settings(rows), image)
+            for args, media in (({}, self.item), ({"hdr": True}, image)):
+                with self.assertRaises(HTTPException) as e:
+                    server.validate_media(self.settings(rows, **args), media)
+                self.assertEqual(e.exception.status_code, 400)
 
     def test_layer_previews_require_explicit_still_render(self):
         image = dict(self.item, kind="image")

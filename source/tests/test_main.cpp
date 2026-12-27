@@ -507,6 +507,15 @@ static void Test_NrImageLayers() {
     EXPECT_NEAR(first.post.protectSkin, .2, 1e-6);
     EXPECT_NEAR(first.post.protectHighlights, .1, 1e-6);
     EXPECT_TRUE(first.post.edgeAware);
+    EXPECT_EQ(first.lightGuard, 0.f);
+    EXPECT_EQ(first.denoise, 0.f);
+    const auto extended = ParseCli({"--nr-run","--in","x.png",flag,
+                                    "1,2,.3,.4,.5,.6,.7,.8,.9,.5,.2,.1,1,.75,.35,.25"});
+    EXPECT_NEAR(extended.nrImageLayers[0].lightGuard, .75, 1e-6);
+    EXPECT_NEAR(extended.nrImageLayers[0].denoise, .35, 1e-6);
+    EXPECT_NEAR(extended.nrImageLayers[0].edgeRestore, .25, 1e-6);
+    EXPECT_THROWS(ParseCli({"--nr-run","--nr-hdr","--in","x.png",flag,
+                           "1,2,.3,.4,.5,.6,.7,.8,.9,.5,.2,.1,1,.75,.35,.25"}));
     EXPECT_EQ(stack[1].model.preset, 3u);
     EXPECT_EQ(stack[1].model.autoMask, 1u);
     EXPECT_EQ(stack[1].model.uiCorrection, 0u);
@@ -522,7 +531,9 @@ static void Test_NrImageLayers() {
     EXPECT_THROWS(ParseCli({"--nr-run","--nr-recompose","stage",flag,a}));
     for (auto bad : {"", "1,2", "0,0,1,1,1,1,1,1,1,1,0,0,0", "2,0,1,1,1,1,1,1,1,.49,0,0,0",
                      "1,1,1,1,1,1,1,1,1,1,0,0,2", "1,1,1,1,1,1,1,nan,1,1,0,0,0",
-                     "1,1,1,1,1,1,1,,1,1,1,0,0,0"})
+                     "1,1,1,1,1,1,1,,1,1,1,0,0,0","1,1,1,1,1,1,1,1,1,1,0,0,0,1",
+                     "1,1,1,1,1,1,1,1,1,1,0,0,0,1.1,0,0", "1,1,1,1,1,1,1,1,1,1,0,0,0,1,-.1,0",
+                     "1,1,1,1,1,1,1,1,1,1,0,0,0,nan,0,0","1,1,1,1,1,1,1,1,1,1,0,0,0,1,1,1.1"})
         EXPECT_THROWS(ParseCli({"--nr-run","--in","x.png",flag,bad}));
 }
 

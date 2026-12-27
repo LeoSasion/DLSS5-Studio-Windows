@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN" data-theme="dark" data-dock="right">
-<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark light"><title>DLSS Studio · 影像增强</title><link rel="icon" href="/assets/robot.ico" sizes="16x16 20x20 24x24 32x32 40x40 48x48 64x64 96x96"><link rel="stylesheet" href="/studio.css"><script>if(window.__DLSS_DESKTOP__)document.documentElement.classList.add('desktop-shell');try{if(localStorage.getItem('dlss-dock')==='bottom')document.documentElement.dataset.dock='bottom';document.documentElement.dataset.theme=localStorage.getItem('dlss-theme')||'dark';document.documentElement.dataset.glass=localStorage.getItem('dlss-glass')||'off'}catch{}</script><link rel="stylesheet" href="/dark-polish.css?v=edge-review-4"><link rel="stylesheet" href="/desktop-shell.css?v=panel-blur-4"><link rel="stylesheet" href="/workspace.css?v=preview-9"><link rel="stylesheet" href="/glass-mode.css?v=panel-blur-4"><link rel="stylesheet" href="/video-player.css?v=preview-9"><link rel="stylesheet" href="/workbench.css?v=preview-9"><link rel="stylesheet" href="/product.css?v=preview-9"><link rel="stylesheet" href="/enhancements.css?v=1.5.6"><link rel="stylesheet" href="/layout.css?v=preview-9"><link rel="stylesheet" href="/finishing.css?v=preview-9"><link rel="stylesheet" href="/layers.css?v=1.5.7-preview.1"><link rel="stylesheet" href="/layer-viewer.css?v=1.5.7-preview.1"><link rel="stylesheet" href="/live-preview.css?v=1.5.6"><link rel="stylesheet" href="/onboarding.css?v=preview-14"><link rel="stylesheet" href="/updates.css?v=preview-14"></head>
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark light"><title>DLSS Studio · 影像增强</title><link rel="icon" href="/assets/robot.ico" sizes="16x16 20x20 24x24 32x32 40x40 48x48 64x64 96x96"><link rel="stylesheet" href="/studio.css"><script>if(window.__DLSS_DESKTOP__)document.documentElement.classList.add('desktop-shell');try{if(localStorage.getItem('dlss-dock')==='bottom')document.documentElement.dataset.dock='bottom';document.documentElement.dataset.theme=localStorage.getItem('dlss-theme')||'dark';document.documentElement.dataset.glass=localStorage.getItem('dlss-glass')||'off'}catch{}</script><link rel="stylesheet" href="/dark-polish.css?v=edge-review-4"><link rel="stylesheet" href="/desktop-shell.css?v=panel-blur-4"><link rel="stylesheet" href="/workspace.css?v=preview-9"><link rel="stylesheet" href="/glass-mode.css?v=panel-blur-4"><link rel="stylesheet" href="/video-player.css?v=preview-9"><link rel="stylesheet" href="/workbench.css?v=preview-9"><link rel="stylesheet" href="/product.css?v=preview-9"><link rel="stylesheet" href="/enhancements.css?v=1.5.6"><link rel="stylesheet" href="/layout.css?v=preview-9"><link rel="stylesheet" href="/finishing.css?v=preview-9"><link rel="stylesheet" href="/layers.css?v=1.5.7-preview.2"><link rel="stylesheet" href="/layer-viewer.css?v=1.5.7-preview.1"><link rel="stylesheet" href="/live-preview.css?v=1.5.6"><link rel="stylesheet" href="/onboarding.css?v=preview-14"><link rel="stylesheet" href="/updates.css?v=preview-14"></head>
 <body>
 <div class="studio">
  <header class="topbar glass">
@@ -231,7 +231,7 @@
    </div>
   </div>
   <div class="layer-footer">
-   <button type="button" class="glass-button" id="layers-reset" title="只保留当前首层的参数，恢复默认模型选择">回到普通单层</button>
+   <button type="button" class="glass-button" id="layers-reset" title="保留首层通用参数，关闭图片专用调节并恢复默认模型">回到普通单层</button>
    <div id="layer-save" hidden>
     <input id="layer-name" type="text" maxlength="32" aria-label="保存到我的设置的名称" placeholder="填写名称可存入「我的设置」">
     <button type="button" id="layers-test" class="glass-button" aria-describedby="layers-cost" hidden>处理并逐层对比</button>
@@ -248,7 +248,7 @@
     <p></p>
    </details>
    <pre id="job-log">尚未开始处理。</pre><p id="diagnostic-status" role="status"></p></dialog>
-<script src="/workbench-core.js?v=1.5.6" defer></script><script src="/preview-zoom.js?v=preview-9" defer></script><script src="/video-player.js?v=1.5.6" defer></script><script src="/studio.js?v=1.5.7-preview.1" defer></script><script src="/product.js?v=1.5.6" defer></script><script src="/workspace.js?v=preview-9" defer></script>
+<script src="/workbench-core.js?v=1.5.6" defer></script><script src="/preview-zoom.js?v=preview-9" defer></script><script src="/video-player.js?v=1.5.6" defer></script><script src="/studio.js?v=1.5.7-preview.2" defer></script><script src="/product.js?v=1.5.6" defer></script><script src="/workspace.js?v=preview-9" defer></script>
  <script src="/history.js?v=preview-11" defer></script><script src="/enhancements.js?v=1.5.6" defer></script><script src="/layout.js?v=preview-9" defer></script>
 <script src="/finishing.js?v=preview-12" defer></script><script src="/quick-preview.js?v=preview-9" defer></script>
 <dialog id="layer-comparison" aria-labelledby="compare-title">
@@ -260,11 +260,12 @@
  <div id="layer-viewer"></div>
  <div class="comparison-footer">
   <span id="compare-detail"></span>
+  <a id="compare-download" class="glass-button" hidden>下载当前层</a>
   <button id="compare-edit" type="button" class="glass-button">微调右侧配方</button>
  </div>
 </dialog>
 <script src="/layer-viewer.js?v=1.5.7-preview.1" defer></script>
-<script src="/layers.js?v=1.5.7-preview.1" defer></script>
+<script src="/layers.js?v=1.5.7-preview.2" defer></script>
 <script src="/live-preview.js?v=1.5.6" defer></script>
 <script src="/onboarding.js?v=1.5.0" defer></script>
 <script src="/updates.js?v=1.5.0" defer></script>

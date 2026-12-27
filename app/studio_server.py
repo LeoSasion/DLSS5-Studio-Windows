@@ -431,7 +431,8 @@ class Settings(BaseModel):
             self.style = ("默认", "自然", "电影")[first.pop("style")]
             self.preset = f"预设 {first.pop('preset')}"
             for name, value in first.items():
-                setattr(self, name, value)
+                if name in type(self).model_fields:
+                    setattr(self, name, value)
         return self
 
 
@@ -929,7 +930,7 @@ def completed_match(key, exclude=None, check=None):
 def image_stage_match(nr_key, exclude=None, check=None):
     matches = (j for j in jobs.copy().values() if j["id"] != exclude and j.get("status") == "done"
                and j.get("nr_key") == nr_key and j.get("stage_path")
-               and j.get("runtime", {}).get("cacheable", True))
+               and j.get("cache_safe", True) and j.get("runtime", {}).get("cacheable", True))
     for candidate in sorted(matches, key=lambda j: j.get("finished_at") or 0, reverse=True):
         stage = Path(candidate.get("stage_path") or "")
         try:
@@ -1214,10 +1215,15 @@ def render(jid, s, item, selection, post_only=False):
                        f"NR DLL SHA-256: {selection.sha256}", f"Runtime identity: {identity.get('digest', nr_key)}"], maxlen=60)
         pause_reason, pause_message = None, None
         image_metrics, image_layers = {}, []
+        sr_fallback = False
         stream = group.stream_lines(proc, idle_timeout=900) if hasattr(group, "stream_lines") else engine._stream(proc)
         for line in stream:
             group.check()
             lines.append(line)
+            # UpscaleTo can still finish the image after NGX refuses an SR pass.
+            # Capture this before the rolling log discards the warning.
+            if item["kind"] == "image" and "finishing the rest bilinear" in line:
+                sr_fallback = True
             if item["kind"] == "image" and s.layers:
                 if "NRMETRIC " in line:
                     image_metrics = json.loads(line.split("NRMETRIC ", 1)[1])
@@ -1282,8 +1288,8 @@ def render(jid, s, item, selection, post_only=False):
                     hashes[str(i)] = studio_cache.digest_file(path, check=check_cancelled)
                 stage_values["layer_sha256"] = hashes
             stage = next(iter((folder / "nr-cache").glob("*.nrstage")), None)
-            if stage and stage.stat().st_size <= 256 * 1024 * 1024:
-                stage_values = {"stage_path": str(stage), "stage_sha256": studio_cache.digest_file(stage)}
+            if stage and not sr_fallback and stage.stat().st_size <= 256 * 1024 * 1024:
+                stage_values.update(stage_path=str(stage), stage_sha256=studio_cache.digest_file(stage))
             elif stage:
                 stage.unlink()
         else:
@@ -1361,6 +1367,9 @@ def render(jid, s, item, selection, post_only=False):
         with mutex:
             group.check()
             message = "已复用增强阶段并生成新结果。" if stage_source else "处理完成，可以查看并下载结果。"
+            if sr_fallback:
+                message = "DLSS 超分未完成，剩余放大改用双线性插值。请检查超分组件和驱动，或改用原始尺寸。"
+                stage_values.update(sr_fallback=True, cache_safe=False)
             if stage_values.get("output_profile", {}).get("requested_codec"):
                 message = "显卡编码失败，已自动切换到 CPU 编码并完成导出。"
             if note := stage_values.get("output_profile", {}).get("interpolation_note"):
@@ -1423,6 +1432,8 @@ def existing_submission(s):
 
 
 def validate_media(s, item):
+    if (item["kind"] != "image" or s.hdr) and any(layer.light_guard or layer.denoise or layer.edge_restore for layer in s.layers):
+        raise HTTPException(400, "保留光影、低清降噪和轮廓增强仅适用于 SDR 图片。")
     if s.layer_previews and item["kind"] != "image":
         raise HTTPException(400, "逐层对比仅适用于图片。")
     if item["kind"] == "video":
@@ -2185,7 +2196,8 @@ def cache_stats():
     with mutex:
         stage_paths = [Path(j["stage_path"]) for j in jobs.values() if j.get("stage_path")]
         summary = {"assets": len(assets), "jobs": len(jobs),
-                   "reusable_results": sum(j.get("status") == "done" and bool(j.get("cache_key")) for j in jobs.values())}
+                   "reusable_results": sum(j.get("status") == "done" and bool(j.get("cache_key"))
+                                           and j.get("cache_safe", True) for j in jobs.values())}
     stages = 0
     for path in stage_paths:
         try:

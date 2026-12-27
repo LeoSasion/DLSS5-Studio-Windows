@@ -29,6 +29,11 @@
 #layers-dialog #layer-estimate{color:var(--active-text);margin-top:-8px}
 #layers-dialog #layer-estimate.warning{color:var(--text);font-weight:600}
 #layer-recipes h4{font-weight:500;margin:18px 0 0}
+#layer-recipes details{margin:12px 0 0}
+#layer-recipes summary{display:flex;align-items:center;gap:10px;width:fit-content;cursor:pointer;font-size:14px;color:var(--muted);padding:6px 12px;min-height:34px}
+#layer-recipes summary::after{content:"";width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(45deg) translateY(-2px)}
+#layer-recipes details[open] summary::after{transform:rotate(225deg) translate(-1px,-1px)}
+#layer-recipes summary:hover{color:var(--text);border-color:var(--mint)}
 #layer-recipes article{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:14px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
 #layer-recipes article:last-child{border:0}
 #layer-recipes h3 span{display:inline-block;font-weight:500;color:var(--active-text);margin-left:12px;font-size:13px}
@@ -107,8 +112,13 @@
   display:flex;align-items:center;gap:12px;font-size:13px;line-height:1.5;color:var(--muted);margin:0;padding:0
 }
 #layer-comparison h2{font-size:18px;margin:0;color:var(--text);white-space:nowrap}
-#layer-comparison #compare-close,#layer-comparison #compare-edit{margin-left:auto;flex-shrink:0}
-#layer-comparison #compare-edit{font-size:14px;padding:6px 12px;color:var(--active-text);width:auto;height:34px}
+#layer-comparison #compare-close,#layer-comparison #compare-download,#layer-comparison #compare-download[hidden]+#compare-edit{margin-left:auto}
+#layer-comparison #compare-close{flex-shrink:0}
+#layer-comparison .comparison-footer .glass-button{
+  display:inline-flex;align-items:center;flex-shrink:0;font-size:14px;padding:6px 12px;
+  color:var(--active-text);width:auto;height:34px;text-decoration:none;white-space:nowrap
+}
+#layer-comparison .comparison-footer [hidden]{display:none}
 #layer-comparison .comparison-footer{min-height:34px}
 #layer-comparison [hidden],#canvas #inspect-result[hidden]{display:none}
 #layer-viewer{min-height:232px}

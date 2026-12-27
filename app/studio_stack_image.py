@@ -13,5 +13,7 @@ def layer_args(layers) -> list[str]:
             layer.color, layer.render_scale, layer.protect_skin,
             layer.protect_highlights, int(layer.edge_aware),
         )
+        if layer.light_guard or layer.denoise or layer.edge_restore:
+            values += (layer.light_guard, layer.denoise, layer.edge_restore)
         args.extend(["--nr-image-layer", ",".join(map(str, values))])
     return args

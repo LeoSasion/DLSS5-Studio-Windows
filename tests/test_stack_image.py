@@ -22,6 +22,10 @@ class ImageLayerArguments(unittest.TestCase):
         self.assertEqual(layer_args([first]), [
             "--nr-image-layer", "1,2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,0.5,0.2,0.1,1"])
         self.assertEqual(layer_args([first.model_copy(update={"stability": .99})]), layer_args([first]))
+        for key, expected in (("light_guard", "0.5,0.0,0.0"),
+                              ("denoise", "0.0,0.5,0.0"), ("edge_restore", "0.0,0.0,0.5")):
+            active = first.model_copy(update={key: .5})
+            self.assertEqual(layer_args([first, active])[3], layer_args([first])[1] + "," + expected)
         for count in range(1, 6):
             layers = [first] + [Layer(preset=3)] * (count - 1)
             args = layer_args(layers)
@@ -58,6 +62,9 @@ class ImageLayerGPU(unittest.TestCase):
                               text=True, encoding="utf-8", errors="replace", timeout=120,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         self.assertEqual(proc.returncode, 0, proc.stdout)
+        if "--nr-scale" in extra:
+            self.assertNotIn("finishing the rest bilinear", proc.stdout,
+                             "Use a complete staged engine with nvngx_dlss.dll for SR tests.\n" + proc.stdout)
         metrics = [json.loads(line[9:]) for line in proc.stdout.splitlines() if line.startswith("NRMETRIC ")]
         passes = [json.loads(line[8:]) for line in proc.stdout.splitlines() if line.startswith("NRLAYER ")]
         self.assertEqual(len(metrics), 1, proc.stdout)
@@ -88,6 +95,22 @@ class ImageLayerGPU(unittest.TestCase):
             else:
                 with Image.open(self.root / "captured" / f"source.png_nr.layer-{n}.png") as snapshot:
                     self.assertEqual(snapshot.tobytes(), independent.tobytes())
+
+    def test_still_filters_keep_protection_alpha_and_zero_blend(self):
+        from PIL import Image
+        filtered = Layer(light_guard=.7, denoise=.8, edge_restore=.6, detail=.65)
+        plain = self.render("original", [Layer(detail=0)])
+        skip = self.render("skip", [filtered.model_copy(update={"detail": 0})])
+        self.assertEqual(plain.tobytes(), skip.tobytes())
+        mixed = self.render("mixed", [filtered, filtered], "--nr-layer-previews",
+                            "--nr-protect", "0,0,0.5,1")
+        self.assertEqual(plain.getchannel("A").tobytes(), mixed.getchannel("A").tobytes())
+        box = (0, 0, plain.width // 2, plain.height)
+        self.assertEqual(plain.crop(box).tobytes(), mixed.crop(box).tobytes())
+        self.assertNotEqual(mixed.tobytes(), plain.tobytes())
+        first = self.render("filtered", [filtered], "--nr-protect", "0,0,0.5,1")
+        with Image.open(self.root / "mixed/source.png_nr.layer-1.png") as stage:
+            self.assertEqual(first.tobytes(), stage.tobytes())
 
     def test_real_feedback_and_one_time_upscale(self):
         a = Layer(preset=1, style=1, local_tone=.5)

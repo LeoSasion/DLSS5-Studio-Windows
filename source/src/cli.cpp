@@ -52,9 +52,10 @@ void PrintUsage() {
         "  --nr-out <WxH>       Probe output size (default: 3840x2160)\n"
         "  --nr-preset <n>      DLSSNR render preset hint (default: 0)\n"
         "  --nr-image-layer <csv>  --nr-run only, repeat 1..5 times in processing order\n"
-        "  --nr-layer-previews     write PNGs before each image layer if different from source\n"
         "                       preset,style,intensity,local_structure,local_tone,global_tone,\n"
         "                       skin,detail,color,render_scale,protect_skin,protect_highlights,edge_aware\n"
+        "                       SDR stills may append ,light_guard,denoise,edge_restore (all 0..1)\n"
+        "  --nr-layer-previews  write PNGs before each image layer if different from source\n"
         "  --nr-video-layer <csv>  --nr-video only, repeat 2..5 times. As above plus stability\n"
         "  --nr-pixel-format <s> rgba (default) or rgba64le; same raw video input/output\n"
         "  --nr-transfer <s>    sdr (default), pq, hlg; HDR uses a fixed SDR NR proxy\n"
@@ -204,10 +205,11 @@ Options ParseArgs(int argc, char** argv, bool* wantHelp) {
             if (target.size() >= 5) throw ToolError("at most five NR layers");
             const auto csv = need(i, flag);
             const auto fields = SplitList(csv);
-            const int count = video ? 14 : 13;
+            const bool stillFilters = !video && fields.size() == 16;
+            const int count = video ? 14 : (stillFilters ? 16 : 13);
             if (fields.size() != count || std::count(csv.begin(), csv.end(), ',') != count - 1 ||
                 csv.find(';') != std::string::npos)
-                throw ToolError(a + " requires " + std::to_string(count) + " comma-separated values");
+                throw ToolError(a + " requires " + (video ? "14" : "13 or 16") + " comma-separated values");
             auto integer = [&](int k, int minValue, int maxValue) {
                 const int v = toInt(fields[k], flag);
                 if (v < minValue || v > maxValue) throw ToolError("invalid NR preset, style or edge flag");
@@ -234,6 +236,11 @@ Options ParseArgs(int argc, char** argv, bool* wantHelp) {
             layer.post.protectHighlights = number(11, 0, 1);
             layer.post.edgeAware = integer(12, 0, 1) != 0;
             if (video) layer.post.stability = number(13, 0, 1);
+            if (stillFilters) {
+                layer.lightGuard = number(13, 0, 1);
+                layer.denoise = number(14, 0, 1);
+                layer.edgeRestore = number(15, 0, 1);
+            }
             target.push_back(layer);
         } else if (a == "--nr-video") {
             o.nrVideo = true;
@@ -359,6 +366,8 @@ Options ParseArgs(int argc, char** argv, bool* wantHelp) {
         o.nrPost.pixelFormat != "rgba64le" || !o.nrRecompose.empty() || o.probeNr || o.probeSl))
         throw ToolError("resident NR needs 2-5 raw rgba64le video layers without cache, subtitles or visualization");
     for (auto& layer : o.nrVideoLayers.empty() ? o.nrImageLayers : o.nrVideoLayers) {
+        if ((o.nrHdr || o.nrPost.transfer != "sdr") && (layer.lightGuard || layer.denoise || layer.edgeRestore))
+            throw ToolError("image filters require an SDR still");
         if (!o.nrVideoLayers.empty() && layer.detail == 0)
             throw ToolError("zero blend requires serial processing");
         layer.post.pixelFormat = o.nrPost.pixelFormat;

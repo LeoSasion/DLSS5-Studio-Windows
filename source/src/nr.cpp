@@ -2,6 +2,7 @@
 
 #include "image.h"
 #include "nr_params.h"
+#include "nr_image_detail.h"
 #include "optflow.h"
 #include "optflow_nvof.h"
 #include "pipeline.h"
@@ -1224,6 +1225,11 @@ int RunNeuralRendering(const std::string& dllDir, int adapter, const std::string
         const unsigned tW = work.w, tH = work.h;
         const unsigned nW = std::max(1u, static_cast<unsigned>(std::lround(tW * layer.post.renderScale)));
         const unsigned nH = std::max(1u, static_cast<unsigned>(std::lround(tH * layer.post.renderScale)));
+        const bool filter = !hdr && layer.post.transfer == "sdr" && layer.detail > 0;
+        if (filter && layer.denoise > 0) {
+            NrImageDetail::Filter<NrImageDetail::Pass::Denoise>(work.px, work.px, tW, tH, layer.denoise, layer.post);
+            tCompose += ms(start, Clock::now());
+        }
         auto nrInput = NrPost::Resize(work.px, tW, tH, nW, nH);
 
         auto t0 = Clock::now();
@@ -1332,6 +1338,10 @@ int RunNeuralRendering(const std::string& dllDir, int adapter, const std::string
         }
         auto composed = NrPost::Compose(work.px, tW, tH, nrPx, nW, nH,
                                         layer.detail, layer.colour, layer.post);
+        if (filter && layer.lightGuard > 0)
+            NrImageDetail::Filter<NrImageDetail::Pass::LightGuard>(work.px, composed, tW, tH, layer.lightGuard, layer.post);
+        if (filter && layer.edgeRestore > 0)
+            NrImageDetail::Filter<NrImageDetail::Pass::Edges>(work.px, composed, tW, tH, layer.edgeRestore, layer.post);
         if (cacheStage)
             stage = NrStage{tW, tH, nW, nH, std::move(work.px), std::move(nrPx)};
         // Feedback stays linear float, at full output size. Only the model input
