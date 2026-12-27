@@ -52,6 +52,7 @@ void PrintUsage() {
         "  --nr-out <WxH>       Probe output size (default: 3840x2160)\n"
         "  --nr-preset <n>      DLSSNR render preset hint (default: 0)\n"
         "  --nr-image-layer <csv>  --nr-run only, repeat 1..5 times in processing order\n"
+        "  --nr-layer-previews     write PNGs before each image layer if different from source\n"
         "                       preset,style,intensity,local_structure,local_tone,global_tone,\n"
         "                       skin,detail,color,render_scale,protect_skin,protect_highlights,edge_aware\n"
         "  --nr-video-layer <csv>  --nr-video only, repeat 2..5 times. As above plus stability\n"
@@ -194,6 +195,8 @@ Options ParseArgs(int argc, char** argv, bool* wantHelp) {
             o.probeSl = true;
         } else if (a == "--nr-run") {
             o.nrRun = true;
+        } else if (a == "--nr-layer-previews") {
+            o.nrLayerPreviews = true;
         } else if (a == "--nr-image-layer" || a == "--nr-video-layer") {
             const bool video = a == "--nr-video-layer";
             const auto flag = video ? "--nr-video-layer" : "--nr-image-layer";
@@ -349,6 +352,8 @@ Options ParseArgs(int argc, char** argv, bool* wantHelp) {
     if (!o.nrImageLayers.empty() && (!o.nrRun || o.probeNr || o.probeSl || o.nrVideo ||
                                       o.nrCapabilities || !o.nrRecompose.empty()))
         throw ToolError("--nr-image-layer requires --nr-run");
+    if (o.nrLayerPreviews && o.nrImageLayers.size() < 2)
+        throw ToolError("--nr-layer-previews requires 2-5 image layers");
     if (!o.nrVideoLayers.empty() && (o.nrVideoLayers.size() < 2 || !o.nrVideo || o.nrRun ||
         o.nrMotionVis || o.nrPost.protectSubtitles || !o.nrPost.cacheDir.empty() ||
         o.nrPost.pixelFormat != "rgba64le" || !o.nrRecompose.empty() || o.probeNr || o.probeSl))

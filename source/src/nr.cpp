@@ -1138,7 +1138,7 @@ int RunNeuralRendering(const std::string& dllDir, int adapter, const std::string
                        float colour, bool hdr, float scale, unsigned outWReq, unsigned outHReq,
                        unsigned srPreset, bool writeDiff, bool writeOrig, bool verbose,
                        const NrPostSettings& post, const std::string& cacheDir,
-                       const std::vector<NrImageLayer>& imageLayers) {
+                       const std::vector<NrImageLayer>& imageLayers, bool layerPreviews) {
     namespace fs = std::filesystem;
     using Clock = std::chrono::steady_clock;
     auto ms = [](Clock::time_point a, Clock::time_point b) {
@@ -1369,9 +1369,18 @@ int RunNeuralRendering(const std::string& dllDir, int adapter, const std::string
         else if (writeDiff || writeOrig) work = img;
         else work = std::move(img);
         tUpscale += ms(t0, Clock::now());
+        const std::string stem = Widen2Narrow(fs::path(Narrow2Widen(imgPath)).filename().wstring());
+        const std::string base = outDir + "/" + stem;
+        // Capture the input to each layer, keeping the resampling-only reference
+        // separate from layer 1. Never read a quantized preview back into the stack.
         NrStage stage;
         size_t index = 0;
         for (; index < layerCount; ++index) {
+            if (layerPreviews && (index || isUpscale)) {
+                t0 = Clock::now();
+                SavePng8(base + "_nr.layer-" + std::to_string(index) + ".png", work);
+                tSave += ms(t0, Clock::now());
+            }
             const auto& layer = imageLayers.empty() ? single : imageLayers[index];
             if (!renderLayer(layer, index, imgPath, work, stage)) break;
         }
@@ -1382,8 +1391,6 @@ int RunNeuralRendering(const std::string& dllDir, int adapter, const std::string
         }
         const ImageF& result = work;
 
-        const std::string stem = Widen2Narrow(fs::path(Narrow2Widen(imgPath)).filename().wstring());
-        const std::string base = outDir + "/" + stem;
         if (cacheStage) {
             try {
                 fs::create_directories(Narrow2Widen(cacheDir));

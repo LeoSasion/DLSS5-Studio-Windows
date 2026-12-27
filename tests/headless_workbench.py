@@ -433,11 +433,78 @@ def first_run(page, url, out, report, root):
     assert not report["errors"], report["errors"]
 
 
+def still_layers(page, url, out, report, root):
+    """Image-only path. No timeline, video fixture, desktop window or Gradio launch."""
+    page.goto(url, wait_until="load")
+    expect(page.locator("#try-sample")).to_be_enabled(timeout=30000)
+    page.locator("#try-sample").click()
+    expect(page.locator("#start-button")).to_be_enabled(timeout=30000)
+    page.locator("#open-layers").click()
+    expect(page.locator("#layer-recipes [data-recipe=scenery]")).to_be_visible()
+    page.locator("#layers-dialog").screenshot(path=out / "library.png")
+    page.locator("[data-recipe=scenery] button").first.click()
+    expect(page.locator("#layer-list button")).to_have_count(3)
+    page.locator("#layer-skin").focus()
+    expect(page.locator("#layer-tip")).to_contain_text("自动遮罩已关闭")
+    page.locator("#layer-mask").check()
+    expect(page.locator("#layer-tip")).to_contain_text("交给模型")
+    assert not page.evaluate("settings().auto_mask")
+    page.locator("#layer-mask").uncheck()
+    page.locator("#layer-taper").click()
+    expect(page.locator("#layer-detail")).to_have_value("0.5")
+    page.locator("#layer-taper").click()
+    expect(page.locator("#layer-detail")).to_have_value("0.45")
+    page.locator("#layers-dialog").screenshot(path=out / "editor.png")
+    recipe = page.evaluate("options.image_recipes.find(i=>i.id==='scenery').layers")
+    for repeat in range(2):
+        with page.expect_response(lambda r: r.url == url + "/api/jobs" and r.request.method == "POST") as accepted:
+            page.locator("#layers-test").click()
+        assert accepted.value.ok, accepted.value.text()
+        jid = accepted.value.json()["id"]
+        page.wait_for_function("id=>state.job===id&&!state.busy", arg=jid, timeout=120000)
+        job = page.request.get(url + "/api/jobs/" + jid).json()
+        assert job["status"] == "done", job.get("message")
+        assert job["settings"]["layers"] == recipe
+        assert len(job["layer_previews"]) == len(recipe) - 1
+        assert job["metrics"]["nr_evaluated_frames"] == (0 if repeat else len(recipe))
+        hashes = []
+        for path in [*job["layer_previews"], job["download"]]:
+            response = page.request.get(url + path)
+            assert response.ok and response.body().startswith(b"\x89PNG")
+            hashes.append(hashlib.sha256(response.body()).hexdigest())
+        assert len(set(hashes)) == len(recipe)
+        if repeat:
+            assert hashes == report["jobs"][0]["png"]
+        report["jobs"].append(dict(id=jid, png=hashes))
+        expect(page.locator("#layer-comparison")).to_be_visible()
+        page.locator(".lv-strip button").nth(1).click()
+        expect(page.locator(".lv-pair select").first).to_have_value("1")
+        expect(page.locator(".lv-pair select").last).to_have_value("2")
+        page.locator(".lv-zoom [data-zoom='1']").click()
+        expect(page.locator(".lv-images")).to_be_visible()
+        assert page.locator(".lv-images img").last.get_attribute("src") == job["layer_previews"][1]
+        page.locator("#layer-comparison").screenshot(path=out / f"comparison-{repeat}.png")
+        page.locator("#compare-close").click()
+        expect(page.locator("#download")).to_have_attribute("href", job["download"])
+        page.locator("#open-layers").click()
+    page.locator("#layers-close").click()
+    page.locator("#inspect-result").click()
+    page.locator(".lv-strip button").first.click()
+    page.locator("#compare-edit").click()
+    expect(page.locator("#layer-list button")).to_have_count(1)
+    expect(page.locator("#layers-test")).to_be_hidden()
+    page.keyboard.press("Escape")
+    assert page.evaluate("settings().layers") == recipe
+    assert not report["errors"], report["errors"]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--first-run", action="store_true", help="Test the device guide and both built-in samples")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--first-run", action="store_true", help="Test the device guide and both built-in samples")
+    mode.add_argument("--still-layers", action="store_true", help="Only test image recipes and layer comparison")
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -480,13 +547,14 @@ def main():
                 page.on("console", lambda message: report["errors"].append(message.text)
                         if message.type == "error" else None)
                 try:
-                    (first_run if args.first_run else exercise)(page, url, out, report, root)
+                    run = still_layers if args.still_layers else first_run if args.first_run else exercise
+                    run(page, url, out, report, root)
                 except Exception:
                     page.screenshot(path=out / "failure.png", animations="disabled", timeout=5000)
                     raise
                 finally:
                     browser.close()
-            if not args.first_run:
+            if not args.first_run and not args.still_layers:
                 # Call the legacy handlers directly, without launching a Gradio UI.
                 legacy = subprocess.check_output(
                     [root / "runtime/python.exe", "-X", "utf8", "-B", Path(__file__).resolve().with_name("gradio_outputs.py")],

@@ -63,13 +63,31 @@ class ImageLayerGPU(unittest.TestCase):
         self.assertEqual(len(metrics), 1, proc.stdout)
         self.assertEqual(metrics[0]["nr_evaluated_frames"], len(layers) or 1)
         self.assertEqual([p["preset"] for p in passes], [l.preset for l in layers])
-        self.assertEqual(len(list(out.glob("*.png"))), 1)
+        count = len(layers) + int("--nr-scale" in extra) if "--nr-layer-previews" in extra else 1
+        self.assertEqual(len(list(out.glob("*.png"))), count)
         self.assertEqual(len(list(out.rglob("*.nrstage"))), 0 if layers else 1)
         with Image.open(out / "source.png_nr.png") as image:
             for p, layer in zip(passes, layers):
                 expected = [int(size * layer.render_scale + .5) for size in image.size]
                 self.assertEqual([p["nr_width"], p["nr_height"]], expected)
             return image.copy()
+
+    def test_layer_snapshots_preserve_feedback_and_alpha(self):
+        from PIL import Image
+        a = Layer(render_scale=.75, edge_aware=True, detail=.55, color=.4)
+        b = Layer(preset=1, local_tone=0, protect_skin=.6, detail=.35)
+        rows = [a, b, Layer(detail=.25)]
+        captured = self.render("captured", rows, "--nr-layer-previews", "--nr-scale", "1.5")
+        resized = self.render("resized", [Layer(detail=0)], "--nr-scale", "1.5")
+        with Image.open(self.root / "captured/source.png_nr.layer-0.png") as base:
+            self.assertEqual(base.tobytes(), resized.tobytes())
+        for n in range(1, len(rows) + 1):
+            independent = self.render(f"independent-{n}", rows[:n], "--nr-scale", "1.5")
+            if n == len(rows):
+                self.assertEqual(captured.tobytes(), independent.tobytes())
+            else:
+                with Image.open(self.root / "captured" / f"source.png_nr.layer-{n}.png") as snapshot:
+                    self.assertEqual(snapshot.tobytes(), independent.tobytes())
 
     def test_real_feedback_and_one_time_upscale(self):
         a = Layer(preset=1, style=1, local_tone=.5)

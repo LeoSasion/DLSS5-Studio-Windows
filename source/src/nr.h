@@ -132,7 +132,7 @@ int RunNeuralRendering(const std::string& dllDir, int adapter, const std::string
                        float colour, bool hdr, float scale, unsigned outWReq, unsigned outHReq,
                        unsigned srPreset, bool writeDiff, bool writeOrig, bool verbose,
                        const NrPostSettings& post = {}, const std::string& cacheDir = "",
-                       const std::vector<NrImageLayer>& imageLayers = {});
+                       const std::vector<NrImageLayer>& imageLayers = {}, bool layerPreviews = false);
 
 int RecomposeNeuralRendering(const std::string& stageFile, const std::string& outDir,
                             float detail, float colour, const NrPostSettings& post);

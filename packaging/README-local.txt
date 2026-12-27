@@ -1,6 +1,10 @@
-DLSS Studio · Windows x64 · v1.5.6 · 正式版
+DLSS Studio · Windows x64 · v1.5.7-preview.1 · 本地图片预览版
 
 双击 DLSS Studio.exe 打开工作台。首次使用可在首页查看设备、应用推荐设置，再点击示例试用图片或视频。完整包内置 Python、FFmpeg 和 NR 310.9.16.0。需要 Windows 10/11 x64、兼容的 NVIDIA RTX 30、40 或 50 系显卡及驱动。缺少 WebView2 时，确认使用包内的微软离线安装程序即可。
+
+图片试用。打开“多层配方”，从“人像保真”“平涂轻修”“夜景护光”“山水层次”里选一套。点“微调”再点“处理并逐层对比”，可按层号查看前后差异。放大后可拖动画面，左右两侧可以选择原图、各层和同素材的最近结果。“微调右侧配方”可从选中的层继续修改。
+
+常规处理只保存最终成图。逐层对比额外保留每个中间层的 PNG，改变输出尺寸时还保留一张仅调整尺寸的图。中间图随任务一起清理。五层效果太重时可点“递减融合”再试，按顺序设置为 35%、25%、20%、15%、5%，可撤销。
 
 在桌面版的偏好设置里检查更新。完成运行中及暂停的任务后，确认安装即可自动下载、校验、备份并重启。原地更新保留素材、历史、预设和断点文件。有更新备份时可以回退。请勿移动单个程序文件或清理 updates 目录。
 
@@ -34,4 +38,4 @@ DLSS Studio · Windows x64 · v1.5.6 · 正式版
 
 本地构建包含工作台、内置 Python、FFmpeg、原生引擎及按显卡选用的 NR 组件。需要兼容的 NVIDIA 显卡与驱动。可选 Maxine 与 FRUC 运行库未随此包分发，相关功能依本机可用组件而定。第三方说明见 licenses 和 THIRD-PARTY-NOTICES.md。根目录 manifest.json 供文件完整性核对使用。
 
-公开更新包及校验文件见 https://github.com/LeoSasion/DLSS5-Studio-Windows/releases/tag/v1.5.6
+本地预览版与已公开的正式版分开存放。正式版及校验文件见 https://github.com/LeoSasion/DLSS5-Studio-Windows/releases

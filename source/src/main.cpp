@@ -167,7 +167,7 @@ static int Run(int argc, char** argv) {
         return RunNeuralRendering(o.dllDir, o.adapter, o.input, outDir, model, o.nrDetail,
                                   o.nrColour, o.nrHdr, o.nrScale, o.nrTargetW, o.nrTargetH,
                                   o.nrSrPreset, o.nrDiff, o.nrOrig, o.verbose, o.nrPost, o.nrCacheDir,
-                                  o.nrImageLayers);
+                                  o.nrImageLayers, o.nrLayerPreviews);
     }
 
     // Expand the 'all' shorthands.

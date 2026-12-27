@@ -311,9 +311,15 @@ def public_job(job, positions=None, *, progress_only=False, coverage=True):
     # A list must never expand every checkpoint or ship every render log.
     summary = positions is not None
     omitted = {"log", "runtime", "coverage", "metrics"} if summary or progress_only else set()
+    omitted.add("layer_sha256")
     if progress_only:
         omitted.add("settings")
     result = {key: value for key, value in job.items() if not key.endswith("_path") and key not in omitted}
+    if job.get("status") == "done" and job.get("layer_sha256"):
+        base = f"/api/jobs/{job['id']}/layers/"
+        if "0" in job["layer_sha256"]:
+            result["resized_preview"] = base + "0"
+        result["layer_previews"] = [base + str(i) for i in range(1, 5) if str(i) in job["layer_sha256"]]
     if not summary and job["id"] in result_previews:
         result["preview_build"] = result_previews[job["id"]].copy()
     for key, aid in (("asset", job.get("asset_id")), ("source_asset", job.get("source_asset_id"))):
@@ -370,6 +376,7 @@ class Settings(BaseModel):
     style: str = "默认"
     preset: str = "默认"
     layers: list[studio_layers.Layer] = Field(default_factory=list, max_length=5)
+    layer_previews: bool = False
     intensity: float = Field(1, ge=0, le=2)
     local_structure: float = Field(1, ge=0, le=2)
     local_tone: float = Field(1, ge=0, le=2)
@@ -436,6 +443,8 @@ def continuous_nr(metrics):
 
 
 def validate_settings(s):
+    if s.layer_previews and (s.job_kind != "full" or len(s.layers) < 2):
+        raise HTTPException(400, "逐层对比需要 2 至 5 层的图片配方。")
     if s.layers and s.motion_vis:
         raise HTTPException(400, "使用串联配方时请关闭光流可视化。")
     if s.protect_region:
@@ -480,7 +489,8 @@ def build_command(s, item, folder, selection, render_key=None, stage_key=None):
         return ([engine.EXE, "--nr-run", "--in", item["path"], "--out", str(folder)]
                 + cache + sr + model_args(s, selection=selection)
                 + engine.size_args_image(item["path"], s.size, 0, 0, 1)
-                + studio_stack_image.layer_args(s.layers))
+                + studio_stack_image.layer_args(s.layers)
+                + (["--nr-layer-previews"] if s.layer_previews else []))
     out = folder / ("result." + s.container)
     bitrate = engine.recommended_bitrate(s.size, item["width"], item["height"]) if s.bitrate_mode == "auto" else s.bitrate
     args = [os.sys.executable, engine.NRV, "--in", item["path"], "--out", str(out),
@@ -514,6 +524,7 @@ def build_command(s, item, folder, selection, render_key=None, stage_key=None):
 def options():
     hardware = GPU.public()
     return {"sizes": list(get_args(OutputSize)), "layer_recipes": studio_layers.recipes(), "hardware": hardware,
+            "image_recipes": studio_layers.image_recipes(),
             "storage_warning": storage_warning, "audio_by_container": nr_video.AUDIO_BY_CONTAINER,
             "copyable_audio": {key[1:]: sorted(value) if value is not None else None
                                for key, value in nr_video.COPYABLE_AUDIO.items()},
@@ -1015,6 +1026,19 @@ def clean_export_partials(jid, container):
         pass
 
 
+def discard_layer_previews(jid):
+    """A cancelled or failed still has no history viewer for partial snapshots."""
+    try:
+        folder = studio_cache.owned_path(OUTPUTS, jid)
+        for path in folder.glob("*_nr.layer-[0-4].png"):
+            try:
+                studio_cache.owned_path(OUTPUTS, Path(jid) / path.name).unlink(missing_ok=True)
+            except (OSError, ValueError):
+                pass
+    except (OSError, ValueError):
+        pass
+
+
 def video_stage_candidates(stage_key, settings, item, exclude=None):
     full_duration = item.get("duration") or float("inf")
     duration = settings.clip_duration if settings.job_kind == "clip" else full_duration
@@ -1244,6 +1268,19 @@ def render(jid, s, item, selection, post_only=False):
                 metrics["nr_layers"] = image_layers
             with Image.open(result) as image:
                 width, height = image.size
+            if s.layer_previews:
+                hashes = {}
+                first = 1 if (width, height) == (item["width"], item["height"]) else 0
+                for i in range(first, len(s.layers)):
+                    path = studio_cache.layer_preview(result, i)
+                    if not path.is_file() or not studio_cache.regular(path):
+                        raise RuntimeError(f"缺少第 {i} 层的预览，请检查图片引擎版本。")
+                    with Image.open(path) as layer:
+                        if layer.format != "PNG" or layer.size != (width, height):
+                            raise RuntimeError(f"第 {i} 层的预览尺寸或格式异常。")
+                        layer.verify()
+                    hashes[str(i)] = studio_cache.digest_file(path, check=check_cancelled)
+                stage_values["layer_sha256"] = hashes
             stage = next(iter((folder / "nr-cache").glob("*.nrstage")), None)
             if stage and stage.stat().st_size <= 256 * 1024 * 1024:
                 stage_values = {"stage_path": str(stage), "stage_sha256": studio_cache.digest_file(stage)}
@@ -1357,6 +1394,8 @@ def render(jid, s, item, selection, post_only=False):
             if group:
                 group.close()
         finally:
+            if item["kind"] == "image" and s.layer_previews and jobs.get(jid, {}).get("status") != "done":
+                discard_layer_previews(jid)
             if item["kind"] == "video":
                 clean_export_partials(jid, s.container)
                 # A forced process exit bypasses the worker's own cleanup.
@@ -1376,7 +1415,7 @@ def existing_submission(s):
     if s.request_id:
         previous = next((j for j in jobs.values() if j.get("request_id") == s.request_id), None)
         if previous:
-            if {"layers": [], **(previous.get("settings") or {})} != s.model_dump():
+            if {"layers": [], "layer_previews": False, **(previous.get("settings") or {})} != s.model_dump():
                 raise HTTPException(409, "重复请求的参数不一致，请重新提交。")
             return {"id": previous["id"]}
     if sum(j.get("status") == "queued" for j in jobs.values()) >= 64:
@@ -1384,6 +1423,8 @@ def existing_submission(s):
 
 
 def validate_media(s, item):
+    if s.layer_previews and item["kind"] != "image":
+        raise HTTPException(400, "逐层对比仅适用于图片。")
     if item["kind"] == "video":
         if s.job_kind != "frame" and s.checkpoint_mode == "append" and s.container != "mp4":
             raise HTTPException(400, "直接追加仅支持 MP4，请选择自动或独立分段。")
@@ -2102,6 +2143,22 @@ def download_sequence(jid: str):
                                     "Cache-Control": "no-store"})
         sequence_downloads.add(jid)
         return response
+
+
+@api.get("/api/jobs/{jid}/layers/{index}")
+def layer_image(jid: str, index: int):
+    with mutex:
+        job = jobs.get(jid, {})
+        if job.get("status") != "done" or str(index) not in job.get("layer_sha256", {}):
+            raise HTTPException(404, "没有对应的逐层预览。")
+        try:
+            image = studio_cache.layer_preview(job["result_path"], index)
+            path = studio_cache.owned_path(OUTPUTS, Path(jid) / image.name)
+            if not path.is_file():
+                raise ValueError()
+        except (ValueError, OSError):
+            raise HTTPException(404, "逐层预览已失效，请重新处理。") from None
+        return MediaResponse(path)
 
 
 @api.get("/api/jobs/{jid}/{action}")

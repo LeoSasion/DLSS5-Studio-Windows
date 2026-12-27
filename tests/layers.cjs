@@ -10,6 +10,26 @@ const read = name => fs.readFileSync(path.join(web, name), 'utf8');
 const StudioLayers = require(path.join(web,'layers.js'));
 const {normalize,first,equal,summary,fromControls} = StudioLayers;
 
+test('the still-image taper has one decreasing control value per layer',()=>{
+  for(let n=2;n<=5;n++){
+    const amounts=StudioLayers.tapers[n];
+    assert.equal(amounts.length,n);
+    assert.equal(amounts.reduce((sum,x)=>sum+Math.round(x*100),0),100);
+    assert.ok(amounts.every((x,i)=>x>0&&(!i||x<amounts[i-1])));
+  }
+});
+
+test('stills distinguish the model controls from the blend and protection controls',()=>{
+  const tip=StudioLayers.tip;
+  const [layer]=normalize([{}]);
+  assert.match(tip(layer,'skin',false),/自动遮罩已关闭/);
+  assert.doesNotMatch(tip(layer,'skin',true),/已关闭/);
+  assert.match(tip(layer,'protect_skin'),/按颜色/);
+  assert.match(tip(layer,'detail'),/下一层/);
+  assert.match(tip({...layer,detail:0}),/相同/);
+  assert.match(tip(layer,'intensity'),/模型/);
+});
+
 test('each recipe is a complete independent sequence of up to five layers', () => {
   const input = [{preset: 1,style: 0}, {preset: 3,render_scale:.5,edge_aware:true}];
   const rows = normalize(input);

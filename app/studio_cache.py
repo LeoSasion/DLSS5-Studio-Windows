@@ -16,7 +16,7 @@ from pathlib import Path
 CACHE_SCHEMA = "studio-render-v3"
 ENCODING_FIELDS = {"codec", "container", "cq", "bitrate", "bitrate_mode", "bit_depth",
                    "enc_preset", "audio", "prores_profile", "preserve_media", "frame_interpolation"}
-IMAGE_FIELDS = {"layers", "size", "style", "preset", "intensity", "local_structure", "local_tone", "skin",
+IMAGE_FIELDS = {"layers", "layer_previews", "size", "style", "preset", "intensity", "local_structure", "local_tone", "skin",
                 "global_tone", "detail", "color", "ui_correction", "auto_mask", "hdr",
                 "protect_region", "protect_skin", "protect_highlights", "render_scale", "edge_aware"}
 _timeline_cache = {}
@@ -72,6 +72,9 @@ def canonical_settings(settings, item, *, neural=False):
     values = settings.model_dump() if hasattr(settings, "model_dump") else dict(settings)
     for key in ("asset_id", "request_id", "source_asset_id", "frame_time", "diagnostic"):
         values.pop(key, None)
+    # Old jobs and ordinary renders keep their exact cache keys.
+    if not values.get("layer_previews") or item["kind"] != "image":
+        values.pop("layer_previews", None)
     if values.get("layers"):
         # Top-level fields mirror the first layer for older clients.
         values["layers"] = [dict(layer) for layer in values["layers"]]
@@ -221,6 +224,13 @@ def link_or_copy(source, target, check=None):
             partial.unlink(missing_ok=True)
 
 
+def layer_preview(result, index):
+    """Only a generated sibling of the final PNG can be a layer snapshot."""
+    if not 0 <= index <= 4:
+        raise ValueError("无效的中间层编号。")
+    return Path(result).with_suffix(f".layer-{index}.png")
+
+
 def clone_result(job, folder, check=None):
     """Return job-owned paths. No cache record ever references a foreign folder."""
     folder = Path(folder)
@@ -242,6 +252,10 @@ def clone_result(job, folder, check=None):
             link_or_copy(source, target, check)
             copied[source] = target
         paths[key] = str(copied[source])
+    if job.get("layer_sha256"):
+        for i in map(int, job["layer_sha256"]):
+            link_or_copy(layer_preview(job["result_path"], i), layer_preview(paths["result_path"], i), check)
+        paths["layer_sha256"] = job["layer_sha256"].copy()
     return paths
 
 
@@ -286,6 +300,18 @@ def valid_result(job, check=None):
         unchanged = job.get("result_stat") == [stat.st_size, stat.st_mtime_ns]
         if not unchanged and job.get("result_sha256") and digest_file(path, check=check) != job["result_sha256"]:
             return False
+        settings = job.get("settings") or {}
+        if settings.get("layer_previews"):
+            hashes = job.get("layer_sha256")
+            count = len(settings.get("layers") or [])
+            if not isinstance(hashes, dict) or not 2 <= count <= 5:
+                return False
+            if set(hashes) - {"0"} != {str(i) for i in range(1, count)}:
+                return False
+            for key, digest in hashes.items():
+                image = layer_preview(path, int(key))
+                if not regular(image) or not image.is_file() or digest_file(image, check=check) != digest:
+                    return False
         return True
     except (OSError, ValueError):
         return False

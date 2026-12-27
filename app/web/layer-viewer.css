@@ -1,0 +1,47 @@
+/* Independent of the workbench's current image, export and clipboard surfaces. */
+.layer-viewer{display:flex;flex-direction:column;gap:12px;min-width:0;min-height:0;flex:1;color:var(--text);font-size:14px}
+.layer-viewer [hidden]{display:none!important}
+.layer-viewer .lv-tools,.layer-viewer .lv-pair,.layer-viewer .lv-zoom,.layer-viewer .lv-strip{
+  display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap
+}
+.layer-viewer .lv-tools{justify-content:space-between;gap:12px}
+.layer-viewer .lv-pair{flex:1 1 330px;flex-wrap:nowrap}
+.layer-viewer .lv-pair label{flex:1;min-width:0;display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted);margin:0;white-space:nowrap}
+.layer-viewer .lv-pair select,.layer-viewer button{
+  height:34px;width:auto;min-width:0;margin:0;padding:0 12px;
+  color:var(--text);background:var(--control);border:1px solid var(--border);border-radius:8px;
+  font:inherit;font-size:14px;line-height:1.3;white-space:nowrap;cursor:pointer;box-shadow:none
+}
+.layer-viewer .lv-pair select{flex:1;width:0;padding-inline:8px;text-overflow:ellipsis}
+.layer-viewer .lv-pair button{font:19px system-ui;padding-inline:8px}
+.layer-viewer button:hover,.layer-viewer .lv-pair select:hover{border-color:var(--mint)}
+.layer-viewer button[aria-pressed=true]{color:var(--active-text);background:color-mix(in srgb,var(--mint) 10%,var(--control));border-color:var(--mint)}
+.layer-viewer .lv-stage{
+  isolation:isolate;flex:1;min-height:120px;position:relative;overflow:hidden;touch-action:none;user-select:none;
+  cursor:ew-resize;background:#101317;border-radius:9px;--cut:50%
+}
+.layer-viewer .lv-stage.lv-pan{cursor:grab}
+.layer-viewer .lv-stage.lv-pan:active{cursor:grabbing}
+.layer-viewer .lv-images,.layer-viewer .lv-images img{position:absolute;max-width:none;max-height:none;pointer-events:none}
+.layer-viewer .lv-images img{inset:0;width:100%;height:100%;object-fit:fill;border:0;border-radius:0}
+.layer-viewer .lv-images img:first-child{clip-path:inset(0 calc(100% - var(--inset)) 0 0)}
+.layer-viewer .lv-images img:last-child{clip-path:inset(0 0 0 var(--inset))}
+.layer-viewer .lv-stage input{position:absolute;inset:0;margin:0;width:100%;height:100%;opacity:0;pointer-events:none}
+.layer-viewer .lv-stage:has(input:focus-visible){outline:2px solid var(--mint);outline-offset:2px}
+.layer-viewer .lv-line{position:absolute;left:var(--cut);top:0;bottom:0;width:2px;transform:translateX(-1px);background:white;box-shadow:0 0 3px #000a;cursor:ew-resize}
+.layer-viewer .lv-line span{
+  display:grid;place-items:center;position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:34px;height:34px;
+  background:#151d26de;border:2px solid white;border-radius:50%;font:600 17px system-ui;color:white;box-shadow:0 2px 5px #0004
+}
+.layer-viewer .lv-status:not(:empty){position:absolute;inset:0;display:grid;place-items:center;padding:0 12px;text-align:center;background:#101317;color:#dfebef}
+.layer-viewer .lv-strip{justify-content:center}
+.layer-viewer .lv-strip button{height:30px;font-size:13px;padding:0 10px}
+@media(max-width:600px){
+  .layer-viewer,.layer-viewer .lv-tools{gap:8px}
+  .layer-viewer .lv-tools{justify-content:center}
+  .layer-viewer .lv-pair{gap:5px;flex-basis:100%}
+  .layer-viewer .lv-pair label{gap:4px}
+  .layer-viewer .lv-pair select{padding-inline:4px;font-size:13px}
+  .layer-viewer .lv-strip{gap:4px}
+  .layer-viewer .lv-strip button{padding:0 6px}
+}

@@ -29,6 +29,46 @@ def parse_layers(raw: str) -> list[dict]:
     return [Layer.model_validate(row).model_dump() for row in values]
 
 
+def image_recipes():
+    """Measured SDR still-image starting points. Leave output and global switches alone."""
+    return [
+        dict(id="portrait", name="人像保真",
+             description="写实角色与低清人像。融合从 65% 降至 30%，提高末层肤色保护。放大看睫毛与面颊。",
+             layers=[
+                 Layer(detail=.65, color=.45, local_tone=.2, skin=.2, protect_skin=.5,
+                       protect_highlights=.9).model_dump(),
+                 Layer(detail=.3, color=.25, local_tone=0, local_structure=1.1, skin=0,
+                       protect_skin=.65, protect_highlights=.95).model_dump(),
+             ]),
+        dict(id="cel", name="平涂轻修",
+             description="线稿与大色块。两层保持完整尺寸，色彩融合只用 15% 和 5%。检查眼线与发梢。",
+             layers=[
+                 Layer(preset=1, detail=.3, color=.15, local_structure=.7, local_tone=0, global_tone=0,
+                       skin=0, protect_skin=.8, protect_highlights=1).model_dump(),
+                 Layer(detail=.15, color=.05, local_structure=.65, local_tone=0, global_tone=0,
+                       skin=0, protect_skin=.85, protect_highlights=1).model_dump(),
+             ]),
+        dict(id="landscape", name="夜景护光",
+             description="灯火、雨景与建筑。两层都保护高光，融合从 55% 降至 25%。观察窗灯和暗处的纹理。",
+             layers=[
+                 Layer(detail=.55, color=.4, local_tone=.3, global_tone=.15, skin=0,
+                       protect_highlights=1).model_dump(),
+                 Layer(detail=.25, color=.2, local_tone=0, global_tone=.15, skin=0,
+                       protect_highlights=1).model_dump(),
+             ]),
+        dict(id="scenery", name="山水层次",
+             description="雪峰、林木与远山。首层以 75% 推理并重建边缘，后两层回到完整尺寸。留意天空是否偏色。",
+             layers=[
+                 Layer(detail=.45, color=.45, render_scale=.75, edge_aware=True, local_tone=0,
+                       global_tone=.2, skin=0, protect_highlights=.95).model_dump(),
+                 Layer(preset=1, detail=.25, color=.3, local_structure=1.1, local_tone=0,
+                       global_tone=.2, skin=0, protect_highlights=1).model_dump(),
+                 Layer(detail=.15, color=.15, local_structure=1.1, local_tone=0,
+                       global_tone=.2, skin=0, protect_highlights=1).model_dump(),
+             ]),
+    ]
+
+
 THREAD = "https://www.reddit.com/r/DLSS/comments/1y2pfaa/dlss_5_how_do_you_get_the_best_image_quality/"
 PLAYER = "https://github.com/2600th/dlss5-video-player/blob/main/docs/USAGE.md"
 CHAIN = "https://github.com/aiplatforms-ru/ComfyUI-DLSS5-Neural-Rendering#inputs-and-video-behavior"

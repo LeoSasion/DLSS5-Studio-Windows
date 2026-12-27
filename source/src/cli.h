@@ -36,6 +36,7 @@ struct Options {
     bool probeNr = false;
     bool probeSl = false;
     bool nrRun = false;
+    bool nrLayerPreviews = false;
     bool nrVideo = false;  // stream raw RGBA frames stdin -> SR+NR -> stdout (ffmpeg on both ends)
     bool nrCapabilities = false;
     // Model params (latched at feature creation).

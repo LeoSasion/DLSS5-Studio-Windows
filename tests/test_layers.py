@@ -1,6 +1,7 @@
 """API and cache contracts for actual, ordered NR passes."""
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import sys
 import unittest
 from unittest.mock import Mock, patch
@@ -43,6 +44,97 @@ class ChainContract(unittest.TestCase):
         with self.assertRaises(HTTPException):
             server.validate_settings(self.settings([{}], motion_vis=True))
         self.assertEqual(json.dumps(Layer().model_dump()), json.dumps(Layer(**Layer().model_dump()).model_dump()))
+
+    def test_image_library_does_not_change_community_or_video_defaults(self):
+        with patch.object(server.GPU, "public", return_value={}):
+            options = server.options()
+            library = options["image_recipes"]
+            ids = {r["id"] for r in library}
+            self.assertEqual(len(ids), len(library))
+            self.assertFalse({r["id"] for r in options["layer_recipes"]} & ids)
+            self.assertTrue({"portrait", "cel", "landscape", "scenery"} <= ids)
+            for item in library:
+                s = self.settings(item["layers"])
+                server.validate_settings(s)
+                self.assertEqual(s.model_dump()["layers"], item["layers"])
+                self.assertFalse(s.layer_previews)
+                self.assertTrue(all(layer.stability == 0 for layer in s.layers))
+                self.assertGreaterEqual(len(s.layers), 2)
+                self.assertTrue(all(a.detail > b.detail for a, b in zip(s.layers, s.layers[1:])))
+            library[0]["layers"][0]["detail"] = 0
+            self.assertNotEqual(library, server.options()["image_recipes"])
+
+    def test_layer_previews_require_explicit_still_render(self):
+        image = dict(self.item, kind="image")
+        for rows in [[], [{}]]:
+            with self.assertRaises(HTTPException):
+                server.validate_settings(self.settings(rows, layer_previews=True))
+        with self.assertRaises(HTTPException):
+            server.validate_settings(self.settings([{}, {}], layer_previews=True, job_kind="frame"))
+        s = self.settings([{}, {}], layer_previews=True)
+        server.validate_settings(s)
+        server.validate_media(s, image)
+        with self.assertRaises(HTTPException):
+            server.validate_media(s, self.item)
+        plain = self.settings([{}, {}])
+        with patch.object(server.engine, "size_args_image", return_value=[]):
+            render = lambda settings: server.build_command(settings, image, Path("."), Mock(args=lambda: []))
+            self.assertNotIn("--nr-layer-previews", render(plain))
+            self.assertEqual(render(s), render(plain) + ["--nr-layer-previews"])
+        self.assertNotEqual(cache.render_keys(plain, image, {})[0], cache.render_keys(s, image, {})[0])
+        legacy = plain.model_dump(exclude={"layer_previews"})
+        for item in (image, self.item):
+            self.assertEqual(cache.render_keys(plain, item, {}), cache.render_keys(legacy, item, {}))
+
+    def test_preview_clone_and_integrity_are_owned_by_the_new_job(self):
+        with TemporaryDirectory() as tmp, patch.object(server, "OUTPUTS", Path(tmp)), patch.dict(server.jobs, clear=True):
+            result = Path(tmp, "original", "photo.png_nr.png")
+            result.parent.mkdir()
+            result.write_bytes(b"final")
+            shot = cache.layer_preview(result, 1)
+            shot.write_bytes(b"first")
+            original = dict(status="done", result_path=str(result), preview_path=str(result),
+                            settings=self.settings([{}, {}], layer_previews=True).model_dump(),
+                            layer_sha256={"1": cache.digest_file(shot)})
+            self.assertTrue(cache.valid_result(original))
+            clone = dict(original, **cache.clone_result(original, Path(tmp, "copy")))
+            server.jobs["copy"] = dict(clone, id="copy")
+            info = server.public_job(server.jobs["copy"])
+            self.assertEqual(info["layer_previews"], ["/api/jobs/copy/layers/1"])
+            self.assertNotIn("resized_preview", info)
+            self.assertNotIn("layer_sha256", info)
+            shot.unlink()
+            self.assertFalse(cache.valid_result(original))
+            self.assertTrue(cache.valid_result(clone))
+            other = cache.layer_preview(clone["result_path"], 1)
+            self.assertEqual(Path(server.layer_image("copy", 1).path), other)
+            for n in (0, 2, 5, -1):
+                with self.assertRaises(HTTPException):
+                    server.layer_image("copy", n)
+            base = cache.layer_preview(clone["result_path"], 0)
+            base.write_bytes(b"upscaled")
+            clone["layer_sha256"]["0"] = cache.digest_file(base)
+            self.assertTrue(cache.valid_result(clone))
+            self.assertEqual(server.public_job(server.jobs["copy"])["resized_preview"], "/api/jobs/copy/layers/0")
+            self.assertEqual(Path(server.layer_image("copy", 0).path), base)
+            base.unlink()
+            self.assertFalse(cache.valid_result(clone))
+            del clone["layer_sha256"]["0"]
+            other.write_bytes(b"bad")
+            self.assertFalse(cache.valid_result(clone))
+            other.unlink()
+            with self.assertRaises(HTTPException):
+                server.layer_image("copy", 1)
+
+    def test_discard_only_unfinished_job_snapshots(self):
+        with TemporaryDirectory() as tmp, patch.object(server, "OUTPUTS", Path(tmp)):
+            folder = Path(tmp, "image")
+            folder.mkdir()
+            keep = ["source.png_nr.png", "source.png_nr.layer-10.png", "personal.png"]
+            for name in keep + ["source.png_nr.layer-0.png", "source.png_nr.layer-4.png"]:
+                (folder / name).write_bytes(b"fixture")
+            server.discard_layer_previews("image")
+            self.assertCountEqual([f.name for f in folder.iterdir()], keep)
 
     def test_build_both_commands(self):
         selection = Mock(args=lambda: [], profile=None, nr_preset=2)

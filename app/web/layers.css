@@ -8,12 +8,12 @@
 #open-layers:hover,#open-layers.active{background:color-mix(in srgb,var(--mint) 12%,transparent)}
 #layers-dialog{
   --inset:22px;
-  width:min(796px,calc(100vw - 24px));height:min(650px,calc(100dvh - 26px));max-width:none;max-height:none;
+  width:min(812px,calc(100vw - 24px));height:min(718px,calc(100dvh - 26px));max-width:none;max-height:none;
   background:var(--surface);border:1px solid var(--border);border-radius:16px;color:var(--text);
   padding:0;font-size:14px;line-height:1.5;overflow:hidden
 }
 #layers-dialog[open]{display:flex;flex-direction:column}
-#layers-dialog [hidden]{display:none}
+#layers-dialog [hidden]{display:none!important}
 #layers-dialog .dialog-heading,#layers-dialog .layer-footer{
   padding:14px var(--inset);display:flex;align-items:center;gap:16px;margin:0;flex-shrink:0
 }
@@ -45,8 +45,8 @@
 #layers-dialog .layer-actions,#layer-save{display:flex;align-items:center;gap:8px;flex-shrink:0}
 #layer-editor{display:grid;grid-template-columns:188px minmax(0,1fr);gap:22px}
 #layer-list{display:grid;gap:8px}
-#layer-list .glass-button,#layers-dialog #layer-add{width:100%}
-#layers-dialog #layer-add{margin-top:8px}
+#layer-list .glass-button,#layers-dialog #layer-add,#layers-dialog #layer-taper{width:100%}
+#layers-dialog #layer-add,#layers-dialog #layer-taper{margin-top:8px}
 #layer-list .glass-button{display:block;height:auto;text-align:left;line-height:22px;padding:8px 10px}
 #layer-list .glass-button[aria-pressed=true]{color:var(--active-text);border-color:var(--mint);background:color-mix(in srgb,var(--mint) 8%,var(--control))}
 #layer-list .glass-button span{display:block;font-size:13px;color:var(--muted);font-weight:400}
@@ -60,6 +60,8 @@
 }
 #layer-controls select{margin-top:5px}
 #layer-controls .layer-note{margin:0}
+#layer-controls #layer-tip{min-height:3em;line-height:1.5}
+#layer-controls .check-row:has(input:disabled){color:var(--muted)}
 #layer-ranges{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 24px}
 #layer-ranges span{display:flex;justify-content:space-between}
 #layer-ranges output{color:var(--muted);font-variant-numeric:tabular-nums}
@@ -81,18 +83,53 @@
   #open-layers{padding-inline:1px;font-size:12px}
 }
 #layer-controls .check-row{display:flex;align-items:center;gap:8px;margin:8px 0 0}
+#layer-controls .layer-checks{display:flex;column-gap:16px;flex-wrap:wrap}
 #layers-dialog .layer-footer{border-top:1px solid var(--line);flex-wrap:wrap;gap:8px}
 #layers-dialog .layer-footer:has(#layers-reset[hidden]):has(#layer-save[hidden]){display:none}
 #layer-save{margin-left:auto}
 #layers-dialog #layer-name{width:222px}
 #layers-dialog #layers-apply{height:36px;padding:0 18px}
+#layers-dialog #layers-test{height:36px;color:var(--active-text)}
+#layers-cost{font-size:13px;color:var(--muted);width:100%;text-align:right}
 #layers-status:not(:empty){width:100%;text-align:right}
+#canvas #inspect-result{
+  position:absolute;z-index:6;bottom:12px;left:50%;transform:translateX(-50%);border:1px solid #ffffff50;
+  background:#12191ee8;color:#fff;font-size:14px;line-height:20px;border-radius:8px;padding:6px 14px;white-space:nowrap
+}
+#canvas #inspect-result:hover{border-color:var(--mint)}
+#layer-comparison{
+  width:min(1320px,calc(100vw - 28px));height:min(940px,calc(100dvh - 28px));
+  max-width:none;max-height:none;background:var(--surface);color:var(--text);border:1px solid var(--border);
+  border-radius:16px;padding:16px 20px;overflow:auto
+}
+#layer-comparison[open]{display:flex;flex-direction:column;gap:14px}
+#layer-comparison .dialog-heading,#layer-comparison .comparison-footer{
+  display:flex;align-items:center;gap:12px;font-size:13px;line-height:1.5;color:var(--muted);margin:0;padding:0
+}
+#layer-comparison h2{font-size:18px;margin:0;color:var(--text);white-space:nowrap}
+#layer-comparison #compare-close,#layer-comparison #compare-edit{margin-left:auto;flex-shrink:0}
+#layer-comparison #compare-edit{font-size:14px;padding:6px 12px;color:var(--active-text);width:auto;height:34px}
+#layer-comparison .comparison-footer{min-height:34px}
+#layer-comparison [hidden],#canvas #inspect-result[hidden]{display:none}
+#layer-viewer{min-height:232px}
+@media(max-width:720px){
+  #layer-comparison{padding:12px}
+  #layer-comparison[open]{gap:10px}
+  #layer-comparison #compare-info{display:none}
+  #layer-comparison .comparison-footer{flex-wrap:wrap;gap:6px}
+  #layer-comparison #compare-detail{flex-basis:100%}
+  #layer-save{flex:1 1 100%;min-width:0}
+  #layers-dialog #layer-name{min-width:0;flex:1}
+}
 @media(max-width:720px){
   #layers-dialog{--inset:14px}
   #layer-editor{grid-template-columns:minmax(0,1fr);gap:14px}
   #layer-editor>div:first-child{display:flex;gap:8px}
-  #layer-list{display:flex;overflow-x:auto;min-width:0;flex:1}
-  #layers-dialog #layer-add{width:auto;margin:0;align-self:center}
+  #layer-list{display:flex;gap:5px;min-width:0;flex:1}
+  #layer-list .glass-button{min-width:0;font-size:0;padding:5px 0;text-align:center}
+  #layer-list .glass-button::before{content:attr(data-compact);font-size:14px}
+  #layer-list .glass-button span{display:none}
+  #layers-dialog #layer-add,#layers-dialog #layer-taper{width:auto;margin:0;align-self:center}
   #layer-controls{border:0;padding:0}
 }
 @media(max-width:510px){
@@ -103,8 +140,13 @@
   #layer-recipes .layer-actions{margin-top:8px}
   #layer-controls .layer-selects{gap:8px}
   #layer-controls .glass-button{padding:0 7px}
-  #layer-save{flex:1 1 100%;min-width:0}
-  #layers-dialog #layer-name{min-width:0;flex:1}
+  #layers-dialog #layer-add span{display:none}
+  #layers-dialog #layer-add,#layers-dialog #layer-taper{padding:0 7px;font-size:13px}
+  #layer-list .glass-button::before{font-size:13px}
+  #layer-save{flex-wrap:wrap}
+  #layers-dialog #layer-name{flex-basis:100%}
+  #layers-cost{line-height:1.4;text-align:left}
+  #layers-dialog #layers-test{flex:1}
   #layers-dialog .layer-footer{padding:10px var(--inset)}
 }
 @media(max-height:490px){#layers-dialog .layer-footer,#layers-dialog .dialog-heading{padding:8px var(--inset)}}

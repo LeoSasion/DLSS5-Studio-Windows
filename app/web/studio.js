@@ -332,6 +332,7 @@ async function poll(id,attempt=0,epoch=state.epoch){
         if(state.mode==='video')videoPlayer.setResult(job.preview||null,job.preview_offset??job.actual_start??job.clip_start??0,job.job_kind==='clip');
         view(job.preview?'result':'original');
         showNotice(completionMessage(job));
+        window.StudioLayers?.completed(job);
       }
     }else if(job.status==='paused'){status('已暂停');showNotice(job.message||'已保存处理进度。',job.phase==='disk_space')}
     else{status(job.status==='cancelled'?'已取消':'处理失败',job.status==='cancelled'?'':'error');showNotice(job.message,job.status!=='cancelled')}
@@ -372,10 +373,16 @@ $('#cancel-job').addEventListener('click',async()=>{
     if(isForeground(job,epoch)){showProgress(job);schedulePoll(id,200)}
   }catch(error){if(epoch===state.epoch){showNotice(error.status?error.message:'取消请求未确认，请恢复连接后重试。',true);$('#cancel-job').disabled=false}}
 });
-$('#start-button').addEventListener('click',async()=>{
+$('#start-button').addEventListener('click',()=>startRender());
+async function startRender(inspectRequest){
   if(!state.asset||state.busy||state.uploading||state.restoring||!state.hardware?.ready||options.storage_warning)return;
   if(!form.reportValidity()||!$('#intensity-number').reportValidity())return;
   const payload=settings();
+  if(inspectRequest){
+    if(state.mode!=='image'||!(payload.layers?.length>=2))return;
+    payload.layer_previews=true;
+    payload.request_id=inspectRequest;
+  }
   // Timeline handles own the range; legacy history frame caps never limit exports.
   if(state.mode==='video'){
     if(videoPlayer.trimPending)return;
@@ -399,7 +406,7 @@ $('#start-button').addEventListener('click',async()=>{
   detachJob();state.busy=true;state.jobKind=payload.job_kind||'full';state.framePreview=null;
   view('original');refreshControls();$('#notice').hidden=true;showProgress({message:'准备处理…'});
   try{await submitJob(payload)}catch(e){state.busy=false;showNotice(e.message,true);status('无法开始','error');refreshControls();saveSession()}
-});
+}
 const frameFields=['layers','size','style','intensity','local_structure','local_tone','skin','global_tone','detail','color','ui_correction','auto_mask','hdr','protect_region','protect_skin','protect_highlights','render_scale','edge_aware'];
 $('#test-frame').addEventListener('click',renderFrame);
 async function renderFrame(){

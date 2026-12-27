@@ -479,6 +479,12 @@ static void Test_NrImageLayers() {
     constexpr auto a = "1,2,.3,.4,.5,.6,.7,.8,.9,.5,.2,.1,1";
     constexpr auto b = "3,0,1,1,1,1,2,2,1,1,0,0,0";
     EXPECT_TRUE(ParseCli({"--nr-run","--in","x.png"}).nrImageLayers.empty());
+    constexpr auto preview = "--nr-layer-previews";
+    EXPECT_THROWS(ParseCli({"--nr-run","--in","x.png",preview}));
+    EXPECT_THROWS(ParseCli({"--nr-run","--in","x.png",flag,a,preview}));
+    EXPECT_THROWS(ParseCli({"--nr-video",preview}));
+    EXPECT_TRUE(!ParseCli({"--nr-run","--in","x.png",flag,a,flag,b}).nrLayerPreviews);
+    EXPECT_TRUE(ParseCli({"--nr-run","--in","x.png",flag,a,flag,b,preview}).nrLayerPreviews);
     std::vector<const char*> args{"--nr-run","--in","x.png","--nr-preset","2","--nr-detail","0"};
     for (int i = 1; i <= 5; ++i) {
         args.push_back(flag);
