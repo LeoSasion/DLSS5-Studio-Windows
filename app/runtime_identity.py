@@ -19,9 +19,10 @@ def digest_json(value):
                                      ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
-# Only these driver-managed OTA files have been observed temporarily truncated.
+# OTA metadata can be rewritten without changing the installed models.
 OTA_CONFIGS = {"config/versions/1/files/nvngx_deny_list.txt",
                "config/versions/2/files/nvngx_server_config.txt"}
+DRIVER_MAPPING = "config/versions/1/files/nvngx_mapping.json"
 
 
 def pending_ota_only(previous, current):
@@ -136,6 +137,25 @@ class RuntimeIdentity:
                     return None
                 cached = self.versions[path] = (digest, version)
             return cached[1]
+
+    def driver_write_pending(self):
+        """Check only the driver's update files, never the local model store."""
+        if not self.model_paths:
+            return False
+        root = Path(self.model_paths[0])
+        for name in (*OTA_CONFIGS, DRIVER_MAPPING):
+            try:
+                file = root / name
+                if not file.stat().st_size:
+                    return True
+                if name == DRIVER_MAPPING:
+                    # The updater can leave partial JSON as well as an empty file.
+                    json.loads(file.read_text(encoding="utf-8-sig"))
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                return True
+        return False
 
     def models(self):
         stores = []

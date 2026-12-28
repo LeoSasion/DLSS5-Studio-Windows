@@ -3,9 +3,11 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'app'))
 from process_runner import FFmpegProgress, ProcessGroup, RenderCancelled
@@ -30,6 +32,38 @@ class FFmpegProgressTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name=='nt', 'Windows process ownership regression')
 class ProcessOwnershipTests(unittest.TestCase):
+    def test_closed_job_has_one_owner_even_if_the_writer_stalls(self):
+        for case in ("timeout", "cancel", "exit_error", "no_write", "thread_error"):
+            with self.subTest(case=case):
+                group = ProcessGroup()
+                handle = group.handle
+                group.run([sys.executable, "-c", "raise SystemExit(1)" if case == "exit_error" else "pass"])
+                if case == "cancel":
+                    group.cancel()
+                closed = threading.Event()
+                close = group.kernel.CloseHandle
+                def release(value):
+                    close(value)
+                    closed.set()
+                pending = Mock(return_value=case != "no_write")
+                with patch.object(group.kernel, "CloseHandle", side_effect=release) as cleanup, \
+                        patch("process_runner.WRITE_GRACE_SECONDS", .08):
+                    if case == "thread_error":
+                        with patch("threading.Thread.start", side_effect=RuntimeError):
+                            group.close(write_pending=pending)
+                    else:
+                        group.close(write_pending=pending)
+                    self.assertIsNone(group.handle)
+                    group.close()
+                    if case == "timeout":
+                        self.assertTrue(closed.wait(2))
+                        self.assertGreater(pending.call_count, 1)
+                    else:
+                        self.assertTrue(closed.is_set())
+                    if case in ("exit_error", "cancel"):
+                        pending.assert_not_called()
+                    cleanup.assert_called_once_with(handle)
+
     def test_silent_pipeline_watchdog_terminates_the_process(self):
         group = ProcessGroup()
         try:

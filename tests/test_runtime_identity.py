@@ -9,10 +9,31 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
-from runtime_identity import RuntimeIdentity, OTA_CONFIGS, pending_ota_only
+from runtime_identity import RuntimeIdentity, DRIVER_MAPPING, OTA_CONFIGS, pending_ota_only
 
 
 class RuntimeIdentityTests(unittest.TestCase):
+    def test_only_driver_config_writes_extend_successful_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            system, local = root / "system", root / "local"
+            identity = RuntimeIdentity(root, [], [system, local])
+            self.assertFalse(RuntimeIdentity(root, [], []).driver_write_pending())
+            for name in (*OTA_CONFIGS, DRIVER_MAPPING):
+                path = local / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"")
+                self.assertFalse(identity.driver_write_pending())
+                path = system / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"")
+                self.assertTrue(identity.driver_write_pending())
+                if name == DRIVER_MAPPING:
+                    path.write_bytes(b'{"model":')
+                    self.assertTrue(identity.driver_write_pending())
+                path.write_bytes(b'{"model": 1}')
+                self.assertFalse(identity.driver_write_pending())
+
     def test_same_size_same_time_replacement_invalidates_digest_and_version(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

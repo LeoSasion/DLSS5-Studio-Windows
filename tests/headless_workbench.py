@@ -524,8 +524,14 @@ def still_layers(page, url, out, report, root):
             "runtime": identity.get("digest"),
             "cacheable": identity.get("cacheable", True),
             "model": identity.get("model", {}).get("digest"),
+            "unavailable_models": [
+                [store["store"], entry["name"]] for store in identity.get("model", {}).get("stores", [])
+                for entry in store.get("files", []) if entry.get("unavailable")],
+            "reused_from": job.get("reused_from"),
         })
         assert job["metrics"]["nr_evaluated_frames"] == (0 if repeat else len(recipe)), report["attempts"]
+        if repeat:
+            assert job.get("cache_hit") and job.get("reused_from") == report["jobs"][0]["id"], report["attempts"]
         hashes = []
         for path in [*job["layer_previews"], job["download"]]:
             response = page.request.get(url + path)

@@ -8,6 +8,7 @@ import time
 
 
 FFMPEG_PROGRESS_ARGS = ["-stats_period", "1", "-progress", "pipe:1", "-nostats"]
+WRITE_GRACE_SECONDS = 2
 
 
 class FFmpegProgress:
@@ -187,11 +188,36 @@ class ProcessGroup:
             if stream:
                 stream.close()
 
-    def close(self):
+    def _finish_write(self, handle, pending):
+        # A driver updater may outlive a successful renderer. Keep ownership
+        # until its current write completes, without blocking the render queue.
+        try:
+            deadline = time.monotonic() + WRITE_GRACE_SECONDS
+            while time.monotonic() < deadline and not self.cancelled.wait(.02):
+                if not pending():
+                    break
+        finally:
+            self.kernel.CloseHandle(handle)
+
+    def _close_job(self, write_pending):
+        handle, self.handle = self.handle, None
+        try:
+            if (write_pending and self.process is not None and self.process.poll() == 0
+                    and not self.cancelled.is_set() and write_pending()):
+                try:
+                    threading.Thread(target=self._finish_write, args=(handle, write_pending),
+                                     name="render-cleanup", daemon=False).start()
+                    handle = None  # The cleanup thread now owns this handle.
+                except RuntimeError:  # Interpreter is shutting down.
+                    pass
+        finally:
+            if handle:
+                self.kernel.CloseHandle(handle)
+
+    def close(self, *, write_pending=None):
         with self.lock:
             if self.handle:
-                self.kernel.CloseHandle(self.handle)
-                self.handle = None
+                self._close_job(write_pending)
             if self.process is not None:
                 if self.process.poll() is None:
                     if os.name == "nt":

@@ -20,6 +20,7 @@ from PIL import Image
 import studio_cache
 import studio_server as server
 from gpu_runtime import Selection
+from runtime_identity import RuntimeIdentity
 
 
 class JobCacheTests(unittest.TestCase):
@@ -96,6 +97,76 @@ class JobCacheTests(unittest.TestCase):
         self.assertEqual(studio_cache.render_keys(sa, a, self.identity), studio_cache.render_keys(sb, b, self.identity))
         sb.intensity = .5
         self.assertNotEqual(studio_cache.render_keys(sa, a, self.identity), studio_cache.render_keys(sb, b, self.identity))
+
+    @unittest.skipUnless(os.name == "nt", "Windows renderer process tree")
+    def test_completed_render_does_not_interrupt_model_mapping_write(self):
+        # The updater outlives a successful renderer. Keep its write open until
+        # the render worker itself has returned, even on a very fast machine.
+        models = self.root / "models"
+        mapping = models / "config/versions/1/files/nvngx_mapping.json"
+        mapping.parent.mkdir(parents=True)
+        mapping.write_text("[1]", encoding="utf8")
+        identity = RuntimeIdentity(self.root, [], [models])
+
+        def runtime(*_):
+            model = identity.models()
+            return {"model": model, "digest": model["digest"], "cacheable": model["stable"]}
+
+        writer = """
+from pathlib import Path
+import time, sys
+mapping, ready, resume = map(Path, sys.argv[1:])
+data = mapping.read_bytes()
+mapping.write_bytes(b"")
+ready.touch()
+until = time.monotonic() + 8
+while not resume.exists() and time.monotonic() < until:
+    time.sleep(.01)
+mapping.write_bytes(data)
+"""
+        renderer = """
+from pathlib import Path
+import subprocess, sys, time, shutil
+image, output, writer, mapping, ready, resume = sys.argv[1:]
+shutil.copyfile(image, output)
+subprocess.Popen([sys.executable, "-c", writer, mapping, ready, resume],
+                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                 creationflags=subprocess.CREATE_NO_WINDOW)
+until = time.monotonic() + 5
+while not Path(ready).exists() and time.monotonic() < until:
+    time.sleep(.01)
+assert Path(ready).exists()
+"""
+        item = self.upload()
+        resume = self.root / "resume"
+        with patch.object(server.GPU, "identities", identity), patch.object(server.GPU, "identity", side_effect=runtime), \
+                patch.object(server.GPU, "public", return_value={}):
+            first = self.submit(item)
+            target = self.outputs / first["id"] / "source_nr.png"
+            command = [sys.executable, "-c", renderer, item["path"], target, writer,
+                       mapping, self.root / "ready", resume]
+            try:
+                with patch.object(server, "build_command", return_value=command):
+                    server.run_queued(first["id"])
+                self.assertEqual(first["status"], "done", first.get("message"))
+                self.assertEqual(mapping.read_bytes(), b"")
+            finally:
+                resume.touch()
+            again = self.submit(item)
+            self.assertEqual(self.render_image(again), [])
+            self.assertEqual(again["reused_from"], first["id"])
+            self.assertEqual(again["metrics"]["nr_evaluated_frames"], 0)
+            self.assertEqual(mapping.read_bytes(), b"[1]")
+            mapping.write_text("[2]", encoding="utf8")
+            changed = self.submit(item)
+            self.assertNotEqual(first["cache_key"], changed["cache_key"])
+            self.assertEqual(len(self.render_image(changed)), 1)
+            self.assertFalse(changed["cache_hit"])
+            mapping.write_bytes(b"")
+            with patch("runtime_identity.time.sleep"):
+                unreadable = self.submit(item)
+                self.assertEqual(len(self.render_image(unreadable)), 1)
+            self.assertFalse(unreadable["cache_safe"])
 
     def test_neural_cache_ignores_encoding_but_not_timing_or_warmup(self):
         item = self.upload(); item.update(kind="video", duration=60)

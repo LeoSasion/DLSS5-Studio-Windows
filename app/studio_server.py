@@ -1401,7 +1401,11 @@ def render(jid, s, item, selection, post_only=False):
     finally:
         try:
             if group:
-                group.close()
+                if jobs.get(jid, {}).get("status") == "done":
+                    identities = getattr(GPU, "identities", None)
+                    group.close(write_pending=getattr(identities, "driver_write_pending", None))
+                else:
+                    group.close()
         finally:
             if item["kind"] == "image" and s.layer_previews and jobs.get(jid, {}).get("status") != "done":
                 discard_layer_previews(jid)
